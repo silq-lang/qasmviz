@@ -45,3 +45,29 @@ p(pi/4*int(b)) q[1]; reset q[0]; b=measure q[0]; p(pi/4*int(b)) q[1];"""
         for gate in ('p(pi/4*(int(a)+int(b))) q;', 'if(a){int b=3; p(pi/4*int(b)) q;}'):
             with self.assertRaisesRegex(SourceCompilationError, 'classical evaluation'):
                 compile_clifford_t_source_with_ast(HEADER + 'qubit q; bit a; bit b; ' + gate)
+
+    def test_original_source_keeps_one_gate_and_prices_its_reached_angle(self):
+        from qasmviz_source_costs import original_costs
+        source = HEADER + """qubit[2] q; bit b; int n; h q[0]; b=measure q[0];
+p(pi/4*int(b)) q[1]; p(pi/4*(1-int(b))) q[1];"""
+        program = openqasm3.parse(source)
+        before = openqasm3.dumps(program)
+        report = original_costs(program)
+        self.assertEqual(openqasm3.dumps(program), before)
+        self.assertEqual(report['gate-counts']['p'], {'lower': 2, 'upper': 2})
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
+
+    def test_conditional_rotation_state_reaches_a_later_measurement(self):
+        from qasmviz_source_costs import original_costs
+        src = HEADER + """qubit[2] q; bit b; bit m; int n; h q[0]; b=measure q[0];
+rx(pi*int(b)) q[1]; m=measure q[1]; if(m){t q[0];}"""
+        report = original_costs(openqasm3.parse(src))
+        self.assertEqual(report['t-count'], {'lower': 0, 'upper': 1})
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
+
+    def test_unreached_noncanonical_angle_does_not_poison_the_mean(self):
+        from qasmviz_source_costs import original_costs
+        src = HEADER + 'qubit q; int n; bit b; b=measure q; p(pi/7*int(b)) q;'
+        result = original_costs(openqasm3.parse(src))
+        self.assertIsNone(result['t-count']['upper'])
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 0, 'denominator': 1})

@@ -6,7 +6,7 @@ from itertools import product
 
 from openqasm3 import ast
 
-from qasmviz_constants import BIT_FUNCTIONS, ConstantEvaluationError, ConstantEvaluator
+from qasmviz_constants import BIT_FUNCTIONS, ConstantEvaluationError, ConstantEvaluator, Scalar
 from qasmviz_dynamic_costs import collect_dynamic_costs
 from qasmviz_depth import SerialMetrics
 from qasmviz_expected import Budget, Event, NotEasy, Path, WorkLimit, canonical_phase, euler_model
@@ -164,6 +164,32 @@ class SourceValidator:
             self.budget.spend(1 + len(choices))
             yield tuple(wires[0 if key is None else values[key]] for key, wires in choices)
 
+    def gate_models(self, stmt, angles, env):
+        from qasmviz_qasm3 import parameter_names
+        names = [name for name in parameter_names(stmt, env.values)
+                 if not isinstance(angles.bindings.get(name), Scalar)]
+        if len(names) == 1:
+            bit, = names
+            kind = env.values[bit].type
+            if isinstance(kind, ast.BoolType) or (isinstance(kind, ast.BitType) and kind.size is None):
+                arms = []
+                for value in (True, False):
+                    bindings = angles.bindings.new_child({bit: Scalar(value, 'bool')})
+                    arms.append(original_gate(stmt, ConstantEvaluator(bindings, env.values)))
+                if None in arms:
+                    raise NotEasy('unsupported source gate')
+                if arms[0] != arms[1]:
+                    yes, no = replace(stmt), replace(stmt)
+                    self.models[id(yes)], self.models[id(no)] = arms
+                    return ast.BranchingStatement(ast.Identifier(bit), [yes], [no]), arms
+                self.models[id(stmt)] = arms[0]
+                return stmt, arms[:1]
+        model = original_gate(stmt, angles)
+        if model is None:
+            raise NotEasy('unsupported source gate')
+        self.models[id(stmt)] = model
+        return stmt, (model,)
+
     def block(self, statements, outer, constants, *, top=False, loop=False, iterator=None):
         env = Path(values=outer.new_child(), track=False)
         bindings = constants.new_child()
@@ -176,13 +202,15 @@ class SourceValidator:
             bindings[name] = ConstantEvaluationError(None, 'runtime classical binding')
 
         def nested(body, *, in_loop=loop, iterator=None):
-            self.block(body, env.values, bindings, loop=in_loop, iterator=iterator)
+            return self.block(body, env.values, bindings, loop=in_loop, iterator=iterator)
 
         if iterator is not None:
             name = iterator.identifier.name
             declare(name)
             env.values[name] = Cell(iterator.type)
+        result = []
         for stmt in statements:
+            result.append(stmt)
             self.budget.spend()
             if stmt.annotations:
                 raise NotEasy('unsupported annotation')
@@ -221,13 +249,11 @@ class SourceValidator:
                     self.expression(stmt.argument, env)
                     if not stmt.qubits and not stmt.modifiers:
                         continue
-                model = original_gate(stmt, angles)
-                if model is None:
-                    raise NotEasy('unsupported source gate')
-                self.models[id(stmt)] = model
+                result[-1], models = self.gate_models(stmt, angles, env)
                 for wires in self.gate_selections(stmt, env):
                     self.budget.spend(len(wires))
-                    self.serial.gate(wires, model.t_cost)
+                    for model in models:
+                        self.serial.gate(wires, model.t_cost)
                     if len(set(wires)) != len(stmt.qubits):
                         raise NotEasy('overlapping gate operands')
             elif isinstance(stmt, ast.QuantumMeasurementStatement):
@@ -248,26 +274,29 @@ class SourceValidator:
                     raise NotEasy('assignment requires a variable')
             elif isinstance(stmt, ast.BranchingStatement):
                 self.expression(stmt.condition, env)
-                nested(stmt.if_block)
-                nested(stmt.else_block)
+                result[-1] = replace(stmt, if_block=nested(stmt.if_block), else_block=nested(stmt.else_block))
             elif isinstance(stmt, ast.SwitchStatement):
                 self.expression(stmt.target, env)
+                cases = []
                 for labels, case in stmt.cases:
                     self.expression(labels, env)
-                    nested(case.statements)
-                if stmt.default is not None:
-                    nested(stmt.default.statements)
+                    cases.append((labels, replace(case, statements=nested(case.statements))))
+                default = stmt.default
+                if default is not None:
+                    default = replace(default, statements=nested(default.statements))
+                result[-1] = replace(stmt, cases=cases, default=default)
             elif isinstance(stmt, ast.ForInLoop):
                 self.expression(stmt.set_declaration, env)
-                nested(stmt.block, in_loop=True, iterator=stmt)
+                result[-1] = replace(stmt, block=nested(stmt.block, in_loop=True, iterator=stmt))
             elif isinstance(stmt, ast.WhileLoop):
                 self.expression(stmt.while_condition, env)
-                nested(stmt.block, in_loop=True)
+                result[-1] = replace(stmt, block=nested(stmt.block, in_loop=True))
             elif isinstance(stmt, ast.CompoundStatement):
-                nested(stmt.statements)
+                result[-1] = replace(stmt, statements=nested(stmt.statements))
             elif not (isinstance(stmt, ast.EndStatement) or
                       (loop and isinstance(stmt, (ast.BreakStatement, ast.ContinueStatement)))):
                 raise NotEasy('unsupported source statement')
+        return result
 
 
 def original_costs(program):
@@ -277,9 +306,10 @@ def original_costs(program):
     validator = SourceValidator(program)
     try:
         validator.executor.preflight(require_easy=False)
-        validator.block(program.statements, ChainMap(), ChainMap(), top=True)
+        statements = validator.block(program.statements, ChainMap(), ChainMap(), top=True)
     except (NotEasy, ConstantEvaluationError):
         return None
     if not validator.standard_gates:
         return None
-    return collect_dynamic_costs(program, gate_models=validator.models, serial=validator.serial.witnesses.keys())
+    return collect_dynamic_costs(replace(program, statements=statements), gate_models=validator.models,
+                                 serial=validator.serial.witnesses.keys())
