@@ -53,6 +53,14 @@ def plan(items, budget):
                 raise UnsupportedStream()
             last_read[versions[item.key]] = index
 
+    # An unread (or overwritten) result still dephases its qubit. Treat
+    # that channel as ordinary quantum work even inside another result's
+    # lifetime, without splitting paths for its unused value.
+    budget.spend(len(items))
+    items = [Quantum((Event('discard', (step.wire,)),), {'measurements': 1})
+             if isinstance(step, Sample) and i not in last_read else step
+             for i, step in enumerate(items)]
+
     def combine(chunks):
         events, counts = [], Path()
         for chunk in chunks:
@@ -71,10 +79,6 @@ def plan(items, budget):
             continue
         if not isinstance(item, Sample):
             raise UnsupportedStream()
-        if index not in last_read:
-            output.append(Quantum((Event('discard', (item.wire,)),), {'measurements': 1}))
-            index += 1
-            continue
         end = last_read[index]
         index += 1
         common, branches = [], ([], [])

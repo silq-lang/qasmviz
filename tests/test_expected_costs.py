@@ -336,6 +336,29 @@ class ExpectedCostBudgetTests(unittest.TestCase):
             with self.assertRaisesRegex(NotEasy, 'iteration limit'):
                 SourceExecutor(program, Budget()).run()
 
+    def test_wide_measurements_only_branch_on_observed_bits(self):
+        for decl in ('bit[n] b = measure q;', 'bit[n] b; b = measure q;'):
+            source = HEADER + 'const int n=24; qubit[n] q; h q; ' + decl + ' if(b[0]) { t q[0]; }'
+            result = collect_dynamic_costs(openqasm3.parse(source))
+            self.assertEqual(expected(result, 'measurements'), 24)
+            self.assertEqual(expected(result, 't-count'), Fraction(1, 2))
+            self.assertEqual(result['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 2})
+
+    def test_measurement_slices_preserve_source_and_destination_order(self):
+        source = HEADER + """qubit[5] q; bit[4] b; x q[4]; let pair=q[{4,1}];
+b[{2,0}]=measure pair; if(b[2]) { t q[0]; } if(b[0]) { t q[0]; t q[0]; }"""
+        report = collect_dynamic_costs(openqasm3.parse(source))
+        self.assertEqual(expected(report, 't-count'), 1)
+        self.assertEqual(expected(report, 'measurements'), 2)
+
+    def test_unread_measurement_inside_a_feedback_window_dephases(self):
+        source = HEADER + """qubit[3] q; bit a; bit b; bit unused; h q[1]; a=measure q[0];
+unused=measure q[1]; if(a) { t q[2]; } h q[1]; b=measure q[1]; if(b){ t q[2]; }"""
+        from qiskit_qasm3_import import parse
+        for report in (collect_dynamic_costs(openqasm3.parse(source)), circuit_costs(parse(source))):
+            self.assertEqual(expected(report, 't-count'), Fraction(1, 2))
+            self.assertEqual(expected(report, 'measurements'), 3)
+
     def test_path_limit_discards_partial_totals(self):
         circuit = QuantumCircuit(1, 8)
         for bit in circuit.clbits:

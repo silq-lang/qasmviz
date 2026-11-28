@@ -5,7 +5,7 @@ executed. Unsupported classical semantics stop expectation analysis; they do
 not affect compilation or the conservative execution-count bounds.
 """
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 
 from openqasm3 import ast
 
@@ -169,6 +169,16 @@ class Executor:
             raise UnsupportedStream()
         return name, indices[0]
 
+    def samples(self, operand, target, path):
+        wires = self.wires(operand, path)
+        self.budget.spend(len(wires))
+        if target is None:
+            return [Sample(q, None) for q in wires]
+        name, indices = selected(target, path, self.budget)
+        if not isinstance(path.values[name].type, ast.BitType) or len(indices) != len(wires):
+            raise NotEasy('measurement target type or width mismatch')
+        return [Sample(q, (name, i)) for q, i in zip(wires, indices)]
+
     def condition_bit(self, node, path):
         self.budget.spend()
         if isinstance(node, (ast.Identifier, ast.IndexExpression)):
@@ -198,18 +208,19 @@ class Executor:
         path, items = Path(track=False, layers=[] if timing else None), []
         for statement in self.program.statements:
             self.budget.spend()
-            if isinstance(statement, (ast.QubitDeclaration, ast.QuantumGateDefinition, ast.AliasStatement)):
+            if isinstance(statement, (ast.QubitDeclaration, ast.QuantumGateDefinition, ast.AliasStatement,
+                                      ast.ConstantDeclaration)):
                 self.statement(statement, path, 0)
             elif isinstance(statement, ast.ClassicalDeclaration):
-                if not isinstance(statement.type, ast.BitType) or statement.init_expression is not None:
+                init = statement.init_expression
+                if not isinstance(statement.type, ast.BitType) or (init is not None and
+                        not isinstance(init, ast.QuantumMeasurement)):
                     raise UnsupportedStream()
-                self.statement(statement, path, 0)
+                self.statement(replace(statement, init_expression=None), path, 0)
+                if init is not None:
+                    items.extend(self.samples(init.qubit, statement.identifier, path))
             elif isinstance(statement, ast.QuantumMeasurementStatement):
-                wires = self.wires(statement.measure.qubit, path)
-                if len(wires) != 1:
-                    raise UnsupportedStream()
-                key = self.bit_key(statement.target, path) if statement.target is not None else None
-                items.append(Sample(wires[0], key))
+                items.extend(self.samples(statement.measure.qubit, statement.target, path))
             elif isinstance(statement, ast.BranchingStatement):
                 key, polarity = self.condition_bit(statement.condition, path)
                 yes = self.quantum(statement.if_block, path)
