@@ -109,6 +109,23 @@ def _nodes(value):
             yield from _nodes(item)
 
 
+def runtime_scalar_wire(statement, mutable):
+    if not mutable or not isinstance(statement, (ast.QuantumGate, ast.QuantumPhase)):
+        return None
+    if len(statement.qubits) != 1:
+        return None
+    wire = statement.qubits[0]
+    if (not isinstance(wire, ast.IndexedIdentifier) or len(wire.indices) != 1
+            or not isinstance(wire.indices[0], list) or len(wire.indices[0]) != 1):
+        return None
+    index = wire.indices[0][0]
+    if isinstance(index, (ast.RangeDefinition, ast.DiscreteSet)):
+        return None
+    if any(isinstance(n, ast.Identifier) and n.name in mutable for n in _nodes(index)):
+        return wire
+    return None
+
+
 def needs_source_compilation(program):
     """Keep ordinary static circuits on qasmviz's existing circuit path."""
     circuit_statements = (
@@ -117,12 +134,16 @@ def needs_source_compilation(program):
         ast.QuantumBarrier, ast.QuantumMeasurementStatement,
         ast.AliasStatement, ast.DelayInstruction, ast.Pragma,
     )
+    bits = set()
     for statement in program.statements:
+        if runtime_scalar_wire(statement, bits) is not None:
+            return True
         if isinstance(statement, circuit_statements):
             continue
         if (isinstance(statement, ast.ClassicalDeclaration) and isinstance(statement.type, ast.BitType)
                 and (statement.init_expression is None
                      or isinstance(statement.init_expression, ast.QuantumMeasurement))):
+            bits.add(statement.identifier.name)
             continue
         return True
     return False
@@ -136,13 +157,14 @@ class _Scope:
     classical_names: set = field(default_factory=set)
     constants: dict = field(default_factory=dict)
     loops: dict = field(default_factory=dict)
+    registers: set = field(default_factory=set)
 
     def child(self):
         return _Scope(
             list(self.preamble), list(self.qubit_operands),
             set(self.quantum_names), set(self.classical_names),
             dict(self.constants),
-            dict(self.loops),
+            dict(self.loops), set(self.registers),
         )
 
 
@@ -289,12 +311,42 @@ class _Compiler:
         if statement.size is None:
             scope.qubit_operands.append(ast.Identifier(name))
         else:
+            scope.registers.add(name)
             scope.qubit_operands.extend(
                 ast.IndexedIdentifier(ast.Identifier(name), [[ast.IntegerLiteral(i)]])
                 for i in range(circuit.num_qubits)
             )
         if self.width is not None and len(scope.qubit_operands) > self.width:
             raise _error(statement, f"circuit has more qubits than --width {self.width}")
+
+    def compile_addressed_gate(self, statement, wire, scope):
+        if wire.name.name not in scope.registers or wire.name.name not in scope.quantum_names:
+            raise _error(wire, 'runtime operand requires a declared quantum register')
+        for node in _nodes(wire.indices):
+            if isinstance(node, (ast.FunctionCall, ast.QuantumMeasurement, ast.DurationOf)):
+                raise _error(wire, 'runtime qubit indices must be side-effect-free')
+            if isinstance(node, ast.Identifier) and node.name not in scope.classical_names:
+                raise _error(node, f'unknown classical index name {node.name!r}')
+        # Synthesize on a single formal wire with no ancillas. No classical
+        # operation occurs between the resulting primitives, so a pure
+        # selector denotes the same wire each time it is evaluated.
+        preamble = [entry for entry in scope.preamble
+                    if isinstance(entry, (ast.Include, ast.QuantumGateDefinition))]
+        name = '__qasmviz_address'
+        occupied = scope.classical_names | {g.name.name for g in preamble
+                                            if isinstance(g, ast.QuantumGateDefinition)}
+        while name in occupied:
+            name += '_'
+        formal = ast.Identifier(name)
+        local = _Scope(preamble=preamble + [ast.QubitDeclaration(formal, None)], qubit_operands=[formal],
+                       quantum_names={name}, classical_names=scope.classical_names, constants=scope.constants)
+        gate = copy.copy(statement)
+        gate.qubits = [formal]
+        body = self.compile_region([gate], local)
+        for primitive in body:
+            if primitive.qubits:
+                primitive.qubits = [copy.deepcopy(wire)]
+        return body
 
     def compile_region(self, region, scope):
         if not region:
@@ -341,6 +393,16 @@ class _Compiler:
                 return dispatch(sorted(cases, key=lambda case: case[0].value))
 
             return specialize(used, scope)
+        mutable = scope.classical_names - scope.constants.keys()
+        addressed = [(i, wire) for i, statement in enumerate(region)
+                     if (wire := runtime_scalar_wire(statement, mutable)) is not None]
+        if addressed:
+            result, start = [], 0
+            for i, wire in addressed:
+                result.extend(self.compile_region(region[start:i], scope))
+                result.extend(self.compile_addressed_gate(region[i], wire, scope))
+                start = i + 1
+            return result + self.compile_region(region[start:], scope)
         if not any(isinstance(node, ast.Include) and node.filename == "stdgates.inc"
                    for node in scope.preamble):
             raise _error(region[0], 'source Clifford+T compilation requires include "stdgates.inc"')
@@ -479,6 +541,15 @@ class _Compiler:
                     alias = copy.deepcopy(statement)
                     alias.value = self.operand(alias.value, scope)
                     scope.preamble.append(alias)
+                    value = alias.value
+                    if isinstance(value, ast.IndexExpression):
+                        index = value.index[0] if isinstance(value.index, list) else value.index
+                        is_register = isinstance(index, (ast.RangeDefinition, ast.DiscreteSet))
+                    else:
+                        is_register = (isinstance(value, ast.Concatenation) or
+                                       isinstance(value, ast.Identifier) and value.name in scope.registers)
+                    if is_register:
+                        scope.registers.add(name)
                     scope.quantum_names.add(name)
                     scope.classical_names.discard(name)
                 else:

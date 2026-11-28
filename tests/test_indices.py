@@ -53,3 +53,41 @@ bit[4] b; b[{-2,-1}]=measure q[{-1,-3}]; if(b[2]){t q[1];} if(b[-1]){t q[2];}"""
             report = collect_dynamic_costs(raw)
             self.assertIsNone(report['expected-counts']['t-count'])
             self.assertIn('range', report['expected-counts']['reason'])
+
+    def test_classical_result_selects_the_wire_for_a_single_qubit_decomposition(self):
+        from qiskit.quantum_info import Operator
+        from qiskit import QuantumCircuit
+        from qasmviz_qasm3 import needs_source_compilation
+        source = HEADER + 'bit b; h q[0]; b=measure q[0]; rx(pi/4) q[int(b)+1];'
+        self.assertTrue(needs_source_compilation(openqasm3.parse(source)))
+        compiled, _ = compile_clifford_t_source_with_ast(source, optimization_level=0)
+        self.assertNotIn('__qasmviz_address', compiled)
+        # Substitute each possible outcome and compare the entire isolated
+        # post-measurement unitary, including its action on spectator wires.
+        for outcome in (0, 1):
+            program = openqasm3.parse(compiled)
+            program.statements = program.statements[:2] + program.statements[5:]
+            for node in program.statements:
+                if isinstance(node, openqasm3.ast.QuantumGate):
+                    self.assertEqual(len(node.qubits), 1)
+                    self.assertIn('int(b)', openqasm3.dumps(node))
+                    node.qubits[0].indices = [[openqasm3.ast.IntegerLiteral(outcome + 1)]]
+            reference = QuantumCircuit(4)
+            reference.rx(3.141592653589793 / 4, outcome + 1)
+            self.assertTrue(Operator(convert(program)).equiv(Operator(reference)))
+
+    def test_runtime_selected_wire_can_change_a_later_measurement(self):
+        source = HEADER + """bit a; bit b; let pair=q[1:2]; h q[0]; a=measure q[0];
+x pair[int(a)]; b=measure q[2]; if(b){t q[3];}"""
+        for flag in ('--clifford-t', '--clifford-t-ext'):
+            proc = subprocess.run([sys.executable, str(ROOT / 'qasmviz.py'), flag, '--json'],
+                                  input=source, text=True, capture_output=True, check=True)
+            expected = json.loads(proc.stdout)['expected-counts']
+            self.assertEqual(expected['t-count'], {'numerator': 1, 'denominator': 2})
+
+    def test_runtime_address_requires_a_register_and_a_pure_expression(self):
+        for source, reason in (('qubit p; bit b; h p[int(b)];', 'register'),
+                               ('bit b; h q[f(b)];', 'side-effect-free'),
+                               ('bit b; h q[int(b)+unknown];', 'unknown classical')):
+            with self.subTest(source=source), self.assertRaisesRegex(SourceCompilationError, reason):
+                compile_clifford_t_source_with_ast(HEADER + source)

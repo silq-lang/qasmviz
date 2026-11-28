@@ -181,7 +181,9 @@ class Executor:
             self.preflight()
             try:
                 stream = plan(self.stream(), self.budget)
-            except UnsupportedStream:
+            except (UnsupportedStream, NotEasy, ConstantEvaluationError):
+                # A speculative stream has no measurement values. The same
+                # selector can resolve on a concrete path under this budget.
                 self.qubits, self.definitions = 0, {}
             else:
                 return execute(stream, self.budget)
