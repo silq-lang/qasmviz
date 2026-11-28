@@ -373,16 +373,19 @@ def print_dynamic_costs(costs):
     expected = costs.get('expected-counts')
     rows = []
     if expected is not None:
+        def informative(value, bound):
+            return value is not None and (bound is None or bound['lower'] != bound['upper'] or
+                                          value['numerator'] != bound['lower'] * value['denominator'])
+
         for key in metrics:
             value = expected.get(key)
-            if value is None:
-                continue
-            numerator, denominator = value['numerator'], value['denominator']
-            bound = costs.get(key)
-            if (bound is not None and bound['lower'] == bound['upper']
-                    and numerator == bound['lower'] * denominator):
-                continue
-            rows.append((key, mixed_number(value)))
+            if informative(value, costs.get(key)):
+                rows.append((key, mixed_number(value)))
+        gate_bounds = costs.get('gate-counts', {})
+        names = [f'{name}={mixed_number(value)}' for name, value in sorted(expected.get('gate-counts', {}).items())
+                 if informative(value, gate_bounds.get(name))]
+        if names:
+            rows.append(('gate-counts', ', '.join(names)))
     if rows:
         print('Expected execution counts (qubits initially zero):')
         for key, text in rows:

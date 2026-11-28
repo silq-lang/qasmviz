@@ -108,6 +108,14 @@ class ExpectedOutputTests(unittest.TestCase):
                         self.assertNotIn('measurements:', section)
                         self.assertNotIn('resets:', section)
 
+    def test_variable_named_gates_show_up_even_when_the_total_is_fixed(self):
+        source = ('include "stdgates.inc"; qubit q; bit b; h q; b=measure q; '
+                  'if(b){x q;} else {z q;}')
+        result = subprocess.run([sys.executable, str(ROOT / 'qasmviz.py'), '--cost'],
+                                input=source, text=True, capture_output=True, check=True)
+        section = result.stdout.split(HEADING)[1].split('Logical depth')[0]
+        self.assertEqual(section, '  gate-counts: x=0 + 1/2, z=0 + 1/2\n')
+
     def test_cli_fixed_costs_omit_the_expectation_section(self):
         source = ('include "stdgates.inc"; qubit q; bit b; h q; b=measure q; '
                   'if(b) { x q; } else { x q; }')
