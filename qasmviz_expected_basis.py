@@ -108,6 +108,36 @@ class BasisFacts:
         self._set(q, expression if len(expression) <= 32 else self._atom(expression))
         self._function(q, witnesses, budget)
 
+    def _swap(self, a, b, budget):
+        def moved(q):
+            return b if q == a else a if q == b else q
+
+        # Remap only functions whose target or witness actually moves.
+        users_a, users_b = self.users.get(a, ()), self.users.get(b, ())
+        budget.spend(2 + len(users_a) + len(users_b))
+        affected = {a, b}.union(users_a, users_b)
+        functions = {}
+        for q in affected:
+            if q in self.functions:
+                witnesses = self.functions[q]
+                budget.spend(len(witnesses))
+                functions[moved(q)] = frozenset(moved(w) for w in witnesses)
+                self._remove(q, budget)
+        left, right = self.expression(a), self.expression(b)
+        self._set(a, right)
+        self._set(b, left)
+        for q, witnesses in functions.items():
+            self._function(q, witnesses, budget)
+        fair_a, fair_b = a in self.fair, b in self.fair
+        self.fair.difference_update((a, b))
+        if fair_a:
+            self.fair.add(b)
+        if fair_b:
+            self.fair.add(a)
+        # An H-to-H proof window is tied to its original physical wire.
+        self.candidates.pop(a, None)
+        self.candidates.pop(b, None)
+
     def apply(self, event, history, budget):
         if event.kind == 'reset':
             self.candidates.pop(event.wires[0], None)
@@ -139,9 +169,13 @@ class BasisFacts:
         if name in _DIAGONAL:
             return
         wires = event.wires
-        if name in ('x', 'y'):
+        if name == 'swap':
+            self._swap(*wires, budget)
+        elif name in ('x', 'y'):
             q = wires[0]
-            self._change(q, self.expression(q) ^ {0}, self.function(q), budget)
+            # Inverting a basis bit is bijective. Its witnesses and those
+            # of its users still determine the same wires, and fairness holds.
+            self._set(q, self.expression(q) ^ {0})
         elif name in ('cx', 'cy'):
             c, q = wires
             old = self.function(q)

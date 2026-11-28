@@ -298,8 +298,8 @@ if(!(b==true)) { t q[0]; } else { t q[0]; t q[1]; t q[2]; }
         rng, mapping = np.random.default_rng(9417), get_standard_gate_name_mapping()
         path, budget, state = Path(), Budget(Limits(steps=100000)), DensityMatrix.from_label('0000')
         for _ in range(400):
-            name = str(rng.choice(('h', 'x', 's', 't', 'tdg', 'cx', 'ccx', 'reset')))
-            arity = 3 if name == 'ccx' else 2 if name == 'cx' else 1
+            name = str(rng.choice(('h', 'x', 'y', 's', 't', 'tdg', 'cx', 'cy', 'swap', 'ccx', 'reset')))
+            arity = 3 if name == 'ccx' else 2 if name in ('cx', 'cy', 'swap') else 1
             wires = tuple(int(q) for q in rng.choice(4, arity, replace=False))
             event = Event('reset', wires) if name == 'reset' else Event('gate', wires, (name,))
             path.record(event, budget)
@@ -308,6 +308,37 @@ if(!(b==true)) { t q[0]; } else { t q[0]; t q[1]; t q[2]; }
                 probability = path.facts.probability(q)
                 if probability is not None:
                     self.assertAlmostEqual(float(probability), state.probabilities([q])[1], places=12)
+
+    def test_swapped_targets_and_inverted_witnesses_still_prove_fairness_locally(self):
+        from unittest.mock import patch
+        for move_target in (False, True):
+            circuit = QuantumCircuit(3, 1)
+            circuit.h(0)
+            circuit.cx(0, 1)
+            circuit.swap(int(move_target), 2)
+            witness, target = (0, 2) if move_target else (2, 1)
+            circuit.y(witness)
+            circuit.h(target)
+            circuit.x(target)
+            circuit.measure(target, 0)
+            with circuit.if_test((circuit.clbits[0], True)):
+                circuit.t(0)
+            with patch('qasmviz_expected_stream.probability_one', side_effect=AssertionError('global query')):
+                paths = CircuitExecutor(circuit, _dynamic_t_cost, Budget()).run()
+            self.assertEqual(paths[0].counts['t-count'], Fraction(1, 2))
+
+    def test_changing_the_moved_witness_removes_its_old_proof(self):
+        circuit = QuantumCircuit(3, 1)
+        circuit.h(0)
+        circuit.cx(0, 1)
+        circuit.swap(0, 2)
+        circuit.cx(1, 2)
+        circuit.h(1)
+        circuit.measure(1, 0)
+        with circuit.if_test((circuit.clbits[0], True)):
+            circuit.t(1)
+        paths = CircuitExecutor(circuit, _dynamic_t_cost, Budget()).run()
+        self.assertEqual(paths[0].counts.get('t-count', 0), 0)
 
     def test_changing_a_function_witness_invalidates_the_relation(self):
         circuit = QuantumCircuit(2, 1)
