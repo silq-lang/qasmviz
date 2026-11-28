@@ -499,6 +499,23 @@ if(b[159] && !b[0] && n==1){t q[0];}"""
         self.assertEqual(expected(report, 't-count'), 1)
         self.assertEqual(expected(report, 'measurements'), 160)
 
+    def test_sparse_register_writes_do_not_scan_untouched_bits(self):
+        writes = ' '.join(f'b[{i}]=1;' for i in range(120))
+        work = []
+        for size in (128, 4096):
+            source = HEADER + f'qubit q; bit[{size}] b; bit m; h q; m=measure q; ' + writes
+            source += ' if(m){b[0]=0;} if(b[0] && b[119]){t q;}'
+            budget = Budget()
+            paths = SourceExecutor(openqasm3.parse(source), budget).run()
+            self.assertEqual(sum(p.probability * p.counts.get('t-count', 0) for p in paths), Fraction(1, 2))
+            work.append(budget.steps)
+        self.assertEqual(work[0], work[1])
+
+    def test_classical_register_width_is_independent_of_qubit_limit(self):
+        program = openqasm3.parse(HEADER + 'qubit q; bit[8] b="10000000"; if(b[7]){t q;}')
+        path, = SourceExecutor(program, Budget(Limits(qubits=1, integer_bits=8))).run()
+        self.assertEqual(path.counts['t-count'], 1)
+
     def test_path_limit_discards_partial_totals(self):
         circuit = QuantumCircuit(1, 8)
         for i, bit in enumerate(circuit.clbits):
