@@ -2184,6 +2184,19 @@ def _compile_pytket_tk2(qc):
     return tk_circuit, qiskit_circuit, dumps_qasm2(qiskit_circuit)
 
 
+def _print_source_costs(costs, filename, as_json, results):
+    if as_json:
+        if results is not None:
+            costs['file'] = filename
+            results.append(costs)
+        else:
+            import json
+            print(json.dumps(costs, indent=2))
+    else:
+        from qasmviz_dynamic_costs import print_dynamic_costs
+        print_dynamic_costs(costs)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
@@ -2584,35 +2597,44 @@ def main() -> None:
                 if args.dump:
                     print(compiled, end="")
                 if args.json or ((args.cost or not args.dump) and not args.no_cost):
-                    from qasmviz_dynamic_costs import collect_dynamic_costs, print_dynamic_costs
-                    costs = collect_dynamic_costs(compiled_program)
-                    if args.json:
-                        if multiple:
-                            costs['file'] = filename
-                            json_results.append(costs)
-                        else:
-                            import json
-                            print(json.dumps(costs, indent=2))
-                    else:
-                        if args.dump:
-                            print()
-                        print_dynamic_costs(costs)
+                    from qasmviz_dynamic_costs import collect_dynamic_costs
+                    if args.dump and not args.json:
+                        print()
+                    _print_source_costs(collect_dynamic_costs(compiled_program), filename, args.json, json_results)
                 continue
 
         if qasm3_code.lstrip().startswith("OPENQASM 2"):
             from qiskit import qasm2 as _qasm2_mod
             qc = _qasm2_mod.loads(qasm3_code)
         else:
-            # Reuse the AST already parsed for Clifford+T path selection.
+            import openqasm3
+            from qiskit_qasm3_import.exceptions import ConversionError
+            from qasmviz_indices import prepare_import_indices
+
+            if not args.clifford_t:
+                program = openqasm3.parse(qasm3_code)
             if ':' in qasm3_code:
-                import openqasm3
-                from qasmviz_indices import prepare_import_indices
-                if not args.clifford_t:
-                    program = openqasm3.parse(qasm3_code)
                 prepare_import_indices(program)
+            try:
                 qc = convert(program)
-            else:
-                qc = convert(program) if args.clifford_t else parse(qasm3_code)
+            except ConversionError:
+                cost_only = (args.json or args.cost and not args.no_cost) and not any(
+                    (args.show, args.run, args.dump, args.dump2, _targets))
+                if not cost_only:
+                    raise
+                from qasmviz_source_costs import original_costs
+                costs = original_costs(program)
+                if costs is None:
+                    raise
+                if args.width is not None and costs['width'] > args.width:
+                    raise SystemExit(f"{filename or 'stdin'}: circuit has {costs['width']} qubits, "
+                                     f"which exceeds --width {args.width}.")
+                if multiple and not args.json:
+                    if file_idx:
+                        print()
+                    print(f"### {filename}")
+                _print_source_costs(costs, filename, args.json, json_results)
+                continue
 
         qc = normalize_controlled_phases(qc)
         if not args.no_cancel_swaps:

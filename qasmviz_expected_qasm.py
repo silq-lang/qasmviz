@@ -187,8 +187,8 @@ class Executor:
                 all(isinstance(s, (ast.QuantumGate, ast.QuantumPhase, ast.QuantumBarrier, ast.QuantumReset))
                     for s in body[:-1]))
 
-    def preflight(self):
-        # Reject expensive/unsupported constructs before any probability work.
+    def preflight(self, *, require_easy=True):
+        # Size the shared budget and reject hard constructs before probability work.
         pending = [(self.program, 0)]
         while pending:
             node, depth = pending.pop()
@@ -199,11 +199,11 @@ class Executor:
                 self.budget.input(min(max(0, node.size.value), self.budget.limits.qubits))
             if isinstance(node, ast.BitType) and isinstance(node.size, ast.IntegerLiteral):
                 self.budget.input(min(max(0, node.size.value), self.budget.limits.integer_bits))
-            if ((isinstance(node, ast.WhileLoop) and not self.retry_shape(node)) or
+            if require_easy and ((isinstance(node, ast.WhileLoop) and not self.retry_shape(node)) or
                     isinstance(node, (ast.ExternDeclaration, ast.SubroutineDefinition,
                                       ast.FunctionCall, ast.IODeclaration))):
                 raise NotEasy(f'unsupported expectation construct: {type(node).__name__}')
-            if isinstance(node, ast.ForInLoop):
+            if require_easy and isinstance(node, ast.ForInLoop):
                 try:
                     count = iterations(node, {}).count
                 except ConstantEvaluationError:
