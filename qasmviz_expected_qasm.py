@@ -290,19 +290,17 @@ class Executor:
         self.budget.depth(depth)
         name = statement.name.name
         operands = [self.wires(q, path) for q in statement.qubits]
-        length = max(map(len, operands), default=0)
-        if not length or any(len(q) not in (1, length) for q in operands):
+        length = 0 if any(not operand for operand in operands) else max(map(len, operands), default=0)
+        if not operands or any(len(q) not in (1, length) for q in operands):
             raise NotEasy('unsupported gate broadcast')
-        # The source bounds count each compiled gate statement once. Compiler
-        # output normally already expands gate broadcasting.
         if count:
-            path.count('gate-count')
-            path.count('gate:' + name)
-            path.count('t-count', int(name in ('t', 'tdg')))
+            path.count('gate-count', length)
+            path.count('gate:' + name, length)
+            path.count('t-count', length if name in ('t', 'tdg') else 0)
             if len(operands) == 2:
-                path.count('2q-count')
+                path.count('2q-count', length)
             if name == 'cx':
-                path.count('cx-count')
+                path.count('cx-count', length)
         for index in range(length):
             wires = tuple(q[index if len(q) > 1 else 0] for q in operands)
             if statement.modifiers or statement.arguments:

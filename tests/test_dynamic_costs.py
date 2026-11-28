@@ -22,6 +22,23 @@ def costs(body):
 
 
 class DynamicCostTests(unittest.TestCase):
+    def test_gate_broadcasts_count_applications_in_bounds_and_expectations(self):
+        body = '''qubit[6] q; bit b; let data = q[1:3];
+h q[0]; b = measure q[0]; if(b) { t data; cx q[0],data; }'''
+        for program in (openqasm3.parse(HEADER + body),
+                        compile_clifford_t_source_with_ast(HEADER + body, optimization_level=0)[1]):
+            result = collect_dynamic_costs(program)
+            for name in ('t-count', '2q-count', 'cx-count'):
+                self.assertEqual(result[name], {'lower': 0, 'upper': 3})
+                self.assertEqual(result['expected-counts'][name], {'numerator': 3, 'denominator': 2})
+            self.assertEqual(result['gate-count'], {'lower': 1, 'upper': 7})
+            self.assertEqual(result['expected-counts']['gate-count'], {'numerator': 4, 'denominator': 1})
+
+    def test_unresolved_gate_slice_does_not_get_a_single_gate_bound(self):
+        program = openqasm3.parse(HEADER + 'qubit[5] q; int n; t q[1:n];')
+        result = collect_dynamic_costs(program)
+        self.assertEqual(result['t-count'], {'lower': 0, 'upper': None})
+
     def test_exclusive_branches_do_not_add_their_total_gate_counts(self):
         result = costs('qubit q; bit b; if(b) { t q; } else { h q; }')
         self.assertEqual(result['gate-count'], {'lower': 1, 'upper': 1})

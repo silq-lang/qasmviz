@@ -142,11 +142,20 @@ class Analyzer:
         cost = {}
         if isinstance(statement, ast.QuantumGate):
             name = statement.name.name
-            cost = {'gate-count': Bound(1, 1), 'gate:' + name: Bound(1, 1)}
+            sizes = [self.operand_size(operand, scope) for operand in statement.qubits]
+            if any(size.upper == 0 for size in sizes):
+                copies = Bound()
+            else:
+                low = 0 if any(size.lower == 0 for size in sizes) else max((s.lower for s in sizes), default=1)
+                high = None if any(s.upper is None for s in sizes) else max((s.upper for s in sizes), default=1)
+                copies = Bound(low, high)
+            cost = {'gate-count': copies, 'gate:' + name: copies}
             if name in ('t', 'tdg'):
-                cost['t-count'] = Bound(1, 1)
+                cost['t-count'] = copies
             if name == 'cx':
-                cost['cx-count'] = Bound(1, 1)
+                cost['cx-count'] = copies
+            if len(sizes) == 2:
+                cost['2q-count'] = copies
         elif isinstance(statement, ast.QuantumMeasurementStatement):
             cost['measurements'] = self.operand_size(statement.measure.qubit, scope)
         elif isinstance(statement, ast.QuantumReset):
@@ -306,7 +315,7 @@ def collect_dynamic_costs(program):
         'analysis': 'dynamic', 'bounds': 'conservative', 'width': declarations.width,
         'depth': None, 't-depth': None,
     }
-    for key in ('gate-count', 't-count', 'cx-count', 'measurements', 'resets'):
+    for key in ('gate-count', 't-count', 'cx-count', '2q-count', 'measurements', 'resets'):
         result[key] = counts.get(key, Bound()).json()
     result['gate-counts'] = {key[5:]: value.json() for key, value in sorted(counts.items())
                            if key.startswith('gate:') and value.upper != 0}
