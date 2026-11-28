@@ -10,7 +10,7 @@ from qasmviz_constants import BIT_FUNCTIONS, ConstantEvaluationError, ConstantEv
 from qasmviz_dynamic_costs import collect_dynamic_costs
 from qasmviz_depth import SerialMetrics
 from qasmviz_expected import Budget, Event, NotEasy, Path, WorkLimit, canonical_phase, euler_model
-from qasmviz_expected_qasm import Cell, Executor, selected
+from qasmviz_expected_qasm import Cell, Executor, io_variable, selected
 from qasmviz_indices import bit_indices, scalar_index
 from qasmviz_loops import nodes
 
@@ -186,6 +186,10 @@ class SourceValidator:
             self.budget.spend()
             if stmt.annotations:
                 raise NotEasy('unsupported annotation')
+            if isinstance(stmt, ast.IODeclaration):
+                if not top:
+                    raise NotEasy('input and output declarations must be global')
+                stmt = io_variable(stmt)
             if isinstance(stmt, ast.Include):
                 if not top or stmt.filename != 'stdgates.inc' or self.standard_gates:
                     raise NotEasy('unsupported include')

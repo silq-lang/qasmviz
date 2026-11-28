@@ -233,7 +233,7 @@ def serial_source(program, models):
     from openqasm3 import ast
     from qasmviz_loops import nodes
     supported = (ast.Include, ast.QubitDeclaration, ast.AliasStatement, ast.ConstantDeclaration,
-                 ast.ClassicalDeclaration, ast.ClassicalAssignment, ast.BranchingStatement,
+                 ast.ClassicalDeclaration, ast.IODeclaration, ast.ClassicalAssignment, ast.BranchingStatement,
                  ast.SwitchStatement, ast.CompoundStatement, ast.ForInLoop, ast.WhileLoop,
                  ast.BreakStatement, ast.ContinueStatement, ast.EndStatement, ast.QuantumGateDefinition,
                  ast.QuantumGate, ast.QuantumPhase, ast.QuantumMeasurementStatement, ast.QuantumReset,

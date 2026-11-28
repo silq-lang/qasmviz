@@ -147,3 +147,26 @@ cx q[int(b)],q[1-int(b)]; m=measure q[1]; if(m){t q[2];}"""
             with self.subTest(gate=gate):
                 self.assertIsNone(original_costs(openqasm3.parse(prefix + gate)))
         self.assertIsNotNone(original_costs(openqasm3.parse(prefix + 'cx q[int(a)-1],q[int(a)];')))
+
+    def test_io_declarations_allow_costs_independent_of_unbound_inputs(self):
+        source = HEADER + """input uint[16] shots; output bit result; qubit q; int n;
+h q; result=measure q; if(result){t q;}"""
+        for flags in ([], ['--clifford-t']):
+            run = subprocess.run([sys.executable, str(ROOT / 'qasmviz.py'), '--json', *flags],
+                                 input=source, text=True, capture_output=True, check=True)
+            result = json.loads(run.stdout)
+            self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
+            self.assertEqual(result['expected-depths']['depth'], {'numerator': 5, 'denominator': 2})
+
+    def test_no_probability_is_assigned_to_an_external_input(self):
+        source = HEADER + 'input bool enable; output bit out; qubit q; if(enable){t q;} out=measure q;'
+        result = original_costs(openqasm3.parse(source))
+        self.assertEqual(result['t-count'], {'lower': 0, 'upper': 1})
+        self.assertIsNone(result['expected-counts']['t-count'])
+        self.assertEqual(result['expected-counts']['measurements'], {'numerator': 1, 'denominator': 1})
+
+    def test_parameterized_diagonal_with_output_readout(self):
+        source = HEADER + 'input float theta; output bit out; qubit q; int n; x q; rz(theta) q; out=measure q; if(out){t q;}'
+        result = original_costs(openqasm3.parse(source))
+        self.assertIsNone(result['expected-counts']['t-count'])
+        self.assertEqual(result['expected-counts']['gate-counts']['t'], {'numerator': 1, 'denominator': 1})

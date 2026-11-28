@@ -23,6 +23,13 @@ class Cell:
     value: object = None
 
 
+def io_variable(statement):
+    if not isinstance(statement.type, (ast.BitType, ast.BoolType, ast.IntType, ast.UintType, ast.FloatType)):
+        raise NotEasy('unsupported input or output type')
+    # No distribution or initial value is supplied by an I/O declaration.
+    return ast.ClassicalDeclaration(statement.type, statement.identifier)
+
+
 def word_width(cell):
     if isinstance(cell.type, (ast.BitType, ast.IntType, ast.UintType)) and cell.type.size is not None:
         if isinstance(cell.type.size, ast.IntegerLiteral):
@@ -211,7 +218,9 @@ class Executor:
                 if induction is None:
                     raise NotEasy('unsupported expectation construct: WhileLoop')
                 self.inductions[id(node)] = induction
-            if require_easy and (isinstance(node, (ast.ExternDeclaration, ast.SubroutineDefinition, ast.IODeclaration))
+            if require_easy and isinstance(node, ast.IODeclaration):
+                io_variable(node)
+            if require_easy and (isinstance(node, (ast.ExternDeclaration, ast.SubroutineDefinition))
                                  or isinstance(node, ast.FunctionCall) and node.name.name not in BIT_FUNCTIONS):
                 raise NotEasy(f'unsupported expectation construct: {type(node).__name__}')
             if require_easy and isinstance(node, ast.ForInLoop):
@@ -292,12 +301,14 @@ class Executor:
         path, items = Path(track=False, layers=[] if timing else None), []
         for statement in self.program.statements:
             self.budget.spend()
+            if isinstance(statement, ast.IODeclaration):
+                statement = io_variable(statement)
             if isinstance(statement, (ast.QubitDeclaration, ast.QuantumGateDefinition, ast.AliasStatement,
                                       ast.ConstantDeclaration)):
                 self.statement(statement, path, 0)
             elif isinstance(statement, ast.ClassicalDeclaration):
                 init = statement.init_expression
-                if not isinstance(statement.type, ast.BitType):
+                if init is not None and not isinstance(statement.type, ast.BitType):
                     raise UnsupportedStream()
                 self.statement(replace(statement, init_expression=None), path, 0)
                 if isinstance(init, ast.QuantumMeasurement):
@@ -492,6 +503,8 @@ class Executor:
                 gate(path, name, wires, self.budget, None, count=False)
 
     def statement(self, statement, path, depth):
+        if isinstance(statement, ast.IODeclaration):
+            statement = io_variable(statement)
         evaluator = Evaluator(path, self.budget)
         if isinstance(statement, ast.QubitDeclaration):
             size = evaluator.integer(statement.size) if statement.size is not None else 1
