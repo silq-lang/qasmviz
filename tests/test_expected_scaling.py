@@ -252,6 +252,33 @@ if(!(b==true)) { t q[0]; } else { t q[0]; t q[1]; t q[2]; }
                     reference = sum(k.conj().T @ matrix(x, z) @ k for k in kraus)
                     np.testing.assert_allclose(actual, reference, atol=2e-14, rtol=0)
 
+    def test_canonical_pauli_rotations_match_the_reference_unitaries(self):
+        from qiskit.circuit.library import RXGate, RYGate, RXXGate, RYYGate, RZZGate, RZXGate
+        for gate in (RXGate, RYGate, RXXGate, RYYGate, RZZGate, RZXGate):
+            for k in range(-4, 9):
+                operation = gate(k * math.pi / 4)
+                qs = tuple(range(operation.num_qubits))
+                events, t_cost = canonical_phase(operation.name, qs, operation.params[0])
+                circuit = QuantumCircuit(len(qs))
+                for event in events:
+                    getattr(circuit, event.value[0])(*event.wires)
+                self.assertTrue(Operator(circuit).equiv(Operator(operation)), (operation.name, k))
+                self.assertEqual(t_cost, k % 2)
+                self.assertEqual(_dynamic_t_cost(operation), k % 2)
+                self.assertEqual(sum(e.value[0] in ('t', 'tdg') for e in events), t_cost)
+
+    def test_pauli_rotation_feedback_agrees_with_born_probabilities(self):
+        from qiskit.circuit.library import RXXGate, RYYGate, RZXGate
+        for gate in (RXXGate, RYYGate, RZXGate):
+            circuit = QuantumCircuit(2, 1)
+            circuit.append(gate(math.pi / 2), [0, 1])
+            circuit.measure(1, 0)
+            with circuit.if_test((circuit.clbits[0], True)):
+                circuit.t(1)
+            paths = CircuitExecutor(circuit, _dynamic_t_cost, Budget()).run()
+            self.assertEqual(paths[0].counts['t-count'], Fraction(1, 2))
+            self.assertIsNone(_dynamic_t_cost(gate(math.nextafter(math.pi / 2, 0))))
+
     def test_only_exact_canonical_float_literals_are_recognized(self):
         for k in range(-8, 9):
             angle = k * math.pi / 4

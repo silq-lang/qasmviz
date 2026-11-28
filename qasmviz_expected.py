@@ -212,6 +212,24 @@ def canonical_phase(name, wires, angle):
         return None
     if name in ('p', 'u1', 'rz'):
         return tuple(Event('gate', tuple(wires), (word,)) for word in _PHASE_WORDS[quarter]), quarter % 2
+    if name in _AXES and len(wires) == len(_AXES[name]):
+        if quarter == 0:
+            return (), 0
+        # Rotate each Pauli axis to Z, then compute its parity on the last
+        # wire. Conjugating a single phase rotation this way preserves its
+        # T-count; its scalar global phase cancels in every probability.
+        basis = []
+        for axis, wire in zip(_AXES[name], wires):
+            if axis == 'y':
+                basis.append(('sdg', (wire,)))
+            if axis in 'xy':
+                basis.append(('h', (wire,)))
+        if len(wires) == 2:
+            basis.append(('cx', tuple(wires)))
+        inverse = {'h': 'h', 'sdg': 's', 'cx': 'cx'}
+        word = basis + [(g, (wires[-1],)) for g in _PHASE_WORDS[quarter]]
+        word.extend((inverse[g], qs) for g, qs in reversed(basis))
+        return tuple(Event('gate', qs, (g,)) for g, qs in word), quarter % 2
     if name in ('cp', 'cu1') and quarter in (0, 4):
         return (() if quarter == 0 else (Event('gate', tuple(wires), ('cz',)),)), 0
     return None
