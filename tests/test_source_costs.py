@@ -131,3 +131,19 @@ p(theta) q;"""
                      'qubit q; if(false){bit b;} b=measure q;'):
             with self.subTest(body=body):
                 self.assertIsNone(original_costs(openqasm3.parse(HEADER + 'int n; ' + body)))
+
+    def test_cli_costs_correlated_runtime_wire_selections_without_a_target(self):
+        source = HEADER + """qubit[3] q; bit b; bit m; int n; x q[0]; h q[2]; b=measure q[2];
+cx q[int(b)],q[1-int(b)]; m=measure q[1]; if(m){t q[2];}"""
+        run = subprocess.run([sys.executable, str(ROOT / 'qasmviz.py'), '--json'],
+                             input=source, text=True, capture_output=True, check=True)
+        result = json.loads(run.stdout)
+        self.assertEqual(result['gate-counts']['cx'], {'lower': 1, 'upper': 1})
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
+
+    def test_runtime_wire_validation_checks_each_distinct_scalar_bit(self):
+        prefix = HEADER + 'qubit[2] q; int n; bit a; bit b; '
+        for gate in ('cx q[int(a)],q[1-int(b)];', 'x q[int(a)+2];', 'x missing[int(b)];'):
+            with self.subTest(gate=gate):
+                self.assertIsNone(original_costs(openqasm3.parse(prefix + gate)))
+        self.assertIsNotNone(original_costs(openqasm3.parse(prefix + 'cx q[int(a)-1],q[int(a)];')))

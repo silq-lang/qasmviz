@@ -23,7 +23,7 @@ from qasmviz_basis import clifford_decomposition, validate_clifford_basis
 from qasmviz_clifford_qasm import clifford_definitions
 from qasmviz_phases import normalize_controlled_phases
 from qasmviz_constants import BIT_FUNCTIONS, ConstantEvaluationError, ConstantEvaluator
-from qasmviz_indices import SelectionError, bit_indices, prepare_import_range, select_indices
+from qasmviz_indices import SelectionError, bit_indices, prepare_import_range, scalar_index, select_indices
 from qasmviz_loops import Iterations, iterations, writes_name
 from qasmviz_inline import (
     DEFAULT_MAX_INLINE_STATEMENTS, InliningError, inline_subroutines, quantum_definitions,
@@ -107,15 +107,6 @@ def _nodes(value):
     elif isinstance(value, (list, tuple)):
         for item in value:
             yield from _nodes(item)
-
-
-def scalar_index(wire):
-    if (isinstance(wire, ast.IndexedIdentifier) and len(wire.indices) == 1
-            and isinstance(wire.indices[0], list) and len(wire.indices[0]) == 1):
-        index = wire.indices[0][0]
-        if not isinstance(index, (ast.RangeDefinition, ast.DiscreteSet)):
-            return index
-    return None
 
 
 def runtime_addressed(statement, mutable):

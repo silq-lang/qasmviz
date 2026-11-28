@@ -31,6 +31,15 @@ def select_indices(index, size, evaluator):
     return range(start, end + (1 if step > 0 else -1), step)
 
 
+def scalar_index(wire):
+    if (isinstance(wire, ast.IndexedIdentifier) and len(wire.indices) == 1
+            and isinstance(wire.indices[0], list) and len(wire.indices[0]) == 1):
+        index = wire.indices[0][0]
+        if not isinstance(index, (ast.RangeDefinition, ast.DiscreteSet)):
+            return index
+    return None
+
+
 def bit_indices(node, is_bit):
     """Two ordered indices for int(bit), optionally offset by an integer."""
     left = right = None

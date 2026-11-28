@@ -2,14 +2,16 @@
 
 from collections import ChainMap
 from dataclasses import dataclass, replace
+from itertools import product
 
 from openqasm3 import ast
 
 from qasmviz_constants import BIT_FUNCTIONS, ConstantEvaluationError, ConstantEvaluator
 from qasmviz_dynamic_costs import collect_dynamic_costs
 from qasmviz_depth import SerialMetrics
-from qasmviz_expected import Budget, Event, NotEasy, Path, canonical_phase, euler_model
+from qasmviz_expected import Budget, Event, NotEasy, Path, WorkLimit, canonical_phase, euler_model
 from qasmviz_expected_qasm import Cell, Executor, selected
+from qasmviz_indices import bit_indices, scalar_index
 from qasmviz_loops import nodes
 
 
@@ -123,6 +125,45 @@ class SourceValidator:
                     or not isinstance(bindings[name], ConstantEvaluationError)):
                 raise NotEasy('measurement target type or width mismatch')
 
+    def gate_selections(self, stmt, env):
+        try:
+            yield from self.executor.gate_wires(stmt, env)
+            return
+        except WorkLimit:
+            raise
+        except (NotEasy, ConstantEvaluationError):
+            pass
+
+        def is_bit(name):
+            cell = env.values.get(name)
+            return cell is not None and (isinstance(cell.type, ast.BoolType) or
+                    isinstance(cell.type, ast.BitType) and cell.type.size is None)
+
+        keys, choices = {}, []
+        for wire in stmt.qubits:
+            index = scalar_index(wire)
+            selection = bit_indices(index, is_bit)
+            if selection is None:
+                actual = self.executor.wires(wire, env)
+                if len(actual) != 1:
+                    raise NotEasy('runtime gate requires scalar operands')
+                choices.append((None, actual))
+                continue
+            key, indices = selection
+            cell = env.values.get(wire.name.name)
+            if (cell is None or cell.type != 'qubits' or
+                    any(not -len(cell.value) <= i < len(cell.value) for i in indices)):
+                raise NotEasy('runtime wire may be out of range')
+            position = keys.setdefault(key, len(keys))
+            choices.append((position, tuple(cell.value[i] for i in indices)))
+        if not keys:
+            raise NotEasy('unresolved gate operands')
+        # The logical source gate table caps the arity at three. Repeated
+        # reads of one selector share its bit in every candidate assignment.
+        for values in product((0, 1), repeat=len(keys)):
+            self.budget.spend(1 + len(choices))
+            yield tuple(wires[0 if key is None else values[key]] for key, wires in choices)
+
     def block(self, statements, outer, constants, *, top=False, loop=False, iterator=None):
         env = Path(values=outer.new_child(), track=False)
         bindings = constants.new_child()
@@ -180,7 +221,7 @@ class SourceValidator:
                 if model is None:
                     raise NotEasy('unsupported source gate')
                 self.models[id(stmt)] = model
-                for wires in self.executor.gate_wires(stmt, env):
+                for wires in self.gate_selections(stmt, env):
                     self.budget.spend(len(wires))
                     self.serial.gate(wires, model.t_cost)
                     if len(set(wires)) != len(stmt.qubits):
