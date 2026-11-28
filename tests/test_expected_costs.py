@@ -359,13 +359,34 @@ unused=measure q[1]; if(a) { t q[2]; } h q[1]; b=measure q[1]; if(b){ t q[2]; }"
             self.assertEqual(expected(report, 't-count'), Fraction(1, 2))
             self.assertEqual(expected(report, 'measurements'), 3)
 
+    def test_wide_readout_bank_with_many_live_corrections(self):
+        source = HEADER + 'qubit[24] q; qubit target; bit[24] b; h q; b=measure q;'
+        source += ' '.join(f'if(b[{i}]){{t target;}}' for i in range(24))
+        from qiskit_qasm3_import import parse
+        for report in (collect_dynamic_costs(openqasm3.parse(source)), circuit_costs(parse(source))):
+            self.assertEqual(expected(report, 't-count'), 12)
+            self.assertEqual(expected(report, 'measurements'), 24)
+            self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 12, 'denominator': 1})
+
+    def test_terminal_feedback_keeps_correlations_and_intervening_measurement_backaction(self):
+        source = HEADER + """qubit[2] q; bit a; bit b; bit c; h q[0]; cx q[0],q[1];
+a=measure q[0]; h q[0]; b=measure q[0]; c=measure q[1];
+if(a){t q[0];} if(b){t q[0];} if(!c){t q[0]; t q[0];}"""
+        from qiskit_qasm3_import import parse
+        for report in (collect_dynamic_costs(openqasm3.parse(source)), circuit_costs(parse(source))):
+            self.assertEqual(expected(report, 't-count'), 2)
+            self.assertEqual(expected(report, 'measurements'), 3)
+
     def test_path_limit_discards_partial_totals(self):
         circuit = QuantumCircuit(1, 8)
-        for bit in circuit.clbits:
+        for i, bit in enumerate(circuit.clbits):
             circuit.h(0)
             circuit.measure(0, bit)
             circuit.reset(0)
-        # All eight outcomes remain live until the second half.
+            if i == 1:
+                with circuit.if_test((circuit.clbits[0], True)):
+                    circuit.h(0)
+        # Earlier feedback changes a later measurement, and all eight stay live.
         for bit in circuit.clbits:
             with circuit.if_test((bit, True)):
                 circuit.t(0)

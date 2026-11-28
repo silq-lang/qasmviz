@@ -41,6 +41,12 @@ class Choice:
     branches: tuple  # false, true
 
 
+@dataclass
+class TerminalFeedback:
+    acquisition: list
+    corrections: list
+
+
 def plan(items, budget):
     """Check all result lifetimes before doing any probability work."""
     versions, last_read = {}, {}
@@ -69,6 +75,7 @@ def plan(items, budget):
             _count(counts, chunk.counts)
         return Quantum(tuple(events), counts.counts)
 
+    last_sample = max(last_read, default=-1)
     output, index = [], 0
     while index < len(items):
         budget.spend()
@@ -79,12 +86,22 @@ def plan(items, budget):
             continue
         if not isinstance(item, Sample):
             raise UnsupportedStream()
-        end = last_read[index]
+        start, end = index, last_read[index]
         index += 1
         common, branches = [], ([], [])
         while index <= end and isinstance(items[index], Quantum):
             common.append(items[index])
             index += 1
+        if index <= end and isinstance(items[index], Sample):
+            # No conditional operation precedes the last live readout in
+            # this suffix. Its marginals can all be measured on the same
+            # unconditional state, regardless of entanglement.
+            budget.spend(len(items) - start)
+            acquisition = items[start:last_sample + 1]
+            if any(isinstance(step, Choice) for step in acquisition):
+                raise UnsupportedStream()
+            output.append(TerminalFeedback(acquisition, items[last_sample + 1:]))
+            break
         while index <= end:
             step = items[index]
             if isinstance(step, Quantum):
@@ -108,6 +125,36 @@ def _count(path, counts, probability=1):
         path.count(name, None if count is None else probability * count)
 
 
+def _probability(path, sample, budget):
+    known = path.facts.probability(sample.wire) if path.facts is not None else None
+    return known if known is not None else probability_one(path.history, sample.wire, budget)
+
+
+def _terminal(path, batch, budget, marginals):
+    by_key = {}
+    for step in batch.acquisition:
+        budget.spend()
+        if isinstance(step, Sample):
+            probability = _probability(path, step, budget)
+            by_key[step.key] = probability
+            if marginals is not None:
+                marginals[step] = probability
+            path.count('measurements')
+            path.record(Event('discard', (step.wire,)), budget)
+        else:
+            _count(path, step.counts)
+            for event in step.events:
+                path.record(event, budget)
+    for step in batch.corrections:
+        budget.spend()
+        if isinstance(step, Choice):
+            probability = by_key[step.key]
+            _count(path, step.branches[0].counts, 1 - probability)
+            _count(path, step.branches[1].counts, probability)
+        else:
+            _count(path, step.counts)
+
+
 def execute(items, budget, marginals=None):
     path = Path()
     for item in items:
@@ -117,11 +164,12 @@ def execute(items, budget, marginals=None):
             for event in item.events:
                 path.record(event, budget)
             continue
+        if isinstance(item, TerminalFeedback):
+            _terminal(path, item, budget, marginals)
+            continue
         sample, common, branches = item
         wire = sample.wire
-        probability = path.facts.probability(wire) if path.facts is not None else None
-        if probability is None:
-            probability = probability_one(path.history, wire, budget)
+        probability = _probability(path, sample, budget)
         if marginals is not None:
             marginals[sample] = probability
         path.count('measurements')
