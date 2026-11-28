@@ -14,7 +14,8 @@ def fixed_t_depth(bound, prefix):
     layers, peak, count = {}, 0, 0
     try:
         for operands, schedule in prefix:
-            for wires, weight in schedule if isinstance(schedule, tuple) else ((operands, schedule),):
+            steps = schedule if isinstance(schedule, tuple) else ((operands, schedule),)
+            for wires, weight in steps:
                 if weight is None:
                     return None
                 layer = max((layers.get(wire, 0) for wire in wires), default=0) + weight
@@ -31,12 +32,13 @@ def fixed_t_depth(bound, prefix):
 
 def circuit_prefix(circuit, t_cost):
     from qiskit.circuit import Barrier, Gate
+    from qasmviz_expected_circuit import circuit_t_weight
     for instruction in circuit.data:
         op = instruction.operation
         if isinstance(op, Barrier):
             yield instruction.qubits, 0
         elif isinstance(op, Gate):
-            yield instruction.qubits, t_layer_weight(op.name, instruction.qubits, t_cost(op))
+            yield instruction.qubits, circuit_t_weight(op, instruction.qubits, t_cost(op))
         else:
             return
 

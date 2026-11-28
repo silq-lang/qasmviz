@@ -10,7 +10,7 @@ from qiskit.circuit import (
 from qiskit.circuit.classical import expr, types
 from qiskit.circuit.library import GlobalPhaseGate, get_standard_gate_name_mapping
 
-from qasmviz_expected import Event, NotEasy, PartialWord, Path, apply_retry, canonical_phase, euler_model, gate, measure, t_layer_weight
+from qasmviz_expected import Event, NotEasy, PartialWord, Path, apply_retry, canonical_phase, euler_model, gate, measure, quarter_turns, t_layer_weight
 from qasmviz_expected_stream import BitCopy, Choice, Quantum, Sample, UnsupportedStream, execute, plan, resolve_copies
 
 
@@ -27,6 +27,15 @@ def standard_gate_name(operation):
     name = operation.name.split('_o')[0] if isinstance(operation, ControlledGate) else operation.name
     standard = _STANDARD.get(name)
     return name if standard is not None and operation.base_class is standard.base_class else None
+
+
+def circuit_t_weight(operation, wires, cost):
+    if cost not in (3, 7) or len(wires) < 2:
+        return cost
+    name = standard_gate_name(operation)
+    if name is None or (name in ('cp', 'cu1') and quarter_turns(operation.params[0]) not in (2, 6)):
+        return cost
+    return t_layer_weight(name, wires, cost)
 
 
 class Executor:
@@ -394,7 +403,7 @@ class Executor:
         cost = self.t_cost(operation)
         path.count('t-count', cost)
         if path.layers is not None:
-            path.layer(wires, 1, t_layer_weight(name, wires, cost))
+            path.layer(wires, 1, circuit_t_weight(operation, wires, cost))
         if len(wires) == 2:
             path.count('2q-count')
         if operation.name == 'cx':

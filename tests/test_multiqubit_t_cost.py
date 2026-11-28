@@ -46,3 +46,23 @@ ctrl @ s q[0],q[1]; ccx q[2],q[3],q[4]; if(n==1){x q[5];}""")
         result = original_costs(program)
         self.assertEqual(result['t-count'], {'lower': 10, 'upper': 10})
         self.assertEqual(result['t-depth'], 4)
+
+    def test_custom_cost_callbacks_and_opaque_names_keep_their_own_weights(self):
+        from qiskit.circuit import Gate
+        from qasmviz_circuit_costs import collect_circuit_dynamic_costs
+        for op, weight in ((CPhaseGate(math.pi), 3), (Gate('ccx', 3, []), 7)):
+            def assigned(operation):
+                return weight if operation.name == op.name else 0
+            for in_branch in (False, True):
+                circ = QuantumCircuit(op.num_qubits + 1, 1)
+                if not in_branch:
+                    circ.append(op, range(op.num_qubits))
+                circ.h(op.num_qubits)
+                circ.measure(op.num_qubits, 0)
+                with circ.if_test((circ.clbits[0], True)):
+                    if in_branch:
+                        circ.append(op, range(op.num_qubits))
+                    else:
+                        circ.x(0)
+                result = collect_circuit_dynamic_costs(circ, assigned)
+                self.assertEqual(result['depth-bounds']['t-depth']['upper'], weight)
