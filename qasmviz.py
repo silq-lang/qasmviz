@@ -345,70 +345,31 @@ _CLIFFORD_GATES = {
 
 
 def _dyadic_t_cost(angle: float) -> int | None:
-    """
-    Return the exact T-count required to synthesize a rotation by ``angle``
-    radians, or None if exact ancilla-free Clifford+T synthesis is not possible.
-
-    A rotation by kπ/2^n (in lowest terms, k odd, n ≥ 0):
-      - n=0: multiple of π      → identity or Z/X up to Clifford → 0
-      - n=1: multiple of π/2    → S/Sdg or X/Y up to Clifford   → 0
-      - n=2: multiple of π/4    → T/Tdg up to Clifford           → 1
-      - n>2: not exactly representable in the Clifford+T group    → None
-
-    Returns None for n > 2 and for angles that are not dyadic rational
-    multiples of π; both cases require approximate synthesis whose cost
-    depends on the target precision ε.
-    """
-    # Normalise to [0, 2π).
-    turns = (angle / math.pi) % 2.0   # angle in units of π, mod 2
-
-    # Check if turns is close to a dyadic rational k/2^n for increasing n.
-    MAX_N = 2
-    for n in range(MAX_N + 1):
-        denom = 2 ** n
-        k = round(turns * denom)
-        if abs(turns - k / denom) < 1e-9:
-            # Reduce k/2^n to lowest terms by cancelling common factors of 2.
-            while n > 0 and k % 2 == 0:
-                k //= 2
-                n -= 1
-            # n is now the 2-adic order of the denominator in lowest terms.
-            # Clifford gates correspond to n ≤ 1 (multiples of π/2).
-            # n == 2 (multiples of π/4) cost exactly 1 T-gate.
-            # n > 2 cannot be exactly synthesized in ancilla-free Clifford+T;
-            # they require approximate synthesis whose cost depends on ε.
-            if n <= 1:
-                return 0
-            if n == 2:
-                return 1
-            return None
-    return None  # not a dyadic rational multiple of π
+    """T cost of a canonical multiple of pi/4, up to a global phase."""
+    from qasmviz_expected import quarter_turns
+    quarter = quarter_turns(angle)
+    return None if quarter is None else quarter % 2
 
 
 def _gate_t_cost(op) -> int | None:
-    """
-    Return the T-cost of a rotation gate operation.
-
-    For fixed-angle named gates (s, sdg, t, tdg), returns the known cost
-    directly.  For parameterized gates (rz, u, etc.), computes cost from
-    the angle.  For gates with multiple angle parameters (u, u2, u3), the
-    cost is the maximum over all parameters.
-
-    Returns None if any parameter requires approximate synthesis.
-    """
-    if op.name in _FIXED_T_COST:
-        return _FIXED_T_COST[op.name]
-    costs = []
+    """Count the T rotations in the standard single-qubit decomposition."""
+    from qasmviz_expected_circuit import standard_gate_name
+    name = standard_gate_name(op)
+    if name in _FIXED_T_COST:
+        return _FIXED_T_COST[name]
+    if name not in _ROTATION_GATES:
+        return None
+    total = 0
     for param in op.params:
         try:
             angle = float(param)
-        except (TypeError, Exception):
-            return None  # symbolic parameter — can't determine statically
-        c = _dyadic_t_cost(angle)
-        if c is None:
+        except (TypeError, ValueError, OverflowError):
             return None
-        costs.append(c)
-    return sum(costs)
+        cost = _dyadic_t_cost(angle)
+        if cost is None:
+            return None
+        total += cost
+    return total
 
 
 def rotation_metrics(circuit) -> tuple[int, int, int, int, dict[int | None, int]]:

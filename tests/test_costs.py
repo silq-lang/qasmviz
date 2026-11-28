@@ -54,6 +54,21 @@ class CostTests(unittest.TestCase):
         independent.t(1)
         self.assertEqual(t_metrics(independent), (2, 1))
 
+    def test_static_and_dynamic_rotations_require_the_same_canonical_angle(self):
+        from qasmviz import _dynamic_t_cost
+        from qiskit.circuit import Gate
+        for k in (0, 1, -2, 3, 8):
+            exact = k * (math.pi / 4)
+            for angle, weight in ((exact, k % 2), (math.nextafter(exact, math.inf), None),
+                                  (math.nextafter(exact, -math.inf), None)):
+                circ = QuantumCircuit(1)
+                circ.rz(angle, 0)
+                self.assertEqual(rotation_metrics(circ)[4], {weight: 1})
+                self.assertEqual(_dynamic_t_cost(circ.data[0].operation), weight)
+        circ = QuantumCircuit(1)
+        circ.append(Gate('rz', 1, [math.pi/4]), [0])
+        self.assertEqual(rotation_metrics(circ)[4], {None: 1})
+
     def test_weighted_rotation_depth(self):
         circuit = QuantumCircuit(1)
         circuit.rz(math.pi / 4, 0)
