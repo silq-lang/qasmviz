@@ -14,7 +14,7 @@ from qasmviz_constants import ConstantEvaluationError, ConstantEvaluator, Scalar
 from qasmviz_expected import Event, NotEasy, PartialWord, Path, apply_retry, gate, measure
 from qasmviz_expected_stream import BitCopy, Choice, Quantum, Sample, UnsupportedStream, execute, plan, resolve_copies
 from qasmviz_indices import SelectionError, select_indices
-from qasmviz_loops import iterations, nodes
+from qasmviz_loops import iterations, nodes, while_induction
 
 
 @dataclass(frozen=True)
@@ -169,6 +169,7 @@ class Executor:
         self.program, self.budget = program, budget
         self.qubits = 0
         self.definitions = {}
+        self.inductions = {}
 
     @staticmethod
     def retry_shape(loop):
@@ -200,9 +201,15 @@ class Executor:
                 self.budget.input(min(max(0, node.size.value), self.budget.limits.qubits))
             if isinstance(node, ast.BitType) and isinstance(node.size, ast.IntegerLiteral):
                 self.budget.input(min(max(0, node.size.value), self.budget.limits.integer_bits))
-            if require_easy and ((isinstance(node, ast.WhileLoop) and not self.retry_shape(node)) or
-                    isinstance(node, (ast.ExternDeclaration, ast.SubroutineDefinition,
-                                      ast.FunctionCall, ast.IODeclaration))):
+            if require_easy and isinstance(node, ast.WhileLoop) and not self.retry_shape(node):
+                if isinstance(node.while_condition, ast.BooleanLiteral) and not node.while_condition.value:
+                    continue
+                induction = while_induction(node)
+                if induction is None:
+                    raise NotEasy('unsupported expectation construct: WhileLoop')
+                self.inductions[id(node)] = induction
+            if require_easy and isinstance(node, (ast.ExternDeclaration, ast.SubroutineDefinition,
+                                                   ast.FunctionCall, ast.IODeclaration)):
                 raise NotEasy(f'unsupported expectation construct: {type(node).__name__}')
             if require_easy and isinstance(node, ast.ForInLoop):
                 try:
@@ -544,7 +551,18 @@ class Executor:
             body = statement.if_block if evaluator.evaluate(statement.condition).value else statement.else_block
             return self.block(body, [path], scoped=True, depth=depth + 1)
         elif isinstance(statement, ast.WhileLoop):
-            self.retry(statement, path)
+            induction = self.inductions.get(id(statement))
+            if induction is not None:
+                start = evaluator.evaluate(statement.while_condition.lhs)
+                steps = induction.count(statement, start, evaluator)
+                if steps > self.budget.limits.iterations:
+                    raise NotEasy('loop iteration limit reached')
+                paths = [path]
+                for _ in range(steps):
+                    paths = self.block(statement.block, paths, scoped=True, depth=depth + 1)
+                return paths
+            if not isinstance(statement.while_condition, ast.BooleanLiteral) or statement.while_condition.value:
+                self.retry(statement, path)
         elif isinstance(statement, ast.CompoundStatement):
             return self.block(statement.statements, [path], scoped=True, depth=depth + 1)
         elif isinstance(statement, ast.SwitchStatement):

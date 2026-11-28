@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from openqasm3 import ast
 
 from qasmviz_constants import ConstantEvaluationError, ConstantEvaluator
-from qasmviz_loops import iterations, nodes, writes_name
+from qasmviz_loops import iterations, nodes, while_induction, writes_name
 
 
 @dataclass(frozen=True)
@@ -131,13 +131,32 @@ class Analyzer:
 
     def block(self, statements, scope):
         flow = {'normal': {}}
-        for statement in statements:
+        for i, statement in enumerate(statements):
             prefix = flow.pop('normal', None)
             if prefix is None:
                 break
-            for exit_kind, cost in self.statement(statement, scope).items():
+            body = None
+            if i and isinstance(statement, ast.WhileLoop):
+                body = self.initialized_while(statement, statements[i - 1], scope)
+            if body is None:
+                body = self.statement(statement, scope)
+            for exit_kind, cost in body.items():
                 merge(flow, exit_kind, add(prefix, cost))
         return flow
+
+    def initialized_while(self, loop, initializer, scope):
+        if not isinstance(initializer, ast.ClassicalDeclaration) or initializer.init_expression is None:
+            return None
+        induction = while_induction(loop)
+        if induction is None or induction.name != initializer.identifier.name:
+            return None
+        evaluator = scope.evaluator()
+        try:
+            start = evaluator.cast(initializer.type, evaluator.evaluate(initializer.init_expression))
+            count = induction.count(loop, start, evaluator)
+        except ConstantEvaluationError:
+            return None
+        return self.repeat(self.block(loop.block, scope.child()), count)
 
     def statement(self, statement, scope):
         cost = {}
