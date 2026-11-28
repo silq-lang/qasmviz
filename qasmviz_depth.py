@@ -40,13 +40,14 @@ def circuit_prefix(circuit, t_cost):
             return
 
 
-def source_prefix(program, width):
+def source_prefix(program, width, gate_models=None):
     from openqasm3 import ast
     from qasmviz_expected_qasm import Executor
     budget = Budget()
     if width > budget.limits.qubits:
         return
     budget.input(len(program.statements) + width)
+    models = gate_models or {}
     executor, env = Executor(program, budget), Path(track=False)
     for statement in program.statements:
         budget.spend()
@@ -63,10 +64,13 @@ def source_prefix(program, width):
                 wires = range(executor.qubits)
             budget.spend(len(wires))
             yield wires, 0
-        elif isinstance(statement, ast.QuantumGate):
-            if statement.modifiers or statement.arguments:
+        elif isinstance(statement, ast.QuantumPhase) and not statement.modifiers and not statement.qubits:
+            continue
+        elif isinstance(statement, ast.QuantumGate) or id(statement) in models:
+            model = models.get(id(statement))
+            if model is None and (statement.modifiers or statement.arguments):
                 return
-            weight = int(statement.name.name in ('t', 'tdg'))
+            weight = int(statement.name.name in ('t', 'tdg')) if model is None else model.t_cost
             for wires in executor.gate_wires(statement, env):
                 budget.spend(len(wires))
                 yield wires, weight

@@ -7,7 +7,7 @@ from openqasm3 import ast
 
 from qasmviz_constants import ConstantEvaluationError, ConstantEvaluator, Scalar
 from qasmviz_dynamic_costs import collect_dynamic_costs
-from qasmviz_expected import Budget, NotEasy, Path, canonical_phase
+from qasmviz_expected import Budget, Event, NotEasy, Path, canonical_phase
 from qasmviz_expected_qasm import Executor, selected
 from qasmviz_loops import nodes
 
@@ -22,19 +22,60 @@ _CLASSICAL = (ast.ClassicalDeclaration, ast.ConstantDeclaration, ast.ClassicalAs
 
 @dataclass(frozen=True)
 class OriginalGate:
+    name: str
     t_cost: int | None
-    events: tuple | None
+    events: tuple
 
 
-def rotation_model(statement, evaluator, arity):
-    try:
-        angle = evaluator.evaluate(statement.arguments[0])
-    except ConstantEvaluationError:
-        return OriginalGate(None, None)
-    if angle.kind not in ('int', 'uint', 'float'):
-        return OriginalGate(None, None)
-    normalized = canonical_phase(statement.name.name, tuple(range(arity)), angle.value)
-    return OriginalGate(None, None) if normalized is None else OriginalGate(normalized[1], normalized[0])
+def original_gate(statement, evaluator):
+    phase = isinstance(statement, ast.QuantumPhase)
+    name = 'gphase' if phase else statement.name.name
+    arguments = [statement.argument] if phase else statement.arguments
+    if getattr(statement, 'duration', None) is not None:
+        return None
+    open_control = False
+    sign = 1
+    if statement.modifiers:
+        if len(statement.modifiers) != 1:
+            return None
+        modifier, = statement.modifiers
+        if modifier.modifier.name not in ('ctrl', 'negctrl'):
+            return None
+        if modifier.argument is not None and evaluator.integer(modifier.argument) != 1:
+            return None
+        open_control = modifier.modifier.name == 'negctrl'
+        name = {'gphase': 'p', 'x': 'cx', 'y': 'cy', 'z': 'cz', 'p': 'cp'}.get(name)
+        if phase:
+            # diag(exp(i*a), 1) and P(-a) differ by a scalar phase only.
+            sign = -1 if open_control else 1
+            open_control = False
+    arity = _ARITY.get(name)
+    if arity != len(statement.qubits):
+        return None
+    wires = tuple(range(arity))
+    events = (Event('gate', wires, (name,)),)
+    cost = None if name == 'ccx' else int(name in ('t', 'tdg'))
+    if name in ('p', 'rx', 'ry', 'rz', 'cp'):
+        if len(arguments) != 1:
+            return None
+        cost = None
+        try:
+            angle = evaluator.evaluate(arguments[0])
+        except ConstantEvaluationError:
+            pass
+        else:
+            if angle.kind not in ('int', 'uint', 'float'):
+                return None
+            normalized = canonical_phase(name, wires, sign * angle.value)
+            if normalized is not None:
+                events, cost = normalized
+    elif arguments:
+        return None
+    if open_control:
+        flip = (Event('gate', (0,), ('x',)),)
+        events = flip + events + flip
+        name += '_o0'
+    return OriginalGate(name, cost, events)
 
 
 def original_costs(program):
@@ -83,23 +124,16 @@ def original_costs(program):
             budget.spend()
             if getattr(node, 'annotations', None) or isinstance(node, ast.FunctionCall):
                 return None
-            if isinstance(node, ast.QuantumGate):
-                name = node.name.name
-                arity = _ARITY.get(name)
-                if node.modifiers or arity != len(node.qubits):
+            if isinstance(node, ast.QuantumPhase) and not node.modifiers and not node.qubits:
+                continue
+            if isinstance(node, (ast.QuantumGate, ast.QuantumPhase)):
+                model = original_gate(node, angles)
+                if model is None:
                     return None
-                if name in ('p', 'rx', 'ry', 'rz', 'cp'):
-                    if len(node.arguments) != 1:
-                        return None
-                    models[id(node)] = rotation_model(node, angles, arity)
-                else:
-                    if node.arguments:
-                        return None
-                    if name == 'ccx':
-                        models[id(node)] = OriginalGate(None, None)
+                models[id(node)] = model
                 for wires in executor.gate_wires(node, env):
                     budget.spend(len(wires))
-                    if len(set(wires)) != arity:
+                    if len(set(wires)) != len(node.qubits):
                         return None
             elif isinstance(node, ast.QuantumMeasurementStatement):
                 if not measurement_fits(node.measure.qubit, node.target):

@@ -141,8 +141,9 @@ class Analyzer:
 
     def statement(self, statement, scope):
         cost = {}
-        if isinstance(statement, ast.QuantumGate):
-            name = statement.name.name
+        model = self.gate_models.get(id(statement))
+        if isinstance(statement, ast.QuantumGate) or model is not None:
+            name = statement.name.name if model is None else model.name
             sizes = [self.operand_size(operand, scope) for operand in statement.qubits]
             if any(size.upper == 0 for size in sizes):
                 copies = Bound()
@@ -151,7 +152,6 @@ class Analyzer:
                 high = None if any(s.upper is None for s in sizes) else max((s.upper for s in sizes), default=1)
                 copies = Bound(low, high)
             cost = {'gate-count': copies, 'gate:' + name: copies}
-            model = self.gate_models.get(id(statement))
             weight = int(name in ('t', 'tdg')) if model is None else model.t_cost
             if weight is None and copies.upper != 0:
                 cost['t-count'] = Bound(0, None)
@@ -325,7 +325,7 @@ def collect_dynamic_costs(program, *, gate_models=None):
     result['gate-counts'] = {key[5:]: value.json() for key, value in sorted(counts.items())
                            if key.startswith('gate:') and value.upper != 0}
     from qasmviz_depth import add_depth_bounds, fixed_t_depth, source_depth_stream, source_prefix
-    result['t-depth'] = fixed_t_depth(result['t-count'], source_prefix(program, result['width']))
+    result['t-depth'] = fixed_t_depth(result['t-count'], source_prefix(program, result['width'], gate_models))
     from qasmviz_expected import attach_expected_counts
     from qasmviz_expected_qasm import execute_qasm
     marginals = {}

@@ -429,8 +429,8 @@ class Executor:
 
     def quantum_gate(self, statement, path, depth=0, *, count=True):
         self.budget.depth(depth)
-        name = statement.name.name
         model = self.gate_models.get(id(statement))
+        name = statement.name.name if model is None else model.name
         cost = int(name in ('t', 'tdg')) if model is None else model.t_cost
         for wires in self.gate_wires(statement, path):
             if count:
@@ -443,11 +443,8 @@ class Executor:
                 if name == 'cx':
                     path.count('cx-count')
             if model is not None:
-                if model.events is None:
-                    gate(path, name, wires, self.budget, None, count=False)
-                else:
-                    for event in model.events:
-                        path.record(Event(event.kind, tuple(wires[i] for i in event.wires), event.value), self.budget)
+                for event in model.events:
+                    path.record(Event(event.kind, tuple(wires[i] for i in event.wires), event.value), self.budget)
             elif statement.modifiers or statement.arguments:
                 # Compiled Clifford+T output has neither. A parameterized
                 # diagonal can still be skipped by a commutation proof.
@@ -486,7 +483,7 @@ class Executor:
             self.qubits += size
         elif isinstance(statement, ast.QuantumGateDefinition):
             self.definitions[statement.name.name] = statement
-        elif isinstance(statement, ast.QuantumGate):
+        elif isinstance(statement, ast.QuantumGate) or id(statement) in self.gate_models:
             self.quantum_gate(statement, path)
         elif isinstance(statement, ast.QuantumPhase):
             if statement.modifiers or statement.qubits:

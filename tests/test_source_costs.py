@@ -42,7 +42,7 @@ class OriginalSourceCostTests(unittest.TestCase):
     def test_unsupported_semantics_are_not_given_a_source_cost(self):
         for body in ('unknown q[0];', 'rz(1,2) q[0];', 'gate f a { t a; } f q[0];',
                      'cx q[0],q[0];', 'cx q[0];', 'x missing;', 'x q[2];',
-                     'bit b; b=measure q;', 'missing=measure q[0];', 'ctrl @ x q[0],q[1];', 'include "other.inc";'):
+                     'bit b; b=measure q;', 'missing=measure q[0];', 'ctrl(2) @ y q[0],q[1];', 'include "other.inc";'):
             with self.subTest(body=body):
                 program = openqasm3.parse(HEADER + 'qubit[2] q; int n; ' + body)
                 self.assertIsNone(original_costs(program))
@@ -84,3 +84,32 @@ ccx q[0],q[1],q[2]; b=measure q[2]; if(b){t q[2];}"""
         self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
         shadowed = original_costs(openqasm3.parse(prefix + 'if(n==1){int theta=2; p(theta) q;}'))
         self.assertIsNone(shadowed['expected-counts']['t-count'])
+
+    def test_controlled_source_gates_agree_with_imported_feedback(self):
+        from qiskit_qasm3_import import parse
+        from qasmviz_phases import normalize_controlled_phases
+        from test_expected_costs import circuit_costs
+
+        body = """qubit[3] q; bit b; h q[0]; negctrl @ gphase(-pi/4) q[0]; t q[0];
+h q[0]; b=measure q[0]; if(b){negctrl @ x q[1],q[2];} ctrl @ x q[1],q[2];
+gphase(pi/7); b=measure q[2]; if(b){t q[2];}"""
+        raw = original_costs(openqasm3.parse(HEADER + 'int n; ' + body))
+        imported = circuit_costs(normalize_controlled_phases(parse(HEADER + body)))
+        for metric in ('gate-count', 'gate-counts', 't-count', '2q-count', 'cx-count', 'measurements'):
+            self.assertEqual(raw[metric], imported[metric])
+            self.assertEqual(raw['expected-counts'][metric], imported['expected-counts'][metric])
+        self.assertEqual(raw['expected-counts']['gate-counts']['cx_o0'], {'numerator': 1, 'denominator': 2})
+        self.assertEqual(raw['expected-counts']['t-count'], {'numerator': 5, 'denominator': 2})
+
+    def test_open_control_applies_to_zero_and_preserves_synthesis_uncertainty(self):
+        source = HEADER + """int n; qubit[2] q; bit b; negctrl(1) @ y q[0],q[1];
+negctrl @ p(pi/7) q[0],q[1]; b=measure q[1]; if(b){t q[0];}"""
+        result = original_costs(openqasm3.parse(source))
+        self.assertEqual(result['expected-counts']['gate-counts']['t'], {'numerator': 1, 'denominator': 1})
+        self.assertIsNone(result['expected-counts']['t-count'])
+        self.assertEqual(set(result['gate-counts']), {'cy_o0', 'cp_o0', 't'})
+
+    def test_logical_t_depth_includes_controlled_phases_in_the_prefix(self):
+        result = original_costs(openqasm3.parse(HEADER + """qubit q;
+gphase(pi/3); ctrl @ gphase(pi/4) q; negctrl @ gphase(pi/4) q; int n; if(n==1){h q;}"""))
+        self.assertEqual(result['t-depth'], 2)
