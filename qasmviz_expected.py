@@ -324,9 +324,18 @@ def _pull_event(terms, event, budget):
         return _pull_gate(terms, event.value[0], event.wires, budget)
     if event.kind == 'instrument':
         common, branches = event.value
-        output = {}
+        # Summing the outcomes gives a trace-preserving local channel. Its
+        # adjoint fixes every Pauli that is identity on the entire channel.
+        budget.spend(len(event.wires) + len(terms))
+        touched = sum(1 << q for q in event.wires)
+        active, output = {}, {}
+        for word, coefficient in terms.items():
+            destination = active if (word[0] | word[1]) & touched else output
+            destination[word] = coefficient
+        if not active:
+            return terms
         for outcome, branch in enumerate(branches):
-            pulled = terms
+            pulled = active
             for item in reversed(branch):
                 pulled = _pull_event(pulled, item, budget)
             for item in reversed(common):
@@ -387,7 +396,9 @@ def _zero_expectation(history, wire, budget):
     is assumed. This covers function ancillas even with arbitrary phase gates.
     """
     words = {(0, 1 << wire)}
-    history = list(reversed(tuple(reversed(history))))
+    budget.spend(len(history))
+    history = list(reversed(history))
+    history.reverse()
     touched, prefix_masks = 0, []
     for event in history:
         budget.spend(len(event.wires))

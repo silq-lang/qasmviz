@@ -69,6 +69,34 @@ class ExactProbabilityTests(unittest.TestCase):
                         np.testing.assert_allclose(actual, matrix.conj().T @ pauli(x, z, n).to_matrix() @ matrix,
                                                    atol=2e-14, rtol=0)
 
+    def test_unconditional_feedback_only_pulls_observables_on_its_wires(self):
+        from qasmviz_expected import _pull_event
+        # The feedback may be arbitrarily long. An observable on qubit 2
+        # survives even if it is entangled with the instrument's inputs.
+        arm = (Event('gate', (1,), ('h',)),) * 2000
+        channel = Event('instrument', (0, 1), ((), ((), arm)))
+        spectator = {(0, 4): ONE}
+        self.assertEqual(_pull_event(spectator, channel, Budget(Limits(steps=3))), spectator)
+
+        # Some terms can overlap the channel even when others do not.
+        short = Event('instrument', (0, 1), ((), ((), arm[:1])))
+        local = {(0, 2): ONE}
+        result = _pull_event(local | spectator, short, Budget())
+        self.assertEqual(result, _pull_event(local, short, Budget()) | spectator)
+
+    def test_symbolic_fallback_checks_its_budget_before_copying_history(self):
+        from qasmviz_expected import WorkLimit, _zero_expectation
+
+        class LongHistory:
+            def __len__(self):
+                return 1000
+
+            def __reversed__(self):
+                raise AssertionError('traversed a history beyond the remaining work budget')
+
+        with self.assertRaises(WorkLimit):
+            _zero_expectation(LongHistory(), 0, Budget(Limits(steps=4)))
+
     def test_measurement_conditioning_and_reset_match_density_matrices(self):
         circuit = QuantumCircuit(3)
         circuit.h(0)
