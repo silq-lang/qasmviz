@@ -116,20 +116,23 @@ a=measure q[0]; if(a) { t q[0]; } b=measure q[1]; if(b) { t q[1]; }"""
         # Independently schedule each of the 512 possible correction patterns.
         # The path length is affine in the nine bits, so their marginals suffice.
         for mask in range(512):
-            clocks, ready = [0] * 31, [0] * 9
-            for gate, wires, key in operations:
-                layer = max(clocks[q] for q in wires)
-                if gate == 'if_else':
-                    layer = max(layer, ready[key]) + ((mask >> key) & 1)
-                else:
-                    layer += 1
-                    if gate == 'measure':
-                        ready[key] = layer
-                for q in wires:
-                    clocks[q] = layer
-            self.assertEqual(max(clocks), 135 + mask.bit_count())
-        self.assertEqual(circuit_costs(circuit)['expected-depths'],
-                         {'initial-state': 'zero', 'depth': {'numerator': 279, 'denominator': 2}})
+            for two_qubit, base in ((False, 135), (True, 88)):
+                clocks, ready = [0] * 31, [0] * 9
+                for gate, wires, key in operations:
+                    layer = max(clocks[q] for q in wires)
+                    if gate == 'if_else':
+                        # Each branch consists of a single controlled phase.
+                        layer = max(layer, ready[key]) + ((mask >> key) & 1)
+                    else:
+                        layer += int(not two_qubit or len(wires) == 2)
+                        if gate == 'measure':
+                            ready[key] = layer
+                    for q in wires:
+                        clocks[q] = layer
+                self.assertEqual(max(clocks), base + mask.bit_count())
+        self.assertEqual(circuit_costs(circuit)['expected-depths'], {'initial-state': 'zero',
+                         'depth': {'numerator': 279, 'denominator': 2},
+                         '2q-depth': {'numerator': 185, 'denominator': 2}})
 
     def test_maximum_of_two_parallel_paths_uses_the_joint_law(self):
         for prep, numerator, denominator in (('h q[1];', 3, 4), ('cx q[0],q[1];', 1, 2),
@@ -171,3 +174,17 @@ if(b){t q[0];} b=measure q[1]; if(b){t q[1];}"""
 reset q; b=measure q; if(b){t q; t q;}"""
         for report in (collect_dynamic_costs(openqasm3.parse(source)), circuit_costs(parse(source))):
             self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 1})
+
+    def test_expected_two_qubit_depth_includes_feedback_but_excludes_barriers(self):
+        source = HEADER + """qubit[5] q; bit b; h q[0]; cx q[0],q[1]; b=measure q[0];
+barrier q[2],q[3]; if(b) { cz q[2],q[3]; } cx q[3],q[4];"""
+        for report in (collect_dynamic_costs(openqasm3.parse(source)), circuit_costs(parse(source))):
+            self.assertEqual(report['depth-bounds']['2q-depth'], {'lower': 2, 'upper': 3})
+            self.assertEqual(report['expected-depths']['2q-depth'], {'numerator': 5, 'denominator': 2})
+
+    def test_parallel_two_qubit_gates_share_a_layer(self):
+        source = HEADER + """qubit[5] q; bit b; cx q[0],q[1]; cz q[2],q[3]; b=measure q[4];
+if(b){h q[1];}"""
+        for report in (collect_dynamic_costs(openqasm3.parse(source)), circuit_costs(parse(source))):
+            self.assertEqual(report['2q-depth'], 1)
+            self.assertNotIn('2q-depth', report.get('expected-depths', {}))

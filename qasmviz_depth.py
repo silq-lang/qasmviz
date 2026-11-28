@@ -78,7 +78,10 @@ def advance(clock, layers, metric, budget, latest=max, zero=0):
     """Update only the quantum wires involved in these instructions."""
     for wires, weight, t_weight in layers:
         budget.spend(1 + len(wires))
-        cost = weight if metric == 'depth' else t_weight
+        if metric == '2q-depth':
+            cost = int(weight != 0 and len(wires) == 2)
+        else:
+            cost = weight if metric == 'depth' else t_weight
         if cost is None:
             raise NotEasy('unknown gate layer cost')
         finish = latest([clock.get(q, zero) for q in wires] or [zero]) + cost
@@ -127,6 +130,8 @@ def depth_bounds(items, metric, budget):
 def add_depth_bounds(result, build_stream, marginals=None):
     from qasmviz_expected_stream import UnsupportedStream
     budget = Budget()
+    if result['2q-count']['upper'] == 0:
+        result['2q-depth'] = 0
     if result['width'] > budget.limits.qubits or result.get('clbits', 0) > budget.limits.integer_bits:
         return result
     try:
@@ -134,7 +139,7 @@ def add_depth_bounds(result, build_stream, marginals=None):
     except (NotEasy, UnsupportedStream, ConstantEvaluationError):
         return result
     bounds = {}
-    for metric in ('depth', 't-depth'):
+    for metric in ('depth', 't-depth', '2q-depth'):
         if result[metric] is not None:
             bounds[metric] = {'lower': result[metric], 'upper': result[metric]}
             continue

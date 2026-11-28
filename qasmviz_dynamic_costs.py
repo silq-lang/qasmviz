@@ -313,7 +313,7 @@ def collect_dynamic_costs(program):
     )], Scope())
     result = {
         'analysis': 'dynamic', 'bounds': 'conservative', 'width': declarations.width,
-        'depth': None, 't-depth': None,
+        'depth': None, 't-depth': None, '2q-depth': None,
     }
     for key in ('gate-count', 't-count', 'cx-count', '2q-count', 'measurements', 'resets'):
         result[key] = counts.get(key, Bound()).json()
@@ -374,6 +374,6 @@ def print_dynamic_costs(costs):
         print('Depth is not estimated.')
     if costs.get('expected-depths'):
         print('Expected logical depth (qubits initially zero):')
-        for key in ('depth', 't-depth'):
+        for key in ('depth', 't-depth', '2q-depth'):
             if key in costs['expected-depths']:
                 print(f"  {key}: {mixed_number(costs['expected-depths'][key])}")
