@@ -188,3 +188,38 @@ if(b){h q[1];}"""
         for report in (collect_dynamic_costs(openqasm3.parse(source)), circuit_costs(parse(source))):
             self.assertEqual(report['2q-depth'], 1)
             self.assertNotIn('2q-depth', report.get('expected-depths', {}))
+
+    def test_compiled_adder_expected_depth_uses_shared_correction_bits(self):
+        source = (ROOT / 'tests/circuits/adder-31.qasm').read_text()
+        text, program = compile_clifford_t_source_with_ast(source, optimization_level=3)
+        circuit = parse(text)
+        ops = []
+        for inst in circuit.data:
+            wires = [circuit.find_bit(q).index for q in inst.qubits]
+            bit = circuit.find_bit(inst.clbits[0]).index if inst.clbits else None
+            block_wires = []
+            if inst.operation.name == 'if_else':
+                block, = inst.operation.blocks
+                block_wires = [[wires[block.find_bit(q).index] for q in gate.qubits]
+                               for gate in block.data if gate.qubits]
+            ops.append((inst.operation.name, wires, bit, block_wires))
+        for mask in range(512):
+            ready, clock = [0] * 9, [0] * 31
+            for gate, wires, bit, block in ops:
+                if gate == 'if_else':
+                    for q in {q for qs in block for q in qs}:
+                        clock[q] = max(clock[q], ready[bit])
+                    if (mask >> bit) & 1:
+                        for qs in block:
+                            finish = 1 + max(clock[q] for q in qs)
+                            for q in qs:
+                                clock[q] = finish
+                elif wires:
+                    finish = 1 + max(clock[q] for q in wires)
+                    for q in wires:
+                        clock[q] = finish
+                    if gate == 'measure':
+                        ready[bit] = finish
+            self.assertEqual(max(clock), 135 + 4 * mask.bit_count() + (mask >> 8))
+        report = collect_dynamic_costs(program)
+        self.assertEqual(report['expected-depths']['depth'], {'numerator': 307, 'denominator': 2})

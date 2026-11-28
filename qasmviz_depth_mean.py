@@ -39,21 +39,23 @@ class Expressions:
             return True
         a, b = left.expr, right.expr
         gap = left.offset - right.offset
-        # Cancel a common timing prefix. Each conditional increment lies
-        # between zero and delta, regardless of the other outcomes. A short
-        # ancestor walk keeps comparisons constant-work on long carry chains.
+        coefficients = {}
+        # Cancel a common prefix and group increments by the measurement
+        # that selected them. This recognizes e.g. 1+4*b >= 5*b for both
+        # outcomes. At most eight terms are visited per comparison.
         for _ in range(8):
             if a == b:
-                return gap >= 0
+                break
             newer = max(a, b)
             if newer not in self.increments:
                 return False
-            parent, delta = self.increments[newer]
+            parent, sample, delta = self.increments[newer]
             if a == newer:
-                a, gap = parent, gap + min(0, delta)
+                a = parent
             else:
-                b, gap = parent, gap - max(0, delta)
-        return a == b and gap >= 0
+                b, delta = parent, -delta
+            coefficients[sample] = coefficients.get(sample, 0) + delta
+        return a == b and gap + sum(min(0, c) for c in coefficients.values()) >= 0
 
     def latest(self, values):
         candidate = max(values, key=lambda v: (v.high, v.low))
@@ -76,7 +78,7 @@ class Expressions:
             delta = right.offset - left.offset
             mean = None if left.mean is None or probability is None else left.mean + delta * probability
             expr = self.intern(('add', left.expr, sample, delta))
-            self.increments[expr] = (left.expr, delta)
+            self.increments[expr] = (left.expr, sample, delta)
             return Layer(expr, left.offset, lo, hi, mean)
         term = ('if', sample, left.expr, left.offset, right.expr, right.offset)
         return Layer(self.intern(term), 0, lo, hi, None)
