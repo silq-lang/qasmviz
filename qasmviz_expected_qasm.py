@@ -12,6 +12,7 @@ from openqasm3 import ast
 from qasmviz_constants import ConstantEvaluationError, ConstantEvaluator, Scalar
 from qasmviz_expected import Event, NotEasy, Path, gate, measure
 from qasmviz_expected_stream import Choice, Quantum, Sample, UnsupportedStream, execute, plan
+from qasmviz_indices import SelectionError, select_indices
 from qasmviz_loops import iterations
 
 
@@ -126,23 +127,15 @@ def selected(node, path, budget):
             raise NotEasy('multidimensional operand')
         index = index[0]
     evaluator = Evaluator(path, budget)
-    if index is None:
-        indices = range(size)
-    elif isinstance(index, ast.DiscreteSet):
-        if len(index.values) > budget.limits.qubits:
-            raise NotEasy('operand size limit reached')
-        indices = [evaluator.integer(v) for v in index.values]
-    elif isinstance(index, ast.RangeDefinition):
-        step = evaluator.integer(index.step) if index.step is not None else 1
-        if not step:
-            raise NotEasy('zero slice step')
-        start = evaluator.integer(index.start) if index.start is not None else (0 if step > 0 else size - 1)
-        end = evaluator.integer(index.end) if index.end is not None else (size - 1 if step > 0 else 0)
-        indices = range(start, end + (1 if step > 0 else -1), step)
-    else:
-        indices = [evaluator.integer(index)]
-    if len(indices) > budget.limits.qubits or any(not 0 <= i < size for i in indices):
-        raise NotEasy('operand index out of range or size limit reached')
+    if isinstance(index, ast.DiscreteSet) and len(index.values) > budget.limits.qubits:
+        raise NotEasy('operand size limit reached')
+    try:
+        indices = select_indices(index, size, evaluator)
+    except SelectionError as exc:
+        raise NotEasy(str(exc)) from exc
+    if len(indices) > budget.limits.qubits:
+        raise NotEasy('operand size limit reached')
+    budget.spend(len(indices))
     return name, tuple(indices)
 
 

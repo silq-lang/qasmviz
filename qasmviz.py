@@ -2604,7 +2604,15 @@ def main() -> None:
             qc = _qasm2_mod.loads(qasm3_code)
         else:
             # Reuse the AST already parsed for Clifford+T path selection.
-            qc = convert(program) if args.clifford_t else parse(qasm3_code)
+            if ':' in qasm3_code:
+                import openqasm3
+                from qasmviz_indices import prepare_import_indices
+                if not args.clifford_t:
+                    program = openqasm3.parse(qasm3_code)
+                prepare_import_indices(program)
+                qc = convert(program)
+            else:
+                qc = convert(program) if args.clifford_t else parse(qasm3_code)
 
         qc = normalize_controlled_phases(qc)
         if not args.no_cancel_swaps:

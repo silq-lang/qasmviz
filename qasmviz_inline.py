@@ -15,6 +15,7 @@ import openqasm3
 from openqasm3 import ast
 
 from qasmviz_constants import ConstantEvaluationError, ConstantEvaluator
+from qasmviz_indices import SelectionError, select_indices
 from qasmviz_loops import nodes, writes_name
 
 
@@ -281,20 +282,10 @@ class Inliner:
             evaluator = scope.evaluator()
             scalar = not isinstance(index, (ast.RangeDefinition, ast.DiscreteSet))
             try:
-                if isinstance(index, ast.RangeDefinition):
-                    step = evaluator.integer(index.step) if index.step is not None else 1
-                    if step == 0:
-                        raise error(index, 'quantum slice step must not be zero')
-                    start = evaluator.integer(index.start) if index.start is not None else (0 if step > 0 else len(base.members) - 1)
-                    end = evaluator.integer(index.end) if index.end is not None else (len(base.members) - 1 if step > 0 else 0)
-                    indices = range(start, end + (1 if step > 0 else -1), step)
-                elif isinstance(index, ast.DiscreteSet):
-                    indices = [evaluator.integer(v) for v in index.values]
-                else:
-                    indices = [evaluator.integer(index)]
-                if any(i < 0 or i >= len(base.members) for i in indices):
-                    raise error(expression, 'quantum argument index is out of range')
+                indices = select_indices(index, len(base.members), evaluator)
                 members = tuple(base.members[i] for i in indices)
+            except SelectionError as exc:
+                raise error(expression, f'quantum argument {exc}') from exc
             except ConstantEvaluationError:
                 if not scalar:
                     raise error(expression, 'quantum array arguments require constant selections')

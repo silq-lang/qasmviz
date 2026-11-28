@@ -15,7 +15,7 @@ import openqasm3
 from openqasm3 import ast
 from openqasm3.parser import qasm3Lexer
 from qiskit.exceptions import QiskitError
-from qiskit_qasm3_import import parse as import_quantum
+from qiskit_qasm3_import import convert as import_quantum
 from qiskit_qasm3_import.exceptions import ConversionError
 
 from qasmviz_clifford_t import CLIFFORD_T_BASIS, clifford_t_pass_manager
@@ -23,6 +23,7 @@ from qasmviz_basis import clifford_decomposition, validate_clifford_basis
 from qasmviz_clifford_qasm import clifford_definitions
 from qasmviz_phases import normalize_controlled_phases
 from qasmviz_constants import ConstantEvaluationError, ConstantEvaluator
+from qasmviz_indices import prepare_import_range
 from qasmviz_loops import Iterations, iterations, writes_name
 from qasmviz_inline import (
     DEFAULT_MAX_INLINE_STATEMENTS, InliningError, inline_subroutines, quantum_definitions,
@@ -216,10 +217,12 @@ class _Compiler:
         if isinstance(node, list):
             return [_Compiler.index(item, scope) for item in node]
         if isinstance(node, ast.RangeDefinition):
-            return ast.RangeDefinition(*(
+            folded = ast.RangeDefinition(*(
                 _Compiler.index(item, scope) if item is not None else None
                 for item in (node.start, node.end, node.step)
             ))
+            prepare_import_range(folded)
+            return folded
         if isinstance(node, ast.DiscreteSet):
             return ast.DiscreteSet([_Compiler.index(item, scope) for item in node.values])
         try:
@@ -275,7 +278,7 @@ class _Compiler:
             if self.width is not None and len(scope.qubit_operands) + folded.size.value > self.width:
                 raise _error(statement, f'circuit has more qubits than --width {self.width}')
         try:
-            circuit = import_quantum(openqasm3.dumps(ast.Program([folded], version="3.0")))
+            circuit = import_quantum(ast.Program([folded], version="3.0"))
         except (ConversionError, QiskitError) as exc:
             raise _error(statement, f"qubit sizes must be compile-time expressions supported by Qiskit: {exc}") from exc
         name = statement.qubit.name
@@ -348,9 +351,9 @@ class _Compiler:
             if isinstance(node, ast.Identifier) and node.name in scope.classical_names:
                 raise _error(node, f"{node.name!r} in a quantum operation requires classical evaluation; "
                              "use literal parameters and static qubit indices for this initial compiler")
-        source = openqasm3.dumps(ast.Program(scope.preamble + folded, version="3.0"))
+        region_program = ast.Program(scope.preamble + folded, version="3.0")
         try:
-            original = normalize_controlled_phases(import_quantum(source))
+            original = normalize_controlled_phases(import_quantum(region_program))
             if original.num_qubits != len(scope.qubit_operands):
                 raise _error(region[0], "quantum block refers to undeclared qubits")
             if original.parameters:
