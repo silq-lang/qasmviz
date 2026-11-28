@@ -113,6 +113,5 @@ def collect_circuit_dynamic_costs(circuit, t_cost):
     marginals = {}
     attach_expected_counts(result, lambda budget: execute_circuit(circuit, t_cost, budget, marginals))
     add_depth_bounds(result, lambda budget: circuit_depth_stream(circuit, t_cost, budget), marginals)
-    if circuit.num_qubits == 1 and serial_circuit(circuit):
-        add_serial_depth(result)
+    add_serial_depth(result, serial_circuit(circuit, t_cost))
     return result

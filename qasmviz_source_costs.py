@@ -7,6 +7,7 @@ from openqasm3 import ast
 
 from qasmviz_constants import BIT_FUNCTIONS, ConstantEvaluationError, ConstantEvaluator
 from qasmviz_dynamic_costs import collect_dynamic_costs
+from qasmviz_depth import SerialMetrics
 from qasmviz_expected import Budget, Event, NotEasy, Path, canonical_phase, euler_model
 from qasmviz_expected_qasm import Cell, Executor, selected
 from qasmviz_loops import nodes
@@ -93,6 +94,7 @@ class SourceValidator:
         self.budget = Budget()
         self.executor = Executor(program, self.budget)
         self.models = {}
+        self.serial = SerialMetrics()
         self.standard_gates = False
 
     def expression(self, expression, env):
@@ -113,6 +115,8 @@ class SourceValidator:
 
     def measurement(self, operand, target, env, bindings):
         wires = self.executor.wires(operand, env)
+        for wire in wires:
+            self.serial.touch('depth', (wire,))
         if target is not None:
             name, indices = selected(target, env, self.budget)
             if (not isinstance(env.values[name].type, ast.BitType) or len(wires) != len(indices)
@@ -178,6 +182,7 @@ class SourceValidator:
                 self.models[id(stmt)] = model
                 for wires in self.executor.gate_wires(stmt, env):
                     self.budget.spend(len(wires))
+                    self.serial.gate(wires, model.t_cost)
                     if len(set(wires)) != len(stmt.qubits):
                         raise NotEasy('overlapping gate operands')
             elif isinstance(stmt, ast.QuantumMeasurementStatement):
@@ -185,7 +190,10 @@ class SourceValidator:
             elif isinstance(stmt, (ast.QuantumBarrier, ast.QuantumReset)):
                 operands = [stmt.qubits] if isinstance(stmt, ast.QuantumReset) else stmt.qubits
                 for operand in operands:
-                    self.executor.wires(operand, env)
+                    wires = self.executor.wires(operand, env)
+                    if isinstance(stmt, ast.QuantumReset):
+                        for wire in wires:
+                            self.serial.touch('depth', (wire,))
             elif isinstance(stmt, ast.ClassicalAssignment):
                 self.expression(stmt.lvalue, env)
                 self.expression(stmt.rvalue, env)
@@ -229,4 +237,4 @@ def original_costs(program):
         return None
     if not validator.standard_gates:
         return None
-    return collect_dynamic_costs(program, gate_models=validator.models)
+    return collect_dynamic_costs(program, gate_models=validator.models, serial=validator.serial.witnesses.keys())

@@ -327,7 +327,7 @@ class Analyzer:
         return flow
 
 
-def collect_dynamic_costs(program, *, gate_models=None):
+def collect_dynamic_costs(program, *, gate_models=None, serial=None):
     analyzer = Analyzer(gate_models)
     counts = total(analyzer.block(program.statements, Scope()))
     declarations = Analyzer()
@@ -350,8 +350,10 @@ def collect_dynamic_costs(program, *, gate_models=None):
     marginals = {}
     attach_expected_counts(result, lambda budget: execute_qasm(program, budget, marginals, gate_models))
     add_depth_bounds(result, lambda budget: source_depth_stream(program, budget, gate_models), marginals)
-    if result['width'] == 1 and serial_source(program, gate_models or {}):
-        add_serial_depth(result)
+    if serial is None and result['width'] == 1 and serial_source(program, gate_models or {}):
+        serial = ('depth', 't-depth', '2q-depth')
+    if serial is not None:
+        add_serial_depth(result, serial)
     return result
 
 

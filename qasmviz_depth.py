@@ -248,30 +248,66 @@ def serial_source(program, models):
     return True
 
 
-def serial_circuit(circuit):
+class SerialMetrics:
+    """A shared physical wire serializes all positive layers for a metric."""
+    def __init__(self):
+        self.witnesses = dict.fromkeys(('depth', 't-depth', '2q-depth'))
+
+    def touch(self, metric, wires):
+        if metric not in self.witnesses:
+            return
+        old = self.witnesses[metric]
+        common = set(wires) if old is None else old.intersection(wires)
+        if common:
+            self.witnesses[metric] = common
+        else:
+            del self.witnesses[metric]
+
+    def gate(self, wires, t_cost):
+        self.touch('depth', wires)
+        if len(wires) == 2:
+            self.touch('2q-depth', wires)
+        if t_cost is None or (t_cost > 1 and len(wires) > 1):
+            # A decomposition may run T gates on different physical wires.
+            self.witnesses.pop('t-depth', None)
+        elif t_cost:
+            self.touch('t-depth', wires)
+
+
+def serial_circuit(circuit, t_cost):
     from qiskit.circuit import (Barrier, BreakLoopOp, ContinueLoopOp, ForLoopOp, Gate, IfElseOp,
                                 Measure, Reset, Store, SwitchCaseOp, WhileLoopOp)
     from qiskit.circuit.library import GlobalPhaseGate
-    pending = [circuit]
+    serial = SerialMetrics()
+    pending = [(circuit, None)]
     while pending:
-        for instruction in pending.pop().data:
+        block, mapping = pending.pop()
+        for instruction in block.data:
             op = instruction.operation
+            wires = instruction.qubits if mapping is None else tuple(mapping[q] for q in instruction.qubits)
             if isinstance(op, (ForLoopOp, IfElseOp, SwitchCaseOp, WhileLoopOp)):
-                pending.extend(op.blocks)
-            elif isinstance(op, Gate) and op.num_qubits == 1:
-                continue
-            elif op.base_class not in (Barrier, BreakLoopOp, ContinueLoopOp, Measure, Reset, Store, GlobalPhaseGate):
-                return False
-    return True
+                pending.extend((body, dict(zip(body.qubits, wires))) for body in op.blocks)
+            elif op.base_class in (Reset, Measure):
+                for wire in wires:
+                    serial.touch('depth', (wire,))
+            elif isinstance(op, Gate) and wires:
+                serial.gate(wires, t_cost(op) if 't-depth' in serial.witnesses else None)
+            elif op.base_class not in (Barrier, BreakLoopOp, ContinueLoopOp, Store, GlobalPhaseGate):
+                return ()
+            if not serial.witnesses:
+                return ()
+    return serial.witnesses.keys()
 
 
-def add_serial_depth(result):
-    """On one wire every counted gate, measurement and reset is serialized."""
+def add_serial_depth(result, serial):
+    """When all positive layers are serialized, add their counts pathwise."""
     from fractions import Fraction
     observed = result['expected-counts']
-    bounds = result.setdefault('depth-bounds', {})
     for metric, counts in (('depth', ('gate-count', 'measurements', 'resets')),
                            ('t-depth', ('t-count',)), ('2q-depth', ('2q-count',))):
+        if metric not in serial:
+            continue
+        bounds = result.setdefault('depth-bounds', {})
         lower = sum(result[key]['lower'] for key in counts)
         highs = [result[key]['upper'] for key in counts]
         upper = None if None in highs else sum(highs)
@@ -282,6 +318,11 @@ def add_serial_depth(result):
         bounds[metric] = {'lower': lower, 'upper': upper}
         if lower == upper:
             result[metric] = lower
+            if 'expected-depths' in result:
+                means = result['expected-depths']
+                means.pop(metric, None)
+                if len(means) == 1:
+                    del result['expected-depths']
         elif all(observed.get(key) is not None for key in counts):
             mean = sum((Fraction(**observed[key]) for key in counts), Fraction(0))
             means = result.setdefault('expected-depths', {'initial-state': 'zero'})

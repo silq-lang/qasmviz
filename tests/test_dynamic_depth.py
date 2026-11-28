@@ -258,3 +258,44 @@ class SingleWireDepthTests(unittest.TestCase):
         with circuit.if_test((circuit.clbits[0], True)):
             circuit.t(0)
         self.assertIsNone(circuit_costs(circuit)['depth'])
+
+    def test_shared_physical_wires_prove_depth_with_integer_control(self):
+        from qasmviz_source_costs import original_costs
+        source = HEADER + """qubit[3] q; int i; bit b; h q[0]; b=measure q[0]; i=int(b)+1;
+if(i>1){cx q[0],q[1]; cx q[0],q[2]; t q[0];}"""
+        result = original_costs(openqasm3.parse(source))
+        self.assertEqual(result['expected-depths']['depth'], {'numerator': 7, 'denominator': 2})
+        self.assertEqual(result['expected-depths']['2q-depth'], {'numerator': 1, 'denominator': 1})
+
+    def test_only_two_qubit_layers_are_serial_with_disjoint_one_qubit_work(self):
+        from qiskit import QuantumCircuit
+        from qiskit.circuit.classical import expr
+        from qasmviz_source_costs import original_costs
+        source = HEADER + """qubit[4] q; bit m; int i; h q[0]; m=measure q[0]; i=int(m)+1;
+h q[3]; t q[3]; if(i>1){cx q[0],q[1]; cx q[2],q[0]; t q[1];}"""
+        circ = QuantumCircuit(4, 1)
+        circ.h(0)
+        circ.measure(0, 0)
+        circ.h(3)
+        circ.t(3)
+        with circ.if_test(expr.logic_and(circ.clbits[0], True)):
+            circ.cx(0, 1)
+            circ.cx(2, 0)
+            circ.t(1)
+        for report in (original_costs(openqasm3.parse(source)), circuit_costs(circ)):
+            self.assertEqual(report['expected-depths']['2q-depth'], {'numerator': 1, 'denominator': 1})
+            self.assertNotIn('t-depth', report['expected-depths'])
+            self.assertNotIn('depth', report['expected-depths'])
+
+    def test_overlapping_blocks_use_outer_wires_for_the_serial_proof(self):
+        from qiskit import QuantumCircuit
+        from qiskit.circuit.classical import expr
+        circ = QuantumCircuit(4, 1)
+        circ.h(3)
+        circ.measure(3, 0)
+        branch = QuantumCircuit(2)
+        branch.cx(0, 1)
+        for operands in ([1, 2], [3, 1]):
+            circ.if_else(expr.logic_and(circ.clbits[0], True), branch, None, operands, [])
+        result = circuit_costs(circ)
+        self.assertEqual(result['expected-depths']['2q-depth'], {'numerator': 1, 'denominator': 1})
