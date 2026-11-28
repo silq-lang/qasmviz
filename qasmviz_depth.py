@@ -1,6 +1,6 @@
 """Logical layer counts for dynamic circuits, with bounded proof work."""
 
-from qasmviz_expected import Budget, NotEasy, Path
+from qasmviz_expected import Budget, NotEasy, Path, t_layer_weight
 from qasmviz_constants import ConstantEvaluationError
 
 
@@ -13,16 +13,17 @@ def fixed_t_depth(bound, prefix):
         return 0
     layers, peak, count = {}, 0, 0
     try:
-        for wires, weight in prefix:
-            if weight is None:
-                break
-            layer = max((layers.get(wire, 0) for wire in wires), default=0) + weight
-            for wire in wires:
-                layers[wire] = layer
-            peak = max(peak, layer)
-            count += weight
-            if count == total:
-                return peak
+        for operands, schedule in prefix:
+            for wires, weight in schedule if isinstance(schedule, tuple) else ((operands, schedule),):
+                if weight is None:
+                    return None
+                layer = max((layers.get(wire, 0) for wire in wires), default=0) + weight
+                for wire in wires:
+                    layers[wire] = layer
+                peak = max(peak, layer)
+                count += weight
+                if count == total:
+                    return peak
     except (NotEasy, ConstantEvaluationError):
         pass
     return None
@@ -35,7 +36,7 @@ def circuit_prefix(circuit, t_cost):
         if isinstance(op, Barrier):
             yield instruction.qubits, 0
         elif isinstance(op, Gate):
-            yield instruction.qubits, t_cost(op)
+            yield instruction.qubits, t_layer_weight(op.name, instruction.qubits, t_cost(op))
         else:
             return
 
@@ -73,7 +74,7 @@ def source_prefix(program, width, gate_models=None):
             weight = int(statement.name.name in ('t', 'tdg')) if model is None else model.t_cost
             for wires in executor.gate_wires(statement, env):
                 budget.spend(len(wires))
-                yield wires, weight
+                yield wires, t_layer_weight(model.name if model else statement.name.name, wires, weight)
         else:
             return
 
@@ -82,6 +83,9 @@ def advance(clock, layers, metric, budget, latest=max, zero=0):
     """Update only the quantum wires involved in these instructions."""
     for wires, weight, t_weight in layers:
         budget.spend(1 + len(wires))
+        if metric == 't-depth' and isinstance(t_weight, tuple):
+            advance(clock, ((q, 0, t) for q, t in t_weight), metric, budget, latest, zero)
+            continue
         if metric == '2q-depth':
             cost = int(weight != 0 and len(wires) == 2)
         else:

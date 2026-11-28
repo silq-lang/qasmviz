@@ -56,7 +56,7 @@ class ExactProbabilityTests(unittest.TestCase):
         # Independent numerical matrix checks of all exact symbolic rules.
         mapping = get_standard_gate_name_mapping()
         for name in ('h', 'x', 'y', 'z', 's', 'sdg', 'sx', 'sxdg', 'cx', 'cy', 'cz',
-                     'swap', 'iswap', 'ecr', 'dcx', 't', 'tdg', 'ccx'):
+                     'swap', 'iswap', 'ecr', 'dcx', 't', 'tdg', 'ccx', 'ccz', 'cs', 'csdg'):
             operation = mapping[name]
             n, matrix = operation.num_qubits, Operator(operation).data
             for x in range(1 << n):
@@ -200,7 +200,7 @@ h q[2]; m=measure q[2]; reset q[2]; if(m) { cz q[0],q[1]; }
             circuit.t(2)
         result = circuit_costs(circuit)
         self.assertEqual(expected(result, 'gate-counts', 't'), Fraction(1, 4))
-        self.assertIsNone(expected(result, 't-count'))  # The existing model leaves CCX's T cost unknown.
+        self.assertEqual(expected(result, 't-count'), 7 + Fraction(1, 4))
 
     def test_negative_controls_preserve_function_ancilla_probabilities(self):
         circuit = QuantumCircuit(2, 1)

@@ -10,7 +10,7 @@ from qiskit.circuit import (
 from qiskit.circuit.classical import expr, types
 from qiskit.circuit.library import GlobalPhaseGate, get_standard_gate_name_mapping
 
-from qasmviz_expected import Event, NotEasy, PartialWord, Path, apply_retry, canonical_phase, gate, measure
+from qasmviz_expected import Event, NotEasy, PartialWord, Path, apply_retry, canonical_phase, gate, measure, t_layer_weight
 from qasmviz_expected_stream import BitCopy, Choice, Quantum, Sample, UnsupportedStream, execute, plan, resolve_copies
 
 
@@ -393,7 +393,8 @@ class Executor:
         # Quantum normalization must not override the bounds' cost model.
         cost = self.t_cost(operation)
         path.count('t-count', cost)
-        path.layer(wires, 1, cost)
+        if path.layers is not None:
+            path.layer(wires, 1, t_layer_weight(name, wires, cost))
         if len(wires) == 2:
             path.count('2q-count')
         if operation.name == 'cx':

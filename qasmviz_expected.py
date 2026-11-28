@@ -214,6 +214,23 @@ _CCX = (
     ('t', (1,)), ('t', (2,)), ('h', (2,)), ('cx', (0, 1)),
     ('t', (0,)), ('tdg', (1,)), ('cx', (0, 1)),
 )
+_CS = (('t', (0,)), ('t', (1,)), ('cx', (0, 1)), ('tdg', (1,)), ('cx', (0, 1)))
+_CSDG = tuple(({'t': 'tdg', 'tdg': 't'}.get(g, g), qs) for g, qs in _CS)
+_CCZ = (('h', (2,)),) + _CCX + (('h', (2,)),)
+
+
+def t_layer_weight(name, wires, cost):
+    # Multi-qubit source gates count once for logical depth. Schedule the
+    # individual T gates of the chosen ancilla-free circuit for T-depth.
+    if cost == 3 and len(wires) == 2 and name.split('_o')[0] in ('cs', 'csdg', 'cp', 'cu1'):
+        word = _CS
+    elif cost == 7 and len(wires) == 3 and name.split('_o')[0] in ('ccx', 'ccz'):
+        word = _CCX
+    else:
+        return cost
+    return tuple((tuple(wires[i] for i in indices), int(g in ('t', 'tdg'))) for g, indices in word)
+
+
 _DIAGONAL = frozenset(('diagonal', 'rz', 'p', 'u1', 'cp', 'cu1', 'crz', 'cs', 'csdg', 'ccz'))
 _AXES = {'rx': 'x', 'ry': 'y', 'rxx': 'xx', 'ryy': 'yy', 'rzz': 'zz', 'rzx': 'zx'}
 _PHASE_WORDS = ((), ('t',), ('s',), ('s', 't'), ('z',), ('z', 't'), ('sdg',), ('tdg',))
@@ -257,8 +274,11 @@ def canonical_phase(name, wires, angle):
         word = basis + [(g, (wires[-1],)) for g in _PHASE_WORDS[quarter]]
         word.extend((inverse[g], qs) for g, qs in reversed(basis))
         return tuple(Event('gate', qs, (g,)) for g, qs in word), quarter % 2
-    if name in ('cp', 'cu1') and quarter in (0, 4):
-        return (() if quarter == 0 else (Event('gate', tuple(wires), ('cz',)),)), 0
+    if name in ('cp', 'cu1') and len(wires) == 2:
+        if quarter in (0, 4):
+            return (() if quarter == 0 else (Event('gate', tuple(wires), ('cz',)),)), 0
+        if quarter in (2, 6):
+            return (Event('gate', tuple(wires), ('cs' if quarter == 2 else 'csdg',)),), 3
     return None
 
 
@@ -293,19 +313,21 @@ def _pull_gate(terms, name, wires, budget):
             if ((x & az).bit_count() + (z & ax).bit_count()) % 2 == 0:
                 _add_term(output, (x, z), coefficient, budget)
                 continue
+        if name in ('ccx', 'ccz', 'cs', 'csdg'):
+            if name == 'ccx':
+                controls, target = mask ^ (1 << wires[-1]), 1 << wires[-1]
+                if not x & controls and not z & target:
+                    _add_term(output, (x, z), coefficient, budget)
+                    continue
+            word = {'ccx': _CCX, 'ccz': _CCZ, 'cs': _CS, 'csdg': _CSDG}[name]
+            expanded = {(x, z): coefficient}
+            for g, positions in reversed(word):
+                expanded = _pull_gate(expanded, g, tuple(wires[i] for i in positions), budget)
+            for pauli, value in expanded.items():
+                _add_term(output, pauli, value, budget)
+            continue
         if name in _DIAGONAL or name in _AXES:
             raise SymbolicPhase(f'unsupported gate in measurement dependencies: {name}')
-        if name == 'ccx':
-            controls, target = mask ^ (1 << wires[-1]), 1 << wires[-1]
-            if not x & controls and not z & target:
-                _add_term(output, (x, z), coefficient, budget)
-                continue
-            expanded = {(x, z): coefficient}
-            for gate, positions in reversed(_CCX):
-                expanded = _pull_gate(expanded, gate, tuple(wires[i] for i in positions), budget)
-            for word, value in expanded.items():
-                _add_term(output, word, value, budget)
-            continue
         action = _clifford_action(name, arity) if arity <= 2 else None
         if action is None:
             raise NotEasy(f'unsupported gate in measurement dependencies: {name}')

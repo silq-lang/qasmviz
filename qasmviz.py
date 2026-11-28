@@ -505,7 +505,11 @@ def _dynamic_t_cost(operation):
         return 0
     if name in ('cp', 'cu1'):
         quarter = quarter_turns(operation.params[0])
-        return 0 if quarter in (0, 4) else None
+        return {0: 0, 2: 3, 4: 0, 6: 3}.get(quarter)
+    if name in ('cs', 'csdg'):
+        return 3
+    if name in ('ccx', 'ccz'):
+        return 7
     if name in _ROTATION_GATES or name in ('rxx', 'ryy', 'rzz', 'rzx'):
         # Use the same serialized-angle convention as the probability proof.
         # For U gates this counts the rotations in their Euler decomposition.

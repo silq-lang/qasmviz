@@ -75,7 +75,7 @@ if(b && n==1){p(pi/4) q[1]; cp(pi) q[0],q[1];}"""
         source = HEADER + """qubit[3] q; int n=0; bit b; h q[0]; h q[1];
 ccx q[0],q[1],q[2]; b=measure q[2]; if(b){t q[2];}"""
         report = original_costs(openqasm3.parse(source))
-        self.assertIsNone(report['expected-counts']['t-count'])
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 29, 'denominator': 4})
         self.assertEqual(report['expected-counts']['gate-counts']['t'], {'numerator': 1, 'denominator': 4})
 
     def test_only_unshadowed_constants_fix_source_rotation_angles(self):

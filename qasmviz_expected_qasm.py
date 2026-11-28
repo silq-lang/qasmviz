@@ -11,7 +11,7 @@ from itertools import count
 from openqasm3 import ast
 
 from qasmviz_constants import BIT_FUNCTIONS, ConstantEvaluationError, ConstantEvaluator, Scalar, bit_function
-from qasmviz_expected import Event, NotEasy, PartialWord, Path, apply_retry, gate, measure
+from qasmviz_expected import Event, NotEasy, PartialWord, Path, apply_retry, gate, measure, t_layer_weight
 from qasmviz_expected_stream import BitCopy, Choice, Quantum, Sample, UnsupportedStream, execute, plan, resolve_copies
 from qasmviz_indices import SelectionError, select_indices
 from qasmviz_loops import iterations, nodes, while_induction
@@ -452,7 +452,8 @@ class Executor:
         cost = int(name in ('t', 'tdg')) if model is None else model.t_cost
         for wires in self.gate_wires(statement, path):
             if count:
-                path.layer(wires, 1, cost)
+                if path.layers is not None:
+                    path.layer(wires, 1, t_layer_weight(name, wires, cost))
                 path.count('gate-count')
                 path.count('gate:' + name)
                 path.count('t-count', cost)

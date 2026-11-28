@@ -104,11 +104,12 @@ if(b) { t q[0]; } else { t q[1]; t q[1]; t q[1]; reset q[0]; }
         self.assertBound(costs(circuit), 't-count', 0, 1)
 
     def test_unknown_gate_and_symbolic_rotation_have_unknown_t_upper_bound(self):
-        for gate in ('ccx', 'rz'):
+        from qiskit.circuit import Gate
+        for gate in ('opaque', 'rz'):
             circuit = QuantumCircuit(3, 1)
             with circuit.if_test((circuit.clbits[0], True)):
-                if gate == 'ccx':
-                    circuit.ccx(0, 1, 2)
+                if gate == 'opaque':
+                    circuit.append(Gate('opaque', 3, []), [0, 1, 2])
                 else:
                     circuit.rz(Parameter('a'), 0)
             self.assertBound(costs(circuit), 't-count', 0, None)
@@ -147,7 +148,7 @@ if(b) { t q[0]; } else { t q[1]; t q[1]; t q[1]; reset q[0]; }
 
     def test_other_controlled_phases_keep_unknown_t_costs(self):
         for constructor in (CPhaseGate, CU1Gate):
-            for angle in (math.pi / 2, math.nextafter(math.pi, math.inf), Parameter('theta')):
+            for angle in (math.pi / 4, math.nextafter(math.pi / 2, math.inf), math.nextafter(math.pi, math.inf), Parameter('theta')):
                 for state in (0, 1):
                     with self.subTest(gate=constructor.__name__, angle=angle, control=state):
                         circuit = QuantumCircuit(3, 1)

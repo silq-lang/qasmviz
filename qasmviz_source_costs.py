@@ -41,17 +41,20 @@ def original_gate(statement, evaluator):
         if modifier.argument is not None and evaluator.integer(modifier.argument) != 1:
             return None
         open_control = modifier.modifier.name == 'negctrl'
-        name = {'gphase': 'p', 'x': 'cx', 'y': 'cy', 'z': 'cz', 'p': 'cp'}.get(name)
+        name = {'gphase': 'p', 'x': 'cx', 'y': 'cy', 'z': 'cz', 'p': 'cp',
+                's': 'cs', 'sdg': 'csdg', 'cx': 'ccx', 'cz': 'ccz'}.get(name)
         if phase:
             # diag(exp(i*a), 1) and P(-a) differ by a scalar phase only.
             sign = -1 if open_control else 1
             open_control = False
     arity = _ARITY.get(name)
+    if statement.modifiers and name in ('cs', 'csdg', 'ccz'):
+        arity = 3 if name == 'ccz' else 2
     if arity != len(statement.qubits):
         return None
     wires = tuple(range(arity))
     events = (Event('gate', wires, (name,)),)
-    cost = None if name == 'ccx' else int(name in ('t', 'tdg'))
+    cost = {'ccx': 7, 'ccz': 7, 'cs': 3, 'csdg': 3}.get(name, int(name in ('t', 'tdg')))
     if name in ('p', 'rx', 'ry', 'rz', 'cp'):
         if len(arguments) != 1:
             return None
@@ -71,7 +74,7 @@ def original_gate(statement, evaluator):
     if open_control:
         flip = (Event('gate', (0,), ('x',)),)
         events = flip + events + flip
-        name += '_o0'
+        name += '_o2' if name in ('ccx', 'ccz') else '_o0'
     return OriginalGate(name, cost, events)
 
 
