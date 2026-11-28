@@ -155,7 +155,7 @@ def add_depth_bounds(result, build_stream, marginals=None):
             marginals = {}
         try:
             if not marginals or any(sample not in marginals for _, sample in live_readouts(items, budget)):
-                execute(plan(items, budget), budget, marginals, partial=True)
+                execute(plan(items, budget), budget, marginals, partial=True, need_marginals=True)
         except (UnsupportedStream, NotEasy):
             pass  # A later proof can still be independent of a missing marginal.
         means = {}

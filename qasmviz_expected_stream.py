@@ -6,6 +6,7 @@ of this correction uses its marginal probability; no independence is assumed.
 """
 
 from dataclasses import dataclass, field
+from itertools import chain
 
 from qasmviz_expected import Event, NotEasy, Path, WorkLimit, probability_one
 
@@ -170,45 +171,77 @@ def _probability(path, sample, budget, partial):
         return None
 
 
-def sample_probability(path, sample, budget, partial, marginals):
-    if marginals is None:
-        return _probability(path, sample, budget, partial)
-    if sample not in marginals:
-        marginals[sample] = _probability(path, sample, budget, partial)
-    return marginals[sample]
+def sample_probability(path, sample, budget, partial, marginals, required):
+    if marginals is not None and sample in marginals:
+        return marginals[sample]
+    if required:
+        value = _probability(path, sample, budget, partial)
+    else:
+        value = path.facts.probability(sample.wire) if path.facts is not None else 0
+        if value is None:
+            return None  # A later depth query can still ask for this marginal.
+    if marginals is not None:
+        marginals[sample] = value
+    return value
 
 
-def _terminal(path, batch, budget, marginals, partial):
-    by_key = {}
+def _terminal(path, batch, budget, marginals, need_marginals, partial):
+    totals = {}
+    for step in batch.corrections:
+        budget.spend()
+        if isinstance(step, Choice):
+            if step.key not in totals:
+                totals[step.key] = (Path(), Path())
+            for total, arm in zip(totals[step.key], step.branches):
+                _count(total, arm.counts)
+        else:
+            _count(path, step.counts)
     for step in batch.acquisition:
         budget.spend()
         if isinstance(step, Sample):
-            by_key[step.key] = sample_probability(path, step, budget, partial, marginals)
+            branches = totals[step.key]
+            required = need_marginals or branches[0].counts != branches[1].counts
+            probability = sample_probability(path, step, budget, partial, marginals, required)
+            _choice_counts(path, branches, probability)
             path.count('measurements')
             path.record(Event('discard', (step.wire,)), budget)
         else:
             _count(path, step.counts)
             for event in step.events:
                 path.record(event, budget)
-    unresolved = {}
-    for step in batch.corrections:
+
+
+def _record_feedback(path, wire, probability, common, branches, budget):
+    if probability in (0, 1):
+        # A certain Z measurement leaves the joint state unchanged.
+        for event in chain(common.events, branches[int(probability)].events):
+            path.record(event, budget)
+        return
+    left, right = (arm.events for arm in branches)
+    end = min(len(left), len(right))
+    shared = 0
+    while shared < end:
         budget.spend()
-        if isinstance(step, Choice):
-            probability = by_key[step.key]
-            if probability is None:
-                if step.key not in unresolved:
-                    unresolved[step.key] = (Path(), Path())
-                for total, arm in zip(unresolved[step.key], step.branches):
-                    _count(total, arm.counts)
-            else:
-                _choice_counts(path, step.branches, probability)
-        else:
-            _count(path, step.counts)
-    for branches in unresolved.values():
-        _choice_counts(path, branches, None)
+        if left[-1 - shared] != right[-1 - shared]:
+            break
+        shared += 1
+    suffix = left[len(left) - shared:]
+    if shared:
+        left, right = left[:-shared], right[:-shared]
+    if left or right:
+        touched = {q for event in chain(common.events, left, right) for q in event.wires}
+        path.record(Event('instrument', (wire,) + tuple(sorted(touched - {wire})),
+                          (common.events, (left, right))), budget)
+    else:
+        # An unread result still dephases its qubit, even with equal arms.
+        path.record(Event('discard', (wire,)), budget)
+        for event in common.events:
+            path.record(event, budget)
+    for event in suffix:
+        path.record(event, budget)
 
 
-def execute(items, budget, marginals=None, *, partial=False):
+def execute(items, budget, marginals=None, *, partial=False, need_marginals=False):
     path = Path()
     for item in items:
         budget.spend()
@@ -218,16 +251,14 @@ def execute(items, budget, marginals=None, *, partial=False):
                 path.record(event, budget)
             continue
         if isinstance(item, TerminalFeedback):
-            _terminal(path, item, budget, marginals, partial)
+            _terminal(path, item, budget, marginals, need_marginals, partial)
             continue
         sample, common, branches = item
         wire = sample.wire
-        probability = sample_probability(path, sample, budget, partial, marginals)
+        required = need_marginals or branches[0].counts != branches[1].counts
+        probability = sample_probability(path, sample, budget, partial, marginals, required)
         path.count('measurements')
         _count(path, common.counts)
         _choice_counts(path, branches, probability)
-        touched = {q for event in common.events for q in event.wires}
-        touched.update(q for branch in branches for event in branch.events for q in event.wires)
-        path.record(Event('instrument', (wire,) + tuple(sorted(touched - {wire})),
-                          (common.events, tuple(branch.events for branch in branches))), budget)
+        _record_feedback(path, wire, probability, common, branches, budget)
     return [path]

@@ -15,7 +15,7 @@ from qiskit.circuit.library import get_standard_gate_name_mapping
 from qiskit.quantum_info import DensityMatrix, Operator, Pauli
 
 from qasmviz import _dynamic_t_cost
-from qasmviz_expected import Budget, Event, Limits, NotEasy, ONE, Path, _pull_event, canonical_phase
+from qasmviz_expected import Budget, Event, Limits, NotEasy, ONE, Path, _pull_event, canonical_phase, probability_one
 from qasmviz_expected_circuit import Executor as CircuitExecutor
 from qasmviz_expected_qasm import Executor as SourceExecutor
 from qasmviz_qasm3 import compile_clifford_t_source_with_ast
@@ -383,6 +383,39 @@ if(!(b==true)) { t q[0]; } else { t q[0]; t q[1]; t q[2]; }
             circuit.t(2)
         path, = CircuitExecutor(circuit, _dynamic_t_cost, Budget()).run()
         self.assertEqual(path.counts['gate:t'], Fraction(1, 2))
+
+    def test_certain_feedback_keeps_facts_from_its_reachable_arm(self):
+        from unittest.mock import patch
+        circuit = QuantumCircuit(3, 2)
+        circuit.measure(0, 0)
+        with circuit.if_test((circuit.clbits[0], False)):
+            circuit.h(1)
+            circuit.cx(1, 2)
+        circuit.h(2)
+        circuit.measure(2, 1)
+        with circuit.if_test((circuit.clbits[1], True)):
+            circuit.t(0)
+        with patch('qasmviz_expected_stream.probability_one', wraps=probability_one) as queries:
+            path, = CircuitExecutor(circuit, _dynamic_t_cost, Budget()).run()
+        self.assertLessEqual(queries.call_count, 1)
+        self.assertEqual(path.counts['t-count'], Fraction(1, 2))
+
+    def test_equal_arms_skip_odds_but_preserve_measurement_backaction(self):
+        circuit = QuantumCircuit(2, 2)
+        circuit.h(0)
+        circuit.t(0)
+        circuit.h(0)  # Irrational odds for the first readout.
+        circuit.measure(0, 0)
+        with circuit.if_test((circuit.clbits[0], True)) as otherwise:
+            circuit.x(1)
+        with otherwise:
+            circuit.x(1)
+        circuit.h(0)  # Any Z-diagonal mixture is now fair in Z.
+        circuit.measure(0, 1)
+        with circuit.if_test((circuit.clbits[1], True)):
+            circuit.t(1)
+        path, = CircuitExecutor(circuit, _dynamic_t_cost, Budget()).run()
+        self.assertEqual(path.counts['t-count'], Fraction(3, 2))
 
     def test_changing_a_function_witness_invalidates_the_relation(self):
         circuit = QuantumCircuit(2, 1)
