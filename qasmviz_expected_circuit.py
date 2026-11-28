@@ -1,6 +1,7 @@
 """Bounded classical execution of Qiskit circuits for exact expected counts."""
 
 import operator
+from dataclasses import dataclass
 
 from qiskit.circuit import (
     Barrier, BoxOp, BreakLoopOp, CASE_DEFAULT, ClassicalRegister, Clbit, ContinueLoopOp,
@@ -19,6 +20,12 @@ _BINARY = {
     'EQUAL': operator.eq, 'NOT_EQUAL': operator.ne, 'LESS': operator.lt,
     'LESS_EQUAL': operator.le, 'GREATER': operator.gt, 'GREATER_EQUAL': operator.ge,
 }
+
+
+@dataclass(frozen=True)
+class PartialUint:
+    value: int
+    known: int
 
 
 def standard_gate_name(operation):
@@ -87,6 +94,12 @@ class Executor:
             return key, polarity == bool(condition[1])
         if isinstance(condition, expr.Var):
             return self.condition_bit(condition.var, cmap, depth + 1)
+        if (isinstance(condition, expr.Index) and isinstance(condition.target, expr.Var)
+                and isinstance(condition.target.var, ClassicalRegister)
+                and isinstance(condition.index, expr.Value)):
+            register, index = condition.target.var, condition.index.value
+            if isinstance(index, int) and 0 <= index < len(register):
+                return cmap[register[index]], True
         if isinstance(condition, expr.Unary) and condition.op.name == 'LOGIC_NOT':
             key, polarity = self.condition_bit(condition.operand, cmap, depth + 1)
             return key, not polarity
@@ -155,15 +168,22 @@ class Executor:
         if isinstance(value, expr.Var):
             if isinstance(value.var, (Clbit, ClassicalRegister)):
                 return self.read(value.var, path, cmap, depth + 1)
-            if value.var not in path.values:
+            raw = path.values.get(value.var)
+            if raw is None or isinstance(raw, PartialUint):
                 raise NotEasy('classical input is unknown')
-            return path.values[value.var]
+            return raw
         if isinstance(value, expr.Index):
-            target = self.read(value.target, path, cmap, depth + 1)
-            index = self.read(value.index, path, cmap, depth + 1)
-            if not 0 <= index < value.target.type.width:
-                raise NotEasy('classical index out of range')
-            return bool((target >> index) & 1)
+            index = self.index(value, path, cmap, depth)
+            if isinstance(value.target, expr.Var):
+                target = value.target.var
+                if isinstance(target, ClassicalRegister):
+                    return self.read(target[index], path, cmap, depth + 1)
+                partial = path.values.get(target)
+                if isinstance(partial, PartialUint):
+                    if not (partial.known >> index) & 1:
+                        raise NotEasy('classical input is unknown')
+                    return bool((partial.value >> index) & 1)
+            return bool((self.read(value.target, path, cmap, depth + 1) >> index) & 1)
         if isinstance(value, expr.Cast):
             raw = self.read(value.operand, path, cmap, depth + 1)
             if isinstance(value.type, types.Bool):
@@ -196,7 +216,28 @@ class Executor:
                 return _BINARY[name](left, right)
         raise NotEasy('unsupported classical expression')
 
+    def index(self, node, path, cmap, depth):
+        index = self.read(node.index, path, cmap, depth + 1)
+        width = node.target.type.width
+        if width > self.budget.limits.integer_bits or not 0 <= index < width:
+            raise NotEasy('classical index out of range or width limit reached')
+        return index
+
     def write(self, target, value, path, cmap):
+        if isinstance(target, expr.Index) and isinstance(target.target, expr.Var):
+            index = self.index(target, path, cmap, 0)
+            var = target.target.var
+            if isinstance(var, ClassicalRegister):
+                path.values[cmap[var[index]]] = bool(value)
+            else:
+                mask = 1 << index
+                full = (1 << target.target.type.width) - 1
+                old = path.values.get(var, PartialUint(0, 0))
+                bits, known = (old.value, old.known) if isinstance(old, PartialUint) else (old, full)
+                bits = (bits | mask) if value else (bits & ~mask)
+                known |= mask
+                path.values[var] = bits if known == full else PartialUint(bits, known)
+            return
         if isinstance(target, expr.Var):
             target = target.var
         if isinstance(target, Clbit):

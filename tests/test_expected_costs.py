@@ -268,6 +268,41 @@ switch(n) { case 0 { t q; } case 1 { t q; t q; } default { h q; } }
             self.assertAlmostEqual(float(expected(result, 'gate-count')),
                                    9 + sum(p * cost for p, _, cost in states))
 
+    def test_qiskit_index_reads_and_writes_only_the_selected_register_bit(self):
+        circuit = QuantumCircuit(1, 6)
+        reg = circuit.cregs[0]
+        circuit.h(0)
+        circuit.measure(0, reg[3])
+        circuit.store(expr.index(reg, 1), expr.index(reg, 3))
+        with circuit.if_test(expr.index(reg, 1)):
+            circuit.t(0)
+        self.assertEqual(expected(circuit_costs(circuit), 't-count'), Fraction(1, 2))
+
+    def test_partially_initialized_uint_has_only_its_written_bits(self):
+        from qiskit.circuit.classical import types
+        for selector, want in ((0, 1), (1, None)):
+            circuit = QuantumCircuit(1)
+            word = expr.Var.new('word', types.Uint(2))
+            circuit.add_uninitialized_var(word)
+            circuit.store(expr.index(word, 0), True)
+            with circuit.if_test(expr.index(word, selector)):
+                circuit.t(0)
+            self.assertEqual(expected(circuit_costs(circuit), 't-count'), want)
+
+    def test_uint_bit_stores_can_initialize_and_then_overwrite_a_word(self):
+        from qiskit.circuit.classical import types
+        circuit = QuantumCircuit(1)
+        word = expr.Var.new('word', types.Uint(2))
+        circuit.add_uninitialized_var(word)
+        circuit.store(expr.index(word, 1), True)
+        circuit.store(expr.index(word, 0), False)
+        with circuit.if_test(expr.equal(word, 2)):
+            circuit.t(0)
+        circuit.store(expr.index(word, 1), False)
+        with circuit.if_test(expr.equal(word, 0)):
+            circuit.t(0)
+        self.assertEqual(expected(circuit_costs(circuit), 't-count'), 2)
+
     def test_qiskit_counted_loop_retains_measurement_correlations(self):
         circuit = QuantumCircuit(1, 1)
         circuit.h(0)
