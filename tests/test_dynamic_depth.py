@@ -1,9 +1,11 @@
+from contextlib import redirect_stdout
+from io import StringIO
 import unittest
 
 import openqasm3
 from qiskit_qasm3_import import parse
 
-from qasmviz_dynamic_costs import collect_dynamic_costs
+from qasmviz_dynamic_costs import collect_dynamic_costs, print_dynamic_costs
 from qasmviz_qasm3 import compile_clifford_t_source_with_ast
 from test_expected_costs import circuit_costs, HEADER, ROOT
 
@@ -64,3 +66,67 @@ if(b) { t q[0]; t q[0]; } if(!b) { t q[1]; t q[1]; }'''
         report = circuit_costs(circuit)
         self.assertNotIn('depth-bounds', report)
         self.assertIsNone(report['depth'])
+
+    def test_expected_depth_of_one_optional_t_layer(self):
+        source = HEADER + 'qubit[2] q; bit b; h q[0]; b=measure q[0]; if(b) { t q[1]; }'
+        for report in (collect_dynamic_costs(openqasm3.parse(source)), circuit_costs(parse(source))):
+            self.assertEqual(report['expected-depths'], {'initial-state': 'zero',
+                'depth': {'numerator': 5, 'denominator': 2},
+                't-depth': {'numerator': 1, 'denominator': 2}})
+            output = StringIO()
+            with redirect_stdout(output):
+                print_dynamic_costs(report)
+            self.assertIn('Expected logical depth (qubits initially zero):\n  depth: 2 + 1/2',
+                          output.getvalue())
+
+    def test_reused_guard_can_add_correlated_layers(self):
+        source = HEADER + """qubit q; bit b; h q; b=measure q;
+if(b) { t q; } if(b) { t q; } if(!b) { t q; }"""
+        for report in (collect_dynamic_costs(openqasm3.parse(source)), circuit_costs(parse(source))):
+            self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 3, 'denominator': 2})
+
+    def test_only_the_variable_metric_gets_an_expected_depth(self):
+        source = HEADER + 'qubit q; bit b; b=measure q; if(b) { x q; }'
+        for report in (collect_dynamic_costs(openqasm3.parse(source)), circuit_costs(parse(source))):
+            self.assertEqual(report['expected-depths'], {'initial-state': 'zero',
+                'depth': {'numerator': 1, 'denominator': 1}})
+
+    def test_competing_paths_do_not_take_the_maximum_of_marginal_means(self):
+        from qasmviz_depth import circuit_depth_stream
+        from qasmviz_depth_mean import expected_depth
+        from qasmviz_expected import Budget
+        from qasmviz_expected_stream import Sample
+        from fractions import Fraction
+        from qasmviz import _dynamic_t_cost
+        source = HEADER + """qubit[2] q; bit a; bit b; h q[0]; h q[1];
+a=measure q[0]; if(a) { t q[0]; } b=measure q[1]; if(b) { t q[1]; }"""
+        budget = Budget()
+        items = circuit_depth_stream(parse(source), _dynamic_t_cost, budget)
+        marginals = {item: Fraction(1, 2) for item in items if isinstance(item, Sample)}
+        self.assertIsNone(expected_depth(items, 't-depth', marginals, budget))
+
+    def test_adder_critical_path_grows_by_one_per_taken_correction(self):
+        source = (ROOT / 'tests/circuits/adder-31.qasm').read_text()
+        circuit = parse(source)
+        operations = []
+        for inst in circuit.data:
+            wires = tuple(circuit.find_bit(q).index for q in inst.qubits)
+            key = circuit.find_bit(inst.clbits[0]).index if inst.clbits else None
+            operations.append((inst.operation.name, wires, key))
+        # Independently schedule each of the 512 possible correction patterns.
+        # The path length is affine in the nine bits, so their marginals suffice.
+        for mask in range(512):
+            clocks, ready = [0] * 31, [0] * 9
+            for gate, wires, key in operations:
+                layer = max(clocks[q] for q in wires)
+                if gate == 'if_else':
+                    layer = max(layer, ready[key]) + ((mask >> key) & 1)
+                else:
+                    layer += 1
+                    if gate == 'measure':
+                        ready[key] = layer
+                for q in wires:
+                    clocks[q] = layer
+            self.assertEqual(max(clocks), 135 + mask.bit_count())
+        self.assertEqual(circuit_costs(circuit)['expected-depths'],
+                         {'initial-state': 'zero', 'depth': {'numerator': 279, 'denominator': 2}})

@@ -29,7 +29,7 @@ class Quantum:
         return result
 
 
-@dataclass
+@dataclass(eq=False)
 class Sample:
     wire: int
     key: object
@@ -93,7 +93,7 @@ def plan(items, budget):
                 # Overlapping live measurements require their joint law.
                 raise UnsupportedStream()
             index += 1
-        output.append((item.wire, combine(common), tuple(combine(b) for b in branches)))
+        output.append((item, combine(common), tuple(combine(b) for b in branches)))
     return output
 
 
@@ -104,7 +104,7 @@ def _count(path, counts, probability=1):
         path.count(name, None if count is None else probability * count)
 
 
-def execute(items, budget):
+def execute(items, budget, marginals=None):
     path = Path()
     for item in items:
         budget.spend()
@@ -113,10 +113,13 @@ def execute(items, budget):
             for event in item.events:
                 path.record(event, budget)
             continue
-        wire, common, branches = item
+        sample, common, branches = item
+        wire = sample.wire
         probability = path.facts.probability(wire) if path.facts is not None else None
         if probability is None:
             probability = probability_one(path.history, wire, budget)
+        if marginals is not None:
+            marginals[sample] = probability
         path.count('measurements')
         _count(path, common.counts)
         for outcome, branch in enumerate(branches):

@@ -327,6 +327,11 @@ def collect_dynamic_costs(program):
     return add_depth_bounds(result, lambda budget: source_depth_stream(program, budget))
 
 
+def mixed_number(value):
+    whole, remainder = divmod(value['numerator'], value['denominator'])
+    return f"{whole} + {remainder}/{value['denominator']}" if remainder else str(whole)
+
+
 def print_dynamic_costs(costs):
     metrics = ('gate-count', 't-count', 'cx-count', '2q-count', 'measurements', 'resets')
     print(f"width: {costs['width']}")
@@ -349,9 +354,7 @@ def print_dynamic_costs(costs):
             if (bound is not None and bound['lower'] == bound['upper']
                     and numerator == bound['lower'] * denominator):
                 continue
-            whole, remainder = divmod(numerator, denominator)
-            text = str(whole) if not remainder else f'{whole} + {remainder}/{denominator}'
-            rows.append((key, text))
+            rows.append((key, mixed_number(value)))
     if rows:
         print('Expected execution counts (qubits initially zero):')
         for key, text in rows:
@@ -368,3 +371,8 @@ def print_dynamic_costs(costs):
         print('Total depth is not estimated.')
     else:
         print('Depth is not estimated.')
+    if costs.get('expected-depths'):
+        print('Expected logical depth (qubits initially zero):')
+        for key in ('depth', 't-depth'):
+            if key in costs['expected-depths']:
+                print(f"  {key}: {mixed_number(costs['expected-depths'][key])}")

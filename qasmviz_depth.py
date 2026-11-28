@@ -74,32 +74,32 @@ def source_prefix(program, width):
             return
 
 
-def advance(clock, layers, metric, budget):
+def advance(clock, layers, metric, budget, latest=max, zero=0):
     """Update only the quantum wires involved in these instructions."""
     for wires, weight, t_weight in layers:
         budget.spend(1 + len(wires))
         cost = weight if metric == 'depth' else t_weight
         if cost is None:
             raise NotEasy('unknown gate layer cost')
-        finish = max((clock.get(q, 0) for q in wires), default=0) + cost
+        finish = latest([clock.get(q, zero) for q in wires] or [zero]) + cost
         for q in wires:
             clock[q] = finish
 
 
-def branch_clocks(clock, ready, branches, metric, budget):
+def branch_clocks(clock, ready, branches, metric, budget, latest=max, zero=0):
     # A later use of a conditionally modified wire must wait for the guard,
     # even if the selected arm leaves it alone. Disjoint wires remain free.
     wires = {q for arm in branches for operands, _, _ in arm.layers for q in operands}
     budget.spend(len(wires))
-    entry = {q: max(clock.get(q, 0), ready) for q in wires}
+    entry = {q: latest((clock.get(q, zero), ready)) for q in wires}
     arms = [entry.copy(), entry]
     for arm, block in zip(arms, branches):
-        advance(arm, block.layers, metric, budget)
+        advance(arm, block.layers, metric, budget, latest, zero)
     return arms
 
 
-def measure_layer(clock, bits, item, metric):
-    finish = max(clock.get(item.wire, 0), bits.get(item.key, 0)) + int(metric == 'depth')
+def measure_layer(clock, bits, item, metric, latest=max, zero=0):
+    finish = latest((clock.get(item.wire, zero), bits.get(item.key, zero))) + int(metric == 'depth')
     clock[item.wire] = finish
     if item.key is not None:
         bits[item.key] = finish
@@ -147,6 +147,23 @@ def add_depth_bounds(result, build_stream):
             result[metric] = interval['lower']
     if bounds:
         result['depth-bounds'] = bounds
+    variable = [name for name, interval in bounds.items() if interval['lower'] != interval['upper']]
+    if variable:
+        from qasmviz_depth_mean import expected_depth
+        from qasmviz_expected_stream import execute, plan
+        marginals = {}
+        try:
+            execute(plan(items, budget), budget, marginals)
+        except (UnsupportedStream, NotEasy):
+            pass  # A later proof can still be independent of a missing marginal.
+        for name in variable:
+            try:
+                mean = expected_depth(items, name, marginals, budget)
+            except NotEasy:
+                continue
+            if mean is not None:
+                result.setdefault('expected-depths', {'initial-state': 'zero'})[name] = {
+                    'numerator': mean.numerator, 'denominator': mean.denominator}
     return result
 
 
