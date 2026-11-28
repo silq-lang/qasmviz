@@ -113,3 +113,21 @@ negctrl @ p(pi/7) q[0],q[1]; b=measure q[1]; if(b){t q[0];}"""
         result = original_costs(openqasm3.parse(HEADER + """qubit q;
 gphase(pi/3); ctrl @ gphase(pi/4) q; negctrl @ gphase(pi/4) q; int n; if(n==1){h q;}"""))
         self.assertEqual(result['t-depth'], 2)
+
+    def test_lexical_source_constants_and_local_measurement_destinations(self):
+        body = """qubit q; const float theta=pi/4; int n=1;
+if(n==1){const float theta=pi/2; p(theta) q; bit b=measure q; if(b){x q;}}
+p(theta) q;"""
+        report = original_costs(openqasm3.parse(HEADER + body))
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
+        self.assertEqual(report['expected-counts']['measurements'], {'numerator': 1, 'denominator': 1})
+
+    def test_source_uses_require_the_correct_binding_at_that_statement(self):
+        for body in ('x q; qubit q;', 'qubit q; if(false){int q; x q;}',
+                     'qubit q; if(false){int t; t q;}', 'qubit q; if(missing){x q;}',
+                     'qubit q; p(theta) q; const float theta=pi/4;',
+                     'qubit q; const int k=1; k=2; x q;',
+                     'qubit q; const bit b=true; b=measure q;',
+                     'qubit q; if(false){bit b;} b=measure q;'):
+            with self.subTest(body=body):
+                self.assertIsNone(original_costs(openqasm3.parse(HEADER + 'int n; ' + body)))

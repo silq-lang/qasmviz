@@ -1,23 +1,20 @@
 """Cost supported logical source gates when Qiskit cannot import classical code."""
 
-from collections import Counter
+from collections import ChainMap
 from dataclasses import dataclass, replace
 
 from openqasm3 import ast
 
-from qasmviz_constants import ConstantEvaluationError, ConstantEvaluator, Scalar
+from qasmviz_constants import ConstantEvaluationError, ConstantEvaluator
 from qasmviz_dynamic_costs import collect_dynamic_costs
 from qasmviz_expected import Budget, Event, NotEasy, Path, canonical_phase
-from qasmviz_expected_qasm import Executor, selected
+from qasmviz_expected_qasm import Cell, Executor, selected
 from qasmviz_loops import nodes
 
 
 _ARITY = dict.fromkeys(('id', 'x', 'y', 'z', 'h', 's', 'sdg', 't', 'tdg', 'sx', 'p', 'rx', 'ry', 'rz'), 1)
 _ARITY.update(dict.fromkeys(('cx', 'cy', 'cz', 'swap', 'cp'), 2))
 _ARITY['ccx'] = 3
-_CLASSICAL = (ast.ClassicalDeclaration, ast.ConstantDeclaration, ast.ClassicalAssignment,
-              ast.BranchingStatement, ast.SwitchStatement, ast.ForInLoop, ast.WhileLoop,
-              ast.CompoundStatement, ast.BreakStatement, ast.ContinueStatement, ast.EndStatement)
 
 
 @dataclass(frozen=True)
@@ -78,81 +75,140 @@ def original_gate(statement, evaluator):
     return OriginalGate(name, cost, events)
 
 
+class SourceValidator:
+    def __init__(self, program):
+        self.budget = Budget()
+        self.executor = Executor(program, self.budget)
+        self.models = {}
+        self.standard_gates = False
+
+    def expression(self, expression, env):
+        for node in nodes(expression):
+            self.budget.spend()
+            if isinstance(node, (ast.FunctionCall, ast.DurationOf, ast.QuantumMeasurement)):
+                raise NotEasy('unsupported classical expression in source cost analysis')
+            if isinstance(node, ast.Identifier):
+                if node.name not in env.values:
+                    ConstantEvaluator({}).evaluate(node)  # Only a built-in constant can resolve.
+                elif env.values[node.name].type == 'qubits':
+                    raise NotEasy('quantum operand in classical expression')
+
+    def measurement(self, operand, target, env, bindings):
+        wires = self.executor.wires(operand, env)
+        if target is not None:
+            name, indices = selected(target, env, self.budget)
+            if (not isinstance(env.values[name].type, ast.BitType) or len(wires) != len(indices)
+                    or not isinstance(bindings[name], ConstantEvaluationError)):
+                raise NotEasy('measurement target type or width mismatch')
+
+    def block(self, statements, outer, constants, *, top=False, loop=False, iterator=None):
+        env = Path(values=outer.new_child(), track=False)
+        bindings = constants.new_child()
+        angles = ConstantEvaluator(bindings, env.values)
+
+        def declare(name):
+            if name in env.values.maps[0]:
+                raise NotEasy('duplicate declaration')
+            # A local variable can shadow an enclosing constant or built-in.
+            bindings[name] = ConstantEvaluationError(None, 'runtime classical binding')
+
+        def nested(body, *, in_loop=loop, iterator=None):
+            self.block(body, env.values, bindings, loop=in_loop, iterator=iterator)
+
+        if iterator is not None:
+            name = iterator.identifier.name
+            declare(name)
+            env.values[name] = Cell(iterator.type)
+        for stmt in statements:
+            self.budget.spend()
+            if stmt.annotations:
+                raise NotEasy('unsupported annotation')
+            if isinstance(stmt, ast.Include):
+                if not top or stmt.filename != 'stdgates.inc' or self.standard_gates:
+                    raise NotEasy('unsupported include')
+                self.standard_gates = True
+            elif isinstance(stmt, (ast.QubitDeclaration, ast.AliasStatement)):
+                if isinstance(stmt, ast.QubitDeclaration) and not top:
+                    raise NotEasy('qubits must be declared globally')
+                declare(stmt.qubit.name if isinstance(stmt, ast.QubitDeclaration) else stmt.target.name)
+                self.executor.statement(stmt, env, 0)
+            elif isinstance(stmt, (ast.ClassicalDeclaration, ast.ConstantDeclaration)):
+                name = stmt.identifier.name
+                init = stmt.init_expression
+                if not isinstance(init, ast.QuantumMeasurement):
+                    self.expression(init, env)
+                declare(name)
+                if isinstance(stmt, ast.ConstantDeclaration):
+                    self.executor.statement(stmt, env, 0)
+                    bindings[name] = env.values[name].value
+                else:
+                    self.executor.statement(replace(stmt, init_expression=None), env, 0)
+                    if isinstance(init, ast.QuantumMeasurement):
+                        self.measurement(init.qubit, stmt.identifier, env, bindings)
+            elif isinstance(stmt, (ast.QuantumGate, ast.QuantumPhase)):
+                if isinstance(stmt, ast.QuantumGate):
+                    if not self.standard_gates or stmt.name.name in env.values:
+                        raise NotEasy('unknown or shadowed gate')
+                    self.expression(stmt.arguments, env)
+                else:
+                    self.expression(stmt.argument, env)
+                    if not stmt.qubits and not stmt.modifiers:
+                        continue
+                model = original_gate(stmt, angles)
+                if model is None:
+                    raise NotEasy('unsupported source gate')
+                self.models[id(stmt)] = model
+                for wires in self.executor.gate_wires(stmt, env):
+                    self.budget.spend(len(wires))
+                    if len(set(wires)) != len(stmt.qubits):
+                        raise NotEasy('overlapping gate operands')
+            elif isinstance(stmt, ast.QuantumMeasurementStatement):
+                self.measurement(stmt.measure.qubit, stmt.target, env, bindings)
+            elif isinstance(stmt, (ast.QuantumBarrier, ast.QuantumReset)):
+                operands = [stmt.qubits] if isinstance(stmt, ast.QuantumReset) else stmt.qubits
+                for operand in operands:
+                    self.executor.wires(operand, env)
+            elif isinstance(stmt, ast.ClassicalAssignment):
+                self.expression(stmt.lvalue, env)
+                self.expression(stmt.rvalue, env)
+                name = stmt.lvalue.name
+                name = name if isinstance(name, str) else name.name
+                if name not in env.values or not isinstance(bindings[name], ConstantEvaluationError):
+                    raise NotEasy('assignment requires a variable')
+            elif isinstance(stmt, ast.BranchingStatement):
+                self.expression(stmt.condition, env)
+                nested(stmt.if_block)
+                nested(stmt.else_block)
+            elif isinstance(stmt, ast.SwitchStatement):
+                self.expression(stmt.target, env)
+                for labels, case in stmt.cases:
+                    self.expression(labels, env)
+                    nested(case.statements)
+                if stmt.default is not None:
+                    nested(stmt.default.statements)
+            elif isinstance(stmt, ast.ForInLoop):
+                self.expression(stmt.set_declaration, env)
+                nested(stmt.block, in_loop=True, iterator=stmt)
+            elif isinstance(stmt, ast.WhileLoop):
+                self.expression(stmt.while_condition, env)
+                nested(stmt.block, in_loop=True)
+            elif isinstance(stmt, ast.CompoundStatement):
+                nested(stmt.statements)
+            elif not (isinstance(stmt, ast.EndStatement) or
+                      (loop and isinstance(stmt, (ast.BreakStatement, ast.ContinueStatement)))):
+                raise NotEasy('unsupported source statement')
+
+
 def original_costs(program):
-    # Preserve one logical operation per broadcast element. Give rotations
-    # their input angles' cost and action without changing their names.
-    if not any(isinstance(s, ast.Include) and s.filename == 'stdgates.inc' for s in program.statements):
-        return None
     from qasmviz_qasm3 import needs_source_compilation
     if not needs_source_compilation(program):
         return None
-    budget, env = Budget(), Path(track=False)
-    executor = Executor(program, budget)
-    top_level = {id(stmt) for stmt in program.statements}
-    models = {}
-    def measurement_fits(operand, target):
-        wires = executor.wires(operand, env)
-        if target is None:
-            return True
-        name, indices = selected(target, env, budget)
-        return isinstance(env.values[name].type, ast.BitType) and len(wires) == len(indices)
-
+    validator = SourceValidator(program)
     try:
-        # Validate quantum selections, including inside untaken branches.
-        # Limit broadcast expansion and reuse the compiler's operand order.
-        executor.preflight(require_easy=False)
-        declared = set()
-        for stmt in program.statements:
-            name = (stmt.qubit.name if isinstance(stmt, ast.QubitDeclaration) else
-                    stmt.target.name if isinstance(stmt, ast.AliasStatement) else
-                    stmt.identifier.name if isinstance(stmt, (ast.ClassicalDeclaration, ast.ConstantDeclaration)) else None)
-            if name is not None:
-                if name in declared:
-                    return None
-                declared.add(name)
-            if isinstance(stmt, (ast.QubitDeclaration, ast.AliasStatement, ast.ConstantDeclaration)):
-                executor.statement(stmt, env, 0)
-            elif isinstance(stmt, ast.ClassicalDeclaration) and isinstance(stmt.type, ast.BitType):
-                executor.statement(replace(stmt, init_expression=None), env, 0)
-        names = Counter(node.identifier.name for node in nodes(program)
-                        if isinstance(node, (ast.ClassicalDeclaration, ast.ConstantDeclaration, ast.ForInLoop)))
-        # A shadowed name can denote a different value in a nested block.
-        constants = {name: cell.value for name, cell in env.values.items()
-                     if names[name] == 1 and isinstance(cell.value, Scalar)}
-        angles = ConstantEvaluator(constants, names)
-        for node in nodes(program):
-            budget.spend()
-            if getattr(node, 'annotations', None) or isinstance(node, ast.FunctionCall):
-                return None
-            if isinstance(node, ast.QuantumPhase) and not node.modifiers and not node.qubits:
-                continue
-            if isinstance(node, (ast.QuantumGate, ast.QuantumPhase)):
-                model = original_gate(node, angles)
-                if model is None:
-                    return None
-                models[id(node)] = model
-                for wires in executor.gate_wires(node, env):
-                    budget.spend(len(wires))
-                    if len(set(wires)) != len(node.qubits):
-                        return None
-            elif isinstance(node, ast.QuantumMeasurementStatement):
-                if not measurement_fits(node.measure.qubit, node.target):
-                    return None
-            elif isinstance(node, ast.ClassicalDeclaration) and isinstance(node.init_expression, ast.QuantumMeasurement):
-                if not measurement_fits(node.init_expression.qubit, node.identifier):
-                    return None
-            elif isinstance(node, (ast.QuantumBarrier, ast.QuantumReset)):
-                operands = [node.qubits] if isinstance(node, ast.QuantumReset) else node.qubits
-                for operand in operands:
-                    executor.wires(operand, env)
-            elif isinstance(node, ast.Include):
-                if node.filename != 'stdgates.inc':
-                    return None
-            elif isinstance(node, (ast.QubitDeclaration, ast.AliasStatement)):
-                if id(node) not in top_level:
-                    return None
-            elif isinstance(node, ast.Statement) and not isinstance(node, _CLASSICAL):
-                return None
+        validator.executor.preflight(require_easy=False)
+        validator.block(program.statements, ChainMap(), ChainMap(), top=True)
     except (NotEasy, ConstantEvaluationError):
         return None
-    return collect_dynamic_costs(program, gate_models=models)
+    if not validator.standard_gates:
+        return None
+    return collect_dynamic_costs(program, gate_models=validator.models)
