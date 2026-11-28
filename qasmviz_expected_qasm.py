@@ -286,23 +286,26 @@ class Executor:
                 self.assign(target, values, child)
         return [child for child, _ in outcomes]
 
-    def quantum_gate(self, statement, path, depth=0, *, count=True):
-        self.budget.depth(depth)
-        name = statement.name.name
+    def gate_wires(self, statement, path):
         operands = [self.wires(q, path) for q in statement.qubits]
         length = 0 if any(not operand for operand in operands) else max(map(len, operands), default=0)
         if not operands or any(len(q) not in (1, length) for q in operands):
             raise NotEasy('unsupported gate broadcast')
-        if count:
-            path.count('gate-count', length)
-            path.count('gate:' + name, length)
-            path.count('t-count', length if name in ('t', 'tdg') else 0)
-            if len(operands) == 2:
-                path.count('2q-count', length)
-            if name == 'cx':
-                path.count('cx-count', length)
         for index in range(length):
-            wires = tuple(q[index if len(q) > 1 else 0] for q in operands)
+            yield tuple(q[0] if len(q) == 1 else q[index] for q in operands)
+
+    def quantum_gate(self, statement, path, depth=0, *, count=True):
+        self.budget.depth(depth)
+        name = statement.name.name
+        for wires in self.gate_wires(statement, path):
+            if count:
+                path.count('gate-count')
+                path.count('gate:' + name)
+                path.count('t-count', int(name in ('t', 'tdg')))
+                if len(wires) == 2:
+                    path.count('2q-count')
+                if name == 'cx':
+                    path.count('cx-count')
             if statement.modifiers or statement.arguments:
                 # Compiled Clifford+T output has neither. A parameterized
                 # diagonal can still be skipped by a commutation proof.

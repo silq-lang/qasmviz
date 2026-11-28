@@ -106,6 +106,8 @@ def collect_circuit_dynamic_costs(circuit, t_cost):
         result[key] = counts.get(key, Bound()).json()
     result['gate-counts'] = {key[5:]: value.json() for key, value in sorted(counts.items())
                            if key.startswith('gate:') and value.upper != 0}
+    from qasmviz_depth import circuit_prefix, fixed_t_depth
+    result['t-depth'] = fixed_t_depth(result['t-count'], circuit_prefix(circuit, t_cost))
     from qasmviz_expected import attach_expected_counts
     from qasmviz_expected_circuit import execute_circuit
     return attach_expected_counts(result, lambda budget: execute_circuit(circuit, t_cost, budget))
