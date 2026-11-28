@@ -157,13 +157,14 @@ class _Scope:
     constants: dict = field(default_factory=dict)
     loops: dict = field(default_factory=dict)
     registers: set = field(default_factory=set)
+    wire_ranges: dict = field(default_factory=dict)
 
     def child(self):
         return _Scope(
             list(self.preamble), list(self.qubit_operands),
             set(self.quantum_names), set(self.classical_names),
             dict(self.constants),
-            dict(self.loops), set(self.registers),
+            dict(self.loops), set(self.registers), dict(self.wire_ranges),
         )
 
 
@@ -175,6 +176,48 @@ def _quantum_alias(expression, names):
     if isinstance(expression, ast.Concatenation):
         return _quantum_alias(expression.lhs, names) and _quantum_alias(expression.rhs, names)
     return False
+
+
+def alias_wire_range(value, scope):
+    """Find a compact physical-wire range for a fixed one-dimensional view."""
+    if isinstance(value, ast.Identifier):
+        return scope.wire_ranges.get(value.name)
+    if not isinstance(value, ast.IndexExpression):
+        return None
+    base = alias_wire_range(value.collection, scope)
+    if base is None:
+        return None
+    index = value.index
+    if isinstance(index, list):
+        if len(index) != 1:
+            return None
+        index, = index
+    try:
+        indices = select_indices(index, len(base), ConstantEvaluator({}))
+    except (ConstantEvaluationError, SelectionError):
+        return None
+    if not indices:
+        return range(0)
+    if isinstance(indices, range):
+        # A descending selection ending at element zero has stop == -1.
+        return base[indices.start:None if indices.stop < 0 else indices.stop:indices.step]
+    if len(indices) == 1:
+        return range(base[indices[0]], base[indices[0]] + 1)
+    step = indices[1] - indices[0]
+    if not step or any(b - a != step for a, b in zip(indices, indices[1:])):
+        return None
+    start = base[indices[0]]
+    return range(start, start + len(indices) * step * base.step, step * base.step)
+
+
+def ranges_may_overlap(left, right):
+    if len(left) == 1:
+        return left[0] in right
+    if len(right) == 1:
+        return right[0] in left
+    if max(left[0], left[-1]) < min(right[0], right[-1]) or max(right[0], right[-1]) < min(left[0], left[-1]):
+        return False
+    return (left.start - right.start) % math.gcd(left.step, right.step) == 0
 
 
 class _Compiler:
@@ -307,6 +350,8 @@ class _Compiler:
             raise _error(statement, f"duplicate declaration of {name!r}")
         scope.quantum_names.add(name)
         scope.preamble.append(folded)
+        start = len(scope.qubit_operands)
+        scope.wire_ranges[name] = range(start, start + circuit.num_qubits)
         if statement.size is None:
             scope.qubit_operands.append(ast.Identifier(name))
         else:
@@ -321,13 +366,12 @@ class _Compiler:
     def compile_addressed_gate(self, statement, scope):
         # Each formal denotes one distinct physical qubit for the entire
         # decomposition. A dynamic scalar index can select any array element.
-        sizes = {decl.qubit.name: decl.size.value if decl.size is not None else 1
-                 for decl in scope.preamble if isinstance(decl, ast.QubitDeclaration)}
         evaluator = ConstantEvaluator(scope.constants, scope.classical_names)
-        domains = {}
+        domains = []
         for wire in statement.qubits:
             name = wire.name if isinstance(wire, ast.Identifier) else wire.name.name
             index = scalar_index(wire)
+            domain = scope.wire_ranges.get(name)
             position = None
             if name not in scope.quantum_names:
                 raise _error(wire, 'runtime operand requires a declared quantum register or qubit')
@@ -341,18 +385,23 @@ class _Compiler:
                         raise _error(wire, 'runtime qubit indices must be side-effect-free')
                     if isinstance(node, ast.Identifier) and node.name not in scope.classical_names:
                         raise _error(node, f'unknown classical index name {node.name!r}')
-                if name in sizes and not any(isinstance(n, ast.Identifier) and n.name not in scope.constants
-                                             for n in _nodes(index)):
+                if domain is not None and not any(isinstance(n, ast.Identifier) and n.name not in scope.constants
+                                                  for n in _nodes(index)):
                     try:
-                        position, = select_indices(index, sizes[name], evaluator)
+                        position, = select_indices(index, len(domain), evaluator)
                     except (ConstantEvaluationError, SelectionError) as exc:
                         raise _error(wire, str(exc)) from exc
-            if len(statement.qubits) > 1 and name not in sizes:
-                raise _error(wire, 'cannot prove runtime gate operands with this alias are disjoint')
-            previous = domains.setdefault(name, set())
-            if previous and (position is None or None in previous or position in previous):
+            if domain is None:
+                if len(statement.qubits) > 1:
+                    raise _error(wire, 'cannot prove runtime gate operands with this alias are disjoint')
+                continue
+            if not domain:
+                raise _error(wire, 'runtime gate operand selects an empty register')
+            if position is not None:
+                domain = range(domain[position], domain[position] + 1)
+            if any(ranges_may_overlap(domain, other) for other in domains):
                 raise _error(wire, 'cannot prove runtime gate operands are disjoint')
-            previous.add(position)
+            domains.append(domain)
 
         preamble = [entry for entry in scope.preamble
                     if isinstance(entry, (ast.Include, ast.QuantumGateDefinition))]
@@ -569,6 +618,7 @@ class _Compiler:
                     alias = copy.deepcopy(statement)
                     alias.value = self.operand(alias.value, scope)
                     scope.preamble.append(alias)
+                    scope.wire_ranges[name] = alias_wire_range(alias.value, scope)
                     value = alias.value
                     if isinstance(value, ast.IndexExpression):
                         index = value.index[0] if isinstance(value.index, list) else value.index

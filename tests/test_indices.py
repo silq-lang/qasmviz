@@ -134,3 +134,28 @@ x q[1]; cx q[int(b)+1], target; out=measure target; if(out){t q[3];}"""
                 ('cx r[int(b)],q[f(b)];', 'side-effect-free')):
             with self.subTest(gate=gate), self.assertRaisesRegex(SourceCompilationError, error):
                 compile_clifford_t_source_with_ast(HEADER + 'qubit[2] r; bit b; ' + gate)
+
+    def test_runtime_operands_on_disjoint_views_of_one_register(self):
+        from qiskit import QuantumCircuit
+        from qiskit.quantum_info import Operator
+        ast = openqasm3.ast
+        source = (HEADER + 'bit b; let rev=q[-1:-1:0]; let odd=rev[0:2:3]; '
+                  'let even=q[{0,2}]; swap even[int(b)],odd[int(b)];')
+        compiled, _ = compile_clifford_t_source_with_ast(source)
+        for outcome in (0, 1):
+            program = openqasm3.parse(compiled)
+            for stmt in program.statements:
+                if isinstance(stmt, ast.QuantumGate):
+                    for wire in stmt.qubits:
+                        wire.indices = [[ast.IntegerLiteral(outcome)]]
+            prepare_import_indices(program)
+            reference = QuantumCircuit(4)
+            reference.swap(2*outcome, 3-2*outcome)
+            self.assertTrue(Operator(convert(program)).equiv(Operator(reference)))
+
+    def test_runtime_alias_domains_follow_physical_wires(self):
+        source = HEADER + 'bit b; let odd=q[1:2:3]; let tail=q[2:3]; '
+        compile_clifford_t_source_with_ast(source + 'cx odd[int(b)],q[2];')
+        for gate in ('cx odd[int(b)],q[-1];', 'cx odd[int(b)],tail[int(b)];'):
+            with self.subTest(gate=gate), self.assertRaisesRegex(SourceCompilationError, 'disjoint'):
+                compile_clifford_t_source_with_ast(source + gate)
