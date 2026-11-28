@@ -81,6 +81,7 @@ class Scope:
 class Analyzer:
     def __init__(self, gate_models=None):
         self.gate_models = gate_models or {}
+        self.known_t_gates, self.unknown_t_gates = set(), set()
         self.width = 0
         # Counts for large loops use interval multiplication instead of
         # enumerating an arbitrarily large number of classical executions.
@@ -172,6 +173,7 @@ class Analyzer:
                 copies = Bound(low, high)
             cost = {'gate-count': copies, 'gate:' + name: copies}
             weight = int(name in ('t', 'tdg')) if model is None else model.t_cost
+            (self.unknown_t_gates if weight is None else self.known_t_gates).add(name)
             if weight is None and copies.upper != 0:
                 cost['t-count'] = Bound(0, None)
             elif weight:
@@ -348,7 +350,8 @@ def collect_dynamic_costs(program, *, gate_models=None, serial=None):
     from qasmviz_expected import attach_expected_counts
     from qasmviz_expected_qasm import execute_qasm
     marginals = {}
-    attach_expected_counts(result, lambda budget: execute_qasm(program, budget, marginals, gate_models))
+    attach_expected_counts(result, lambda budget: execute_qasm(program, budget, marginals, gate_models),
+                           unknown_t_gates=analyzer.unknown_t_gates - analyzer.known_t_gates)
     add_depth_bounds(result, lambda budget: source_depth_stream(program, budget, gate_models), marginals)
     if serial is None and result['width'] == 1 and serial_source(program, gate_models or {}):
         serial = ('depth', 't-depth', '2q-depth')

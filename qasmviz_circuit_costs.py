@@ -17,6 +17,7 @@ def _constant(value):
 class CircuitAnalyzer:
     def __init__(self, t_cost):
         self.t_cost = t_cost
+        self.known_t_gates, self.unknown_t_gates = set(), set()
 
     def block(self, circuit):
         flow = {'normal': {}}
@@ -92,12 +93,14 @@ class CircuitAnalyzer:
         if operation.name == 'cx':
             cost['cx-count'] = Bound(1, 1)
         t = self.t_cost(operation)
+        (self.unknown_t_gates if t is None else self.known_t_gates).add(operation.name)
         cost['t-count'] = Bound(0, None) if t is None else Bound(t, t)
         return {'normal': cost}
 
 
 def collect_circuit_dynamic_costs(circuit, t_cost):
-    counts = total(CircuitAnalyzer(t_cost).block(circuit))
+    analyzer = CircuitAnalyzer(t_cost)
+    counts = total(analyzer.block(circuit))
     result = {
         'analysis': 'dynamic', 'bounds': 'conservative', 'width': circuit.num_qubits,
         'clbits': circuit.num_clbits, 'depth': None, 't-depth': None, '2q-depth': None,
@@ -111,7 +114,8 @@ def collect_circuit_dynamic_costs(circuit, t_cost):
     from qasmviz_expected import attach_expected_counts
     from qasmviz_expected_circuit import execute_circuit
     marginals = {}
-    attach_expected_counts(result, lambda budget: execute_circuit(circuit, t_cost, budget, marginals))
+    attach_expected_counts(result, lambda budget: execute_circuit(circuit, t_cost, budget, marginals),
+                           unknown_t_gates=analyzer.unknown_t_gates - analyzer.known_t_gates)
     add_depth_bounds(result, lambda budget: circuit_depth_stream(circuit, t_cost, budget), marginals)
     add_serial_depth(result, serial_circuit(circuit, t_cost))
     return result

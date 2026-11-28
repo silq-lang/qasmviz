@@ -193,6 +193,30 @@ if(b) { t q[0]; } else { t q[1]; t q[1]; t q[1]; reset q[0]; }
         self.assertBound(report, 't-count', 0, None)
         self.assertIsNone(report['expected-counts']['t-count'])
 
+    def test_same_gate_name_can_have_different_costs_in_exclusive_arms(self):
+        circuit = QuantumCircuit(1, 1)
+        circuit.measure(0, 0)
+        with circuit.if_test((circuit.clbits[0], True)) as otherwise:
+            circuit.p(math.pi/7, 0)
+        with otherwise:
+            circuit.p(math.pi/4, 0)
+        result = costs(circuit)
+        self.assertEqual(result['gate-counts']['p'], {'lower': 1, 'upper': 1})
+        self.assertIsNone(result['t-count']['upper'])
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
+
+    def test_mandatory_uniformly_unknown_rotation_skips_count_execution(self):
+        from unittest.mock import patch
+        circuit = QuantumCircuit(1, 1)
+        circuit.p(math.pi/7, 0)
+        circuit.measure(0, 0)
+        with circuit.if_test((circuit.clbits[0], True)) as otherwise:
+            circuit.x(0)
+        with otherwise:
+            circuit.x(0)
+        with patch('qasmviz_expected_circuit.execute_circuit', side_effect=AssertionError('unnecessary execution')):
+            self.assertIsNone(costs(circuit)['expected-counts']['t-count'])
+
     def test_expected_counts_use_the_same_cost_callback_as_bounds(self):
         circuit = QuantumCircuit(3, 1)
         circuit.h(0)

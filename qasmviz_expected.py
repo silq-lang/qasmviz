@@ -586,7 +586,7 @@ def gate(path, name, wires, budget, t_cost, *, count=True):
     path.record(Event('gate', tuple(wires), (name,)), budget)
 
 
-def attach_expected_counts(result, execute, *, limits=None):
+def attach_expected_counts(result, execute, *, limits=None, unknown_t_gates=()):
     """Add expectations without changing conservative bounds or depths.
 
 If execution stops early, discard all partial execution totals. Only exact
@@ -599,9 +599,10 @@ point bounds from the existing analysis remain usable as expectations.
                 for key, b in metrics.items()}
     reason = None
     unknown = {key for key, value in expected.items() if value is None}
-    if unknown == {'t-count'} and metrics['t-count']['upper'] is None:
-        # All named gate counts are fixed, so probabilities cannot resolve an
-        # unknown synthesis cost for a gate that is certainly executed.
+    if unknown == {'t-count'} and any(
+            result['gate-counts'][name]['lower'] > 0 for name in unknown_t_gates if name in result['gate-counts']):
+        # A mandatory gate with unknown cost at every occurrence makes the
+        # total unknown. Occurrences of one name can have different angles.
         reason = 'some gate costs are unknown'
     elif unknown:
         budget = Budget(limits or Limits())
