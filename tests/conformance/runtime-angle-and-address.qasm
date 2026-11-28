@@ -1,0 +1,10 @@
+include "stdgates.inc";
+qubit[3] q;
+bit direction;
+bit result;
+x q[0];
+h q[2];
+direction = measure q[2];
+cx q[int(direction)], q[1-int(direction)];
+result = measure q[1];
+p(pi/4 * int(result)) q[2];

@@ -150,6 +150,13 @@
       "expect": {
         "format": "json",
         "subset": {
+          "t-count": {"lower": 36, "upper": 36},
+          "t-depth": 18,
+          "expected-depths": {
+            "initial-state": "zero",
+            "depth": {"numerator": 279, "denominator": 2},
+            "2q-depth": {"numerator": 185, "denominator": 2}
+          },
           "expected-counts": {
             "status": "exact",
             "t-count": {"numerator": 36, "denominator": 1},
@@ -169,6 +176,64 @@
           "expected-counts": {
             "status": "exact",
             "t-count": {"numerator": 1, "denominator": 2}
+          }
+        }
+      }
+    },
+    {
+      "name": "logical-integer-feedback",
+      "source": "classical-dataflow.qasm",
+      "args": ["--json"],
+      "expect": {
+        "format": "json",
+        "subset": {
+          "expected-counts": {
+            "initial-state": "zero",
+            "gate-count": {"numerator": 5, "denominator": 2},
+            "measurements": {"numerator": 3, "denominator": 2},
+            "resets": {"numerator": 3, "denominator": 2}
+          },
+          "expected-depths": {"depth": {"numerator": 11, "denominator": 2}}
+        }
+      }
+    },
+    {
+      "name": "geometric-retry",
+      "source": "retry.qasm",
+      "args": ["--json"],
+      "expect": {
+        "format": "json",
+        "subset": {
+          "measurements": {"upper": null},
+          "expected-counts": {"measurements": {"numerator": 2, "denominator": 1}},
+          "expected-depths": {"depth": {"numerator": 6, "denominator": 1}}
+        }
+      }
+    },
+    {
+      "name": "measurement-selected-rotation-and-wires",
+      "source": "runtime-angle-and-address.qasm",
+      "args": ["--clifford-t", "--opt", "0", "--json"],
+      "expect": {
+        "format": "json",
+        "subset": {
+          "width": 3,
+          "measurements": {"lower": 2, "upper": 2},
+          "expected-counts": {"t-count": {"numerator": 1, "denominator": 2}}
+        }
+      }
+    },
+    {
+      "name": "independent-competing-t-layers",
+      "source": "joint-depth.qasm",
+      "args": ["--json"],
+      "expect": {
+        "format": "json",
+        "subset": {
+          "expected-counts": {"t-count": {"numerator": 1, "denominator": 1}},
+          "expected-depths": {
+            "depth": {"numerator": 11, "denominator": 4},
+            "t-depth": {"numerator": 3, "denominator": 4}
           }
         }
       }
