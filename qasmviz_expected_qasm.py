@@ -211,6 +211,10 @@ class Executor:
                 self.budget.input(min(max(0, node.size.value), self.budget.limits.qubits))
             if isinstance(node, ast.BitType) and isinstance(node.size, ast.IntegerLiteral):
                 self.budget.input(min(max(0, node.size.value), self.budget.limits.integer_bits))
+            if (require_easy and isinstance(node, ast.BranchingStatement)
+                    and isinstance(node.condition, ast.BooleanLiteral)):
+                pending.append((node.if_block if node.condition.value else node.else_block, depth + 1))
+                continue
             if require_easy and isinstance(node, ast.WhileLoop) and not self.retry_shape(node):
                 if isinstance(node.while_condition, ast.BooleanLiteral) and not node.while_condition.value:
                     continue
@@ -274,6 +278,13 @@ class Executor:
         self.budget.spend()
         if isinstance(node, (ast.Identifier, ast.IndexExpression)):
             return self.bit_key(node, path), True
+        if isinstance(node, ast.Cast) and isinstance(node.type, ast.BoolType):
+            return self.condition_bit(node.argument, path)
+        if isinstance(node, ast.BinaryExpression) and node.op.name in ('&&', '||'):
+            identity = node.op.name == '&&'
+            for literal, other in ((node.lhs, node.rhs), (node.rhs, node.lhs)):
+                if isinstance(literal, ast.BooleanLiteral) and literal.value == identity:
+                    return self.condition_bit(other, path)
         if isinstance(node, ast.UnaryExpression) and node.op.name == '!':
             key, polarity = self.condition_bit(node.expression, path)
             return key, not polarity
@@ -323,7 +334,14 @@ class Executor:
                 has_copies = True
             elif isinstance(statement, ast.QuantumMeasurementStatement):
                 items.extend(self.samples(statement.measure.qubit, statement.target, path, ordinals))
+            elif (isinstance(statement, ast.WhileLoop) and isinstance(statement.while_condition, ast.BooleanLiteral)
+                  and not statement.while_condition.value):
+                continue
             elif isinstance(statement, ast.BranchingStatement):
+                if isinstance(statement.condition, ast.BooleanLiteral):
+                    body = statement.if_block if statement.condition.value else statement.else_block
+                    items.append(self.quantum(body, path))
+                    continue
                 key, polarity = self.condition_bit(statement.condition, path)
                 yes = self.quantum(statement.if_block, path)
                 no = self.quantum(statement.else_block, path)

@@ -38,6 +38,21 @@ def circuit_t_weight(operation, wires, cost):
     return t_layer_weight(name, wires, cost)
 
 
+def literal_guard(condition):
+    if isinstance(condition, expr.Value) and isinstance(condition.type, types.Bool):
+        return bool(condition.value)
+    return None
+
+
+def reachable_blocks(operation):
+    if isinstance(operation, IfElseOp):
+        condition = literal_guard(operation.condition)
+        if condition is not None:
+            index = int(not condition)
+            return operation.blocks[index:index + 1]
+    return operation.blocks
+
+
 class Executor:
     def __init__(self, circuit, t_cost, budget):
         self.circuit, self.t_cost, self.budget = circuit, t_cost, budget
@@ -61,6 +76,8 @@ class Executor:
             for instruction in circuit.data:
                 self.budget.spend()
                 operation = instruction.operation
+                if isinstance(operation, WhileLoopOp) and literal_guard(operation.condition) is False:
+                    continue
                 if isinstance(operation, WhileLoopOp) and not self.retry_shape(operation):
                     raise NotEasy('unsupported expectation construct: while loop')
                 if isinstance(operation, ForLoopOp):
@@ -71,9 +88,10 @@ class Executor:
                     if count > self.budget.limits.iterations:
                         raise NotEasy('loop iteration limit reached')
                 if isinstance(operation, ControlFlowOp):
-                    if len(operation.blocks) > self.budget.remaining:
+                    blocks = reachable_blocks(operation)
+                    if len(blocks) > self.budget.remaining:
                         raise NotEasy('analysis work limit reached')
-                    pending.extend((block, depth + 1) for block in operation.blocks)
+                    pending.extend((block, depth + 1) for block in blocks)
 
     def prepare(self):
         self.preflight()
@@ -114,6 +132,13 @@ class Executor:
             register, index = condition.target.var, condition.index.value
             if isinstance(index, int) and 0 <= index < len(register):
                 return cmap[register[index]], True
+        if isinstance(condition, expr.Cast) and isinstance(condition.type, types.Bool):
+            return self.condition_bit(condition.operand, cmap, depth + 1)
+        if isinstance(condition, expr.Binary) and condition.op.name in ('LOGIC_AND', 'LOGIC_OR'):
+            identity = condition.op.name == 'LOGIC_AND'
+            for literal, other in ((condition.left, condition.right), (condition.right, condition.left)):
+                if literal_guard(literal) is identity:
+                    return self.condition_bit(other, cmap, depth + 1)
         if isinstance(condition, expr.Unary) and condition.op.name == 'LOGIC_NOT':
             key, polarity = self.condition_bit(condition.operand, cmap, depth + 1)
             return key, not polarity
@@ -151,13 +176,20 @@ class Executor:
                 target, _ = self.condition_bit(operation.lvalue, cmap)
                 items.append(BitCopy(source, target, positive))
                 has_copies = True
+            elif isinstance(operation, WhileLoopOp) and literal_guard(operation.condition) is False:
+                continue
             elif isinstance(operation, IfElseOp):
-                key, polarity = self.condition_bit(operation.condition, cmap)
+                known = literal_guard(operation.condition)
+                if known is None:
+                    key, polarity = self.condition_bit(operation.condition, cmap)
                 branches = []
-                for block in operation.blocks:
+                for block in reachable_blocks(operation):
                     branches.append(self.quantum(block.data,
                         {q: qmap[outer] for q, outer in zip(block.qubits, instruction.qubits)},
                         {c: cmap[outer] for c, outer in zip(block.clbits, instruction.clbits)}, timing))
+                if known is not None:
+                    items.extend(branches)
+                    continue
                 if len(branches) == 1:
                     branches.append(Quantum((), {}))
                 items.append(Choice(key, tuple(reversed(branches)) if polarity else tuple(branches)))
@@ -341,7 +373,8 @@ class Executor:
                     default = block
             return self.subblock(default, instruction, [path], qmap, cmap, depth) if default is not None else [path]
         if isinstance(operation, WhileLoopOp):
-            self.retry(instruction, path, qmap, cmap)
+            if literal_guard(operation.condition) is not False:
+                self.retry(instruction, path, qmap, cmap)
             return [path]
         if isinstance(operation, ForLoopOp):
             paths, finished = [path], []
