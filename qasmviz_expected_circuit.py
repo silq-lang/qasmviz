@@ -10,7 +10,7 @@ from qiskit.circuit import (
 from qiskit.circuit.classical import expr, types
 from qiskit.circuit.library import GlobalPhaseGate, get_standard_gate_name_mapping
 
-from qasmviz_expected import Event, NotEasy, PartialWord, Path, apply_retry, canonical_phase, gate, measure, t_layer_weight
+from qasmviz_expected import Event, NotEasy, PartialWord, Path, apply_retry, canonical_phase, euler_model, gate, measure, t_layer_weight
 from qasmviz_expected_stream import BitCopy, Choice, Quantum, Sample, UnsupportedStream, execute, plan, resolve_copies
 
 
@@ -389,7 +389,7 @@ class Executor:
         path.count('gate-count')
         path.count('gate:' + operation.name)
         normalized = (canonical_phase(name, wires, operation.params[0])
-                      if len(operation.params) == 1 else None)
+                      if len(operation.params) == 1 else euler_model(name, wires, operation.params))
         # Quantum normalization must not override the bounds' cost model.
         cost = self.t_cost(operation)
         path.count('t-count', cost)

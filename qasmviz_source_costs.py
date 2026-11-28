@@ -7,12 +7,12 @@ from openqasm3 import ast
 
 from qasmviz_constants import BIT_FUNCTIONS, ConstantEvaluationError, ConstantEvaluator
 from qasmviz_dynamic_costs import collect_dynamic_costs
-from qasmviz_expected import Budget, Event, NotEasy, Path, canonical_phase
+from qasmviz_expected import Budget, Event, NotEasy, Path, canonical_phase, euler_model
 from qasmviz_expected_qasm import Cell, Executor, selected
 from qasmviz_loops import nodes
 
 
-_ARITY = dict.fromkeys(('id', 'x', 'y', 'z', 'h', 's', 'sdg', 't', 'tdg', 'sx', 'p', 'rx', 'ry', 'rz'), 1)
+_ARITY = dict.fromkeys(('id', 'x', 'y', 'z', 'h', 's', 'sdg', 't', 'tdg', 'sx', 'p', 'rx', 'ry', 'rz', 'U', 'u1', 'u2', 'u3'), 1)
 _ARITY.update(dict.fromkeys(('cx', 'cy', 'cz', 'swap', 'cp'), 2))
 _ARITY['ccx'] = 3
 
@@ -22,6 +22,16 @@ class OriginalGate:
     name: str
     t_cost: int | None
     events: tuple
+
+
+def angle_value(argument, evaluator):
+    try:
+        angle = evaluator.evaluate(argument)
+    except ConstantEvaluationError:
+        return None
+    if angle.kind not in ('int', 'uint', 'float'):
+        raise NotEasy('rotation angle must be numeric')
+    return angle.value
 
 
 def original_gate(statement, evaluator):
@@ -55,20 +65,20 @@ def original_gate(statement, evaluator):
     wires = tuple(range(arity))
     events = (Event('gate', wires, (name,)),)
     cost = {'ccx': 7, 'ccz': 7, 'cs': 3, 'csdg': 3}.get(name, int(name in ('t', 'tdg')))
-    if name in ('p', 'rx', 'ry', 'rz', 'cp'):
+    if name in ('p', 'u1', 'rx', 'ry', 'rz', 'cp'):
         if len(arguments) != 1:
             return None
         cost = None
-        try:
-            angle = evaluator.evaluate(arguments[0])
-        except ConstantEvaluationError:
-            pass
-        else:
-            if angle.kind not in ('int', 'uint', 'float'):
-                return None
-            normalized = canonical_phase(name, wires, sign * angle.value)
+        value = angle_value(arguments[0], evaluator)
+        if value is not None:
+            normalized = canonical_phase(name, wires, sign * value)
             if normalized is not None:
                 events, cost = normalized
+    elif name in ('U', 'u2', 'u3'):
+        normalized = euler_model(name, wires, [angle_value(arg, evaluator) for arg in arguments])
+        if normalized is None:
+            return None
+        events, cost = normalized
     elif arguments:
         return None
     if open_control:

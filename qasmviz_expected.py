@@ -282,6 +282,29 @@ def canonical_phase(name, wires, angle):
     return None
 
 
+def euler_model(name, wires, arguments):
+    """U(theta, phi, lambda) in time order, up to a scalar global phase."""
+    if name == 'u2' and len(arguments) == 2:
+        theta = math.pi / 2
+        phi, lam = arguments
+    elif name in ('U', 'u', 'u3') and len(arguments) == 3:
+        theta, phi, lam = arguments
+    else:
+        return None
+    events, cost = [], 0
+    for axis, angle in (('rz', lam), ('ry', theta), ('rz', phi)):
+        exact = canonical_phase(axis, wires, angle)
+        if exact is None:
+            # Keeping the axis still permits proofs based on commutation.
+            events.append(Event('gate', tuple(wires), (axis,)))
+            cost = None
+        else:
+            events.extend(exact[0])
+            if cost is not None:
+                cost += exact[1]
+    return tuple(events), cost
+
+
 def _pull_gate(terms, name, wires, budget):
     mask = sum(1 << q for q in wires)
     output = {}
