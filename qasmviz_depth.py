@@ -72,3 +72,92 @@ def source_prefix(program, width):
                 yield wires, weight
         else:
             return
+
+
+def advance(clock, layers, metric, budget):
+    """Update only the quantum wires involved in these instructions."""
+    for wires, weight, t_weight in layers:
+        budget.spend(1 + len(wires))
+        cost = weight if metric == 'depth' else t_weight
+        if cost is None:
+            raise NotEasy('unknown gate layer cost')
+        finish = max((clock.get(q, 0) for q in wires), default=0) + cost
+        for q in wires:
+            clock[q] = finish
+
+
+def branch_clocks(clock, ready, branches, metric, budget):
+    # A later use of a conditionally modified wire must wait for the guard,
+    # even if the selected arm leaves it alone. Disjoint wires remain free.
+    wires = {q for arm in branches for operands, _, _ in arm.layers for q in operands}
+    budget.spend(len(wires))
+    entry = {q: max(clock.get(q, 0), ready) for q in wires}
+    arms = [entry.copy(), entry]
+    for arm, block in zip(arms, branches):
+        advance(arm, block.layers, metric, budget)
+    return arms
+
+
+def measure_layer(clock, bits, item, metric):
+    finish = max(clock.get(item.wire, 0), bits.get(item.key, 0)) + int(metric == 'depth')
+    clock[item.wire] = finish
+    if item.key is not None:
+        bits[item.key] = finish
+
+
+def depth_bounds(items, metric, budget):
+    from qasmviz_expected_stream import Choice, Sample
+    limits = []
+    for extreme in (min, max):
+        clock, bits = {}, {}
+        for item in items:
+            budget.spend()
+            if isinstance(item, Sample):
+                measure_layer(clock, bits, item, metric)
+            elif isinstance(item, Choice):
+                left, right = branch_clocks(clock, bits.get(item.key, 0), item.branches, metric, budget)
+                for q in left:
+                    clock[q] = extreme(left[q], right[q])
+            else:
+                advance(clock, item.layers, metric, budget)
+        limits.append(max(clock.values(), default=0))
+    return {'lower': limits[0], 'upper': limits[1]}
+
+
+def add_depth_bounds(result, build_stream):
+    from qasmviz_expected_stream import UnsupportedStream
+    budget = Budget()
+    if result['width'] > budget.limits.qubits or result.get('clbits', 0) > budget.limits.integer_bits:
+        return result
+    try:
+        items = build_stream(budget)
+    except (NotEasy, UnsupportedStream, ConstantEvaluationError):
+        return result
+    bounds = {}
+    for metric in ('depth', 't-depth'):
+        if result[metric] is not None:
+            bounds[metric] = {'lower': result[metric], 'upper': result[metric]}
+            continue
+        try:
+            interval = depth_bounds(items, metric, budget)
+        except NotEasy:
+            continue
+        bounds[metric] = interval
+        if interval['lower'] == interval['upper']:
+            result[metric] = interval['lower']
+    if bounds:
+        result['depth-bounds'] = bounds
+    return result
+
+
+def circuit_depth_stream(circuit, t_cost, budget):
+    from qasmviz_expected_circuit import Executor
+    executor = Executor(circuit, t_cost, budget)
+    return executor.stream(*executor.prepare(), timing=True)
+
+
+def source_depth_stream(program, budget):
+    from qasmviz_expected_qasm import Executor
+    executor = Executor(program, budget)
+    executor.preflight()
+    return executor.stream(timing=True)

@@ -393,7 +393,7 @@ class ExpectedCostBudgetTests(unittest.TestCase):
                 self.assertNotIn('depth', result['expected-counts'])
             else:
                 self.assertIn('t-count: 0 + 1/2', process.stdout)
-                self.assertIn('Depth is not estimated', process.stdout)
+                self.assertIn('  depth: 2..3', process.stdout)
 
 
 if __name__ == '__main__':

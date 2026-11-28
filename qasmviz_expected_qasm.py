@@ -194,8 +194,8 @@ class Executor:
             self.statement(statement, path, 0)
         return Quantum.capture(path)
 
-    def stream(self):
-        path, items = Path(track=False), []
+    def stream(self, *, timing=False):
+        path, items = Path(track=False, layers=[] if timing else None), []
         for statement in self.program.statements:
             self.budget.spend()
             if isinstance(statement, (ast.QubitDeclaration, ast.QuantumGateDefinition, ast.AliasStatement)):
@@ -217,7 +217,7 @@ class Executor:
                 items.append(Choice(key, (no, yes) if polarity else (yes, no)))
             else:
                 item = self.quantum((statement,), path)
-                if item.events or item.counts:
+                if item.events or item.counts or item.layers:
                     items.append(item)
         return items
 
@@ -299,6 +299,7 @@ class Executor:
         name = statement.name.name
         for wires in self.gate_wires(statement, path):
             if count:
+                path.layer(wires, 1, int(name in ('t', 'tdg')))
                 path.count('gate-count')
                 path.count('gate:' + name)
                 path.count('t-count', int(name in ('t', 'tdg')))
@@ -353,6 +354,7 @@ class Executor:
             return self.measurement(statement.measure.qubit, statement.target, path)
         elif isinstance(statement, ast.QuantumReset):
             for wire in self.wires(statement.qubits, path):
+                path.layer((wire,), 1, 0)
                 path.count('resets')
                 path.record(Event('reset', (wire,)), self.budget)
         elif isinstance(statement, (ast.ClassicalDeclaration, ast.ConstantDeclaration)):
@@ -429,7 +431,13 @@ class Executor:
             return finished + paths
         elif isinstance(statement, (ast.BreakStatement, ast.ContinueStatement, ast.EndStatement)):
             path.exit = {ast.BreakStatement: 'break', ast.ContinueStatement: 'continue', ast.EndStatement: 'stop'}[type(statement)]
-        elif not isinstance(statement, (ast.Include, ast.QuantumBarrier)):
+        elif isinstance(statement, ast.QuantumBarrier):
+            if path.layers is not None:
+                wires = (tuple(q for operand in statement.qubits for q in self.wires(operand, path))
+                         if statement.qubits else range(self.qubits))
+                self.budget.spend(len(wires))
+                path.layer(wires, 0, 0)
+        elif not isinstance(statement, ast.Include):
             raise NotEasy(f'unsupported expectation statement: {type(statement).__name__}')
         return [path]
 

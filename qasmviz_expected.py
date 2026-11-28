@@ -103,11 +103,17 @@ class Path:
     exit: str = 'normal'
     facts: object = None
     track: bool = True
+    layers: list | None = None
+
+    def layer(self, wires, weight, t_weight):
+        if self.layers is not None:
+            self.layers.append((tuple(wires), weight, t_weight))
 
     def copy(self):
         return Path(self.probability, dict(self.values), [dict(s) for s in self.scopes],
                     dict(self.counts), self.history, self.exit,
-                    self.facts.copy() if self.facts is not None else None, self.track)
+                    self.facts.copy() if self.facts is not None else None, self.track,
+                    list(self.layers) if self.layers is not None else None)
 
     def count(self, name, value=1):
         old = self.counts.get(name, 0)

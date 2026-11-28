@@ -43,7 +43,7 @@ h q[0]; b = measure q[0]; if(b) { t data; cx q[0],data; }'''
         result = costs('qubit q; bit b; if(b) { t q; } else { h q; }')
         self.assertEqual(result['gate-count'], {'lower': 1, 'upper': 1})
         self.assertEqual(result['t-count'], {'lower': 0, 'upper': 1})
-        self.assertIsNone(result['depth'])
+        self.assertEqual(result['depth'], 1)
         self.assertIsNone(result['t-depth'])
 
     def test_constant_conditions_and_no_else(self):

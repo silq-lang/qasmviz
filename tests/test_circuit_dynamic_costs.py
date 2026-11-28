@@ -224,7 +224,7 @@ for int i in [0:2] {
                     self.assertBound(json.loads(result.stdout), 't-count', 0, 1)
                 else:
                     self.assertIn('t-count: 0..1', result.stdout)
-                    self.assertIn('Depth is not estimated', result.stdout)
+                    self.assertIn('  depth: 0..1', result.stdout)
 
     def test_mixed_static_and_dynamic_files_produce_one_json_array(self):
         with tempfile.TemporaryDirectory() as directory:

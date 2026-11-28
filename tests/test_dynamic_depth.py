@@ -34,3 +34,33 @@ if(b) { t q[0]; } else { t q[1]; }'''
     def test_large_classical_loop_with_no_t_gates_has_zero_t_depth(self):
         source = 'qubit q; for int i in [0:1000000000000] { h q; }'
         self.assertEqual(collect_dynamic_costs(openqasm3.parse(HEADER + source))['t-depth'], 0)
+
+    def test_feedback_waits_for_the_measurement_even_on_a_skipped_target(self):
+        # q[1] cannot pass the guarded instruction until b is available.
+        # q[2] has four independent layers that overlap this work.
+        source = '''qubit[3] q; bit b; h q[0]; h q[0]; b=measure q[0];
+if(b) { x q[1]; } x q[1]; h q[2]; h q[2]; h q[2]; h q[2];'''
+        for report in (collect_dynamic_costs(openqasm3.parse(HEADER + source)),
+                       circuit_costs(parse(HEADER + source))):
+            self.assertEqual(report['depth-bounds']['depth'], {'lower': 4, 'upper': 5})
+            self.assertEqual(report['depth-bounds']['t-depth'], {'lower': 0, 'upper': 0})
+
+    def test_correlated_guards_get_conservative_depth_bounds(self):
+        source = '''qubit[2] q; bit b; h q[0]; b=measure q[0];
+if(b) { t q[0]; t q[0]; } if(!b) { t q[1]; t q[1]; }'''
+        report = collect_dynamic_costs(openqasm3.parse(HEADER + source))
+        for name, truth in (('depth', 4), ('t-depth', 2)):
+            self.assertLessEqual(report['depth-bounds'][name]['lower'], truth)
+            self.assertGreaterEqual(report['depth-bounds'][name]['upper'], truth)
+
+    def test_explicit_delay_stops_unit_layer_analysis(self):
+        from qiskit import QuantumCircuit
+        circuit = QuantumCircuit(2, 1)
+        circuit.h(0)
+        circuit.measure(0, 0)
+        with circuit.if_test((circuit.clbits[0], True)):
+            circuit.delay(12, 1)
+            circuit.x(1)
+        report = circuit_costs(circuit)
+        self.assertNotIn('depth-bounds', report)
+        self.assertIsNone(report['depth'])

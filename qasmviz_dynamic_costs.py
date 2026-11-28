@@ -319,11 +319,12 @@ def collect_dynamic_costs(program):
         result[key] = counts.get(key, Bound()).json()
     result['gate-counts'] = {key[5:]: value.json() for key, value in sorted(counts.items())
                            if key.startswith('gate:') and value.upper != 0}
-    from qasmviz_depth import fixed_t_depth, source_prefix
+    from qasmviz_depth import add_depth_bounds, fixed_t_depth, source_depth_stream, source_prefix
     result['t-depth'] = fixed_t_depth(result['t-count'], source_prefix(program, result['width']))
     from qasmviz_expected import attach_expected_counts
     from qasmviz_expected_qasm import execute_qasm
-    return attach_expected_counts(result, lambda budget: execute_qasm(program, budget))
+    attach_expected_counts(result, lambda budget: execute_qasm(program, budget))
+    return add_depth_bounds(result, lambda budget: source_depth_stream(program, budget))
 
 
 def print_dynamic_costs(costs):
@@ -357,7 +358,12 @@ def print_dynamic_costs(costs):
             print(f'  {key}: {text}')
         if 'reason' in expected:
             print('Expected-count analysis stopped: ' + expected['reason'] + '.')
-    if costs.get('t-depth') is not None:
+    if costs.get('depth-bounds'):
+        print('Logical depth (unit gates, measurements and resets, zero classical latency):')
+        for key, interval in costs['depth-bounds'].items():
+            low, high = interval['lower'], interval['upper']
+            print(f'  {key}: {low}' if low == high else f'  {key}: {low}..{high}')
+    elif costs.get('t-depth') is not None:
         print(f"T-depth: {costs['t-depth']}")
         print('Total depth is not estimated.')
     else:

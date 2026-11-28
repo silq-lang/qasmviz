@@ -50,12 +50,16 @@ class Executor:
                         raise NotEasy('analysis work limit reached')
                     pending.extend((block, depth + 1) for block in operation.blocks)
 
-    def run(self):
+    def prepare(self):
         self.preflight()
         self.budget.input(self.circuit.num_qubits + self.circuit.num_clbits)
         self.budget.spend(self.circuit.num_qubits + self.circuit.num_clbits)
         qmap = {q: i for i, q in enumerate(self.circuit.qubits)}
         cmap = {c: i for i, c in enumerate(self.circuit.clbits)}
+        return qmap, cmap
+
+    def run(self):
+        qmap, cmap = self.prepare()
         try:
             stream = plan(self.stream(qmap, cmap), self.budget)
         except UnsupportedStream:
@@ -89,8 +93,8 @@ class Executor:
                 return key, (polarity == bool(right.value)) == (condition.op.name == 'EQUAL')
         raise UnsupportedStream()
 
-    def quantum(self, instructions, qmap, cmap):
-        path = Path(track=False)
+    def quantum(self, instructions, qmap, cmap, timing):
+        path = Path(track=False, layers=[] if timing else None)
         for instruction in instructions:
             self.budget.spend()
             operation = instruction.operation
@@ -99,7 +103,7 @@ class Executor:
             self.instruction(instruction, path, qmap, cmap, 0)
         return Quantum.capture(path)
 
-    def stream(self, qmap, cmap):
+    def stream(self, qmap, cmap, *, timing=False):
         items = []
         for instruction in self.circuit.data:
             self.budget.spend()
@@ -114,13 +118,13 @@ class Executor:
                 for block in operation.blocks:
                     branches.append(self.quantum(block.data,
                         {q: qmap[outer] for q, outer in zip(block.qubits, instruction.qubits)},
-                        {c: cmap[outer] for c, outer in zip(block.clbits, instruction.clbits)}))
+                        {c: cmap[outer] for c, outer in zip(block.clbits, instruction.clbits)}, timing))
                 if len(branches) == 1:
                     branches.append(Quantum((), {}))
                 items.append(Choice(key, tuple(reversed(branches)) if polarity else tuple(branches)))
             else:
-                item = self.quantum((instruction,), qmap, cmap)
-                if item.events or item.counts:
+                item = self.quantum((instruction,), qmap, cmap, timing)
+                if item.events or item.counts or item.layers:
                     items.append(item)
         return items
 
@@ -271,9 +275,14 @@ class Executor:
             if operation.base_class is not Reset:
                 raise NotEasy('unsupported reset instruction')
             for wire in wires:
+                path.layer((wire,), 1, 0)
                 path.count('resets')
                 path.record(Event('reset', (wire,)), self.budget)
             return [path]
+        if operation.base_class is Delay and path.layers is not None:
+            raise UnsupportedStream()
+        if operation.base_class is Barrier:
+            path.layer(wires, 0, 0)
         if operation.base_class in (Barrier, Delay, GlobalPhaseGate):
             return [path]
         if instruction.clbits or not wires:
@@ -288,7 +297,9 @@ class Executor:
         normalized = (canonical_phase(name, wires, operation.params[0])
                       if len(operation.params) == 1 else None)
         # Quantum normalization must not override the bounds' cost model.
-        path.count('t-count', self.t_cost(operation))
+        cost = self.t_cost(operation)
+        path.count('t-count', cost)
+        path.layer(wires, 1, cost)
         if len(wires) == 2:
             path.count('2q-count')
         if operation.name == 'cx':

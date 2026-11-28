@@ -18,11 +18,14 @@ class UnsupportedStream(Exception):
 class Quantum:
     events: tuple
     counts: dict
+    layers: tuple = ()
 
     @classmethod
     def capture(cls, path):
-        result = cls(tuple(reversed(tuple(reversed(path.history)))), path.counts)
+        result = cls(tuple(reversed(tuple(reversed(path.history)))), path.counts, tuple(path.layers or ()))
         path.history, path.counts = (), {}
+        if path.layers is not None:
+            path.layers.clear()
         return result
 
 
