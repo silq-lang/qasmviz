@@ -360,7 +360,7 @@ def print_dynamic_costs(costs):
         for key, text in rows:
             print(f'  {key}: {text}')
         if 'reason' in expected:
-            print('Expected-count analysis stopped: ' + expected['reason'] + '.')
+            print('Unavailable expected counts: ' + expected['reason'] + '.')
     if costs.get('depth-bounds'):
         print('Logical depth (unit gates, measurements and resets, zero classical latency):')
         for key, interval in costs['depth-bounds'].items():

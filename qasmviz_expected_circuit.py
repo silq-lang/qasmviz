@@ -71,14 +71,14 @@ class Executor:
         cmap = {c: i for i, c in enumerate(self.circuit.clbits)}
         return qmap, cmap
 
-    def run(self):
+    def run(self, *, partial=False):
         qmap, cmap = self.prepare()
         try:
             stream = plan(self.stream(qmap, cmap), self.budget)
         except UnsupportedStream:
             pass
         else:
-            return execute(stream, self.budget)
+            return execute(stream, self.budget, partial=partial)
         return self.block(self.circuit, [Path()], qmap, cmap)
 
     def condition_bit(self, condition, cmap, depth=0):
@@ -365,4 +365,4 @@ class Executor:
 
 
 def execute_circuit(circuit, t_cost, budget):
-    return Executor(circuit, t_cost, budget).run()
+    return Executor(circuit, t_cost, budget).run(partial=True)

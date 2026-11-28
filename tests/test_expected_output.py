@@ -58,7 +58,7 @@ class ExpectedOutputTests(unittest.TestCase):
         output = render(costs)
         self.assertEqual(output.split(HEADING)[1],
                          '  gate-count: 1 + 1/2\n'
-                         'Expected-count analysis stopped: some gate costs are unknown.\n'
+                         'Unavailable expected counts: some gate costs are unknown.\n'
                          'Depth is not estimated.\n')
         self.assertIn('  measurements: 1\n', output)  # Still present in the bounds.
         self.assertNotIn('exact where known', output)

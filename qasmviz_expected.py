@@ -15,6 +15,10 @@ class NotEasy(ValueError):
     """This analysis cannot establish the expectation within its limits."""
 
 
+class WorkLimit(NotEasy):
+    """The shared analysis budget is exhausted."""
+
+
 class SymbolicPhase(NotEasy):
     """A parameterized gate might still admit a zero-expectation proof."""
 
@@ -54,7 +58,7 @@ class Budget:
 
     def spend(self, count=1):
         if self.steps + count > self.step_limit:
-            raise NotEasy('analysis work limit reached')
+            raise WorkLimit('analysis work limit reached')
         self.steps += count
 
     def fork(self):
@@ -104,6 +108,7 @@ class Path:
     facts: object = None
     track: bool = True
     layers: list | None = None
+    unknown_probability: str | None = None
 
     def layer(self, wires, weight, t_weight):
         if self.layers is not None:
@@ -113,7 +118,7 @@ class Path:
         return Path(self.probability, dict(self.values), [dict(s) for s in self.scopes],
                     dict(self.counts), self.history, self.exit,
                     self.facts.copy() if self.facts is not None else None, self.track,
-                    list(self.layers) if self.layers is not None else None)
+                    list(self.layers) if self.layers is not None else None, self.unknown_probability)
 
     def count(self, name, value=1):
         old = self.counts.get(name, 0)
@@ -503,7 +508,8 @@ point bounds from the existing analysis remain usable as expectations.
                 if all(value is not None for value in values):
                     expected[key] = sum((path.probability * value for path, value in zip(paths, values)), Fraction())
             if any(value is None for value in expected.values()):
-                reason = 'some gate costs are unknown'
+                reason = next((p.unknown_probability for p in paths if p.unknown_probability),
+                              'some gate costs are unknown')
         except NotEasy as exc:
             reason = str(exc)
     def encode(value):

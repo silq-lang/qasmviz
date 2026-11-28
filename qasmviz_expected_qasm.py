@@ -176,7 +176,7 @@ class Executor:
                     raise NotEasy('analysis work limit reached')
                 pending.extend((item, depth) for item in node)
 
-    def run(self):
+    def run(self, *, partial=False):
         try:
             self.preflight()
             try:
@@ -186,7 +186,7 @@ class Executor:
                 # selector can resolve on a concrete path under this budget.
                 self.qubits, self.definitions = 0, {}
             else:
-                return execute(stream, self.budget)
+                return execute(stream, self.budget, partial=partial)
             return self.block(self.program.statements, [Path()])
         except ConstantEvaluationError as exc:
             raise NotEasy(f'unsupported classical evaluation: {exc}') from exc
@@ -491,4 +491,4 @@ class Executor:
 
 
 def execute_qasm(program, budget):
-    return Executor(program, budget).run()
+    return Executor(program, budget).run(partial=True)

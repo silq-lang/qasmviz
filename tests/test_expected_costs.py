@@ -342,6 +342,33 @@ switch(n) { case 0 { t q; } case 1 { t q; t q; } default { h q; } }
             self.assertIsNone(result['depth'])
             self.assertIsNone(result['t-depth'])
 
+    def test_irrational_guard_preserves_unrelated_expected_metrics(self):
+        from qiskit_qasm3_import import parse
+        # P(a) = (1-cos(pi/4))/2. The CX is guarded by a separate fair bit.
+        for ordering in ('a=measure q[0]; if(a){t q[2];} b=measure q[1];',
+                         'a=measure q[0]; b=measure q[1]; if(a){t q[2];}'):
+            source = HEADER + ('qubit[4] q; bit a; bit b; h q[0]; t q[0]; h q[0]; h q[1]; ' +
+                               ordering + ' if(b){cx q[2],q[3];}')
+            for report in (collect_dynamic_costs(openqasm3.parse(source)), circuit_costs(parse(source))):
+                self.assertEqual(expected(report, 'cx-count'), Fraction(1, 2))
+                self.assertIsNone(expected(report, 't-count'))
+                self.assertIsNone(expected(report, 'gate-count'))
+                self.assertIn('not rational', report['expected-counts']['reason'])
+
+    def test_equal_arms_cost_the_same_with_an_unresolved_probability(self):
+        source = HEADER + """qubit[3] q; bit a; bit b; h q[0]; t q[0]; h q[0]; a=measure q[0];
+if(a){x q[2];} else {z q[2];} h q[1]; b=measure q[1]; if(b){t q[2];}"""
+        result = collect_dynamic_costs(openqasm3.parse(source))
+        self.assertIsNone(expected(result, 'gate-counts', 'x'))
+        self.assertEqual(expected(result, 't-count'), Fraction(3, 2))
+        self.assertEqual(expected(result, 'gate-count'), Fraction(11, 2))
+
+    def test_complementary_terminal_corrections_cancel_unknown_odds(self):
+        result = source_costs('''qubit[3] q; bit a; bit b; h q[0]; t q[0]; h q[0]; h q[1];
+a=measure q[0]; b=measure q[1]; if(a){t q[2];} if(!a){t q[2];} if(b){t q[2];}''')
+        self.assertEqual(result['expected-counts']['status'], 'exact')
+        self.assertEqual(expected(result, 't-count'), Fraction(5, 2))
+
     def test_same_named_custom_gate_cannot_masquerade_as_h(self):
         body = QuantumCircuit(1)
         body.x(0)

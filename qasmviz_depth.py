@@ -153,7 +153,7 @@ def add_depth_bounds(result, build_stream):
         from qasmviz_expected_stream import execute, plan
         marginals = {}
         try:
-            execute(plan(items, budget), budget, marginals)
+            execute(plan(items, budget), budget, marginals, partial=True)
         except (UnsupportedStream, NotEasy):
             pass  # A later proof can still be independent of a missing marginal.
         means = {}

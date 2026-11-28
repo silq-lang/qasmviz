@@ -7,7 +7,7 @@ of this correction uses its marginal probability; no independence is assumed.
 
 from dataclasses import dataclass
 
-from qasmviz_expected import Event, Path, probability_one
+from qasmviz_expected import Event, NotEasy, Path, WorkLimit, probability_one
 
 
 class UnsupportedStream(Exception):
@@ -125,17 +125,39 @@ def _count(path, counts, probability=1):
         path.count(name, None if count is None else probability * count)
 
 
-def _probability(path, sample, budget):
+def _choice_counts(path, branches, probability):
+    left, right = (branch.counts for branch in branches)
+    if probability is not None:
+        _count(path, left, 1 - probability)
+        _count(path, right, probability)
+        return
+    # An unresolved probability matters only to metrics that differ by arm.
+    for name in left.keys() | right.keys():
+        a, b = left.get(name, 0), right.get(name, 0)
+        path.count(name, a if a == b else None)
+
+
+def _probability(path, sample, budget, partial):
     known = path.facts.probability(sample.wire) if path.facts is not None else None
-    return known if known is not None else probability_one(path.history, sample.wire, budget)
+    if known is not None:
+        return known
+    try:
+        return probability_one(path.history, sample.wire, budget)
+    except WorkLimit:
+        raise
+    except NotEasy as exc:
+        if not partial:
+            raise
+        path.unknown_probability = path.unknown_probability or str(exc)
+        return None
 
 
-def _terminal(path, batch, budget, marginals):
+def _terminal(path, batch, budget, marginals, partial):
     by_key = {}
     for step in batch.acquisition:
         budget.spend()
         if isinstance(step, Sample):
-            probability = _probability(path, step, budget)
+            probability = _probability(path, step, budget, partial)
             by_key[step.key] = probability
             if marginals is not None:
                 marginals[step] = probability
@@ -145,17 +167,25 @@ def _terminal(path, batch, budget, marginals):
             _count(path, step.counts)
             for event in step.events:
                 path.record(event, budget)
+    unresolved = {}
     for step in batch.corrections:
         budget.spend()
         if isinstance(step, Choice):
             probability = by_key[step.key]
-            _count(path, step.branches[0].counts, 1 - probability)
-            _count(path, step.branches[1].counts, probability)
+            if probability is None:
+                if step.key not in unresolved:
+                    unresolved[step.key] = (Path(), Path())
+                for total, arm in zip(unresolved[step.key], step.branches):
+                    _count(total, arm.counts)
+            else:
+                _choice_counts(path, step.branches, probability)
         else:
             _count(path, step.counts)
+    for branches in unresolved.values():
+        _choice_counts(path, branches, None)
 
 
-def execute(items, budget, marginals=None):
+def execute(items, budget, marginals=None, *, partial=False):
     path = Path()
     for item in items:
         budget.spend()
@@ -165,17 +195,16 @@ def execute(items, budget, marginals=None):
                 path.record(event, budget)
             continue
         if isinstance(item, TerminalFeedback):
-            _terminal(path, item, budget, marginals)
+            _terminal(path, item, budget, marginals, partial)
             continue
         sample, common, branches = item
         wire = sample.wire
-        probability = _probability(path, sample, budget)
+        probability = _probability(path, sample, budget, partial)
         if marginals is not None:
             marginals[sample] = probability
         path.count('measurements')
         _count(path, common.counts)
-        for outcome, branch in enumerate(branches):
-            _count(path, branch.counts, probability if outcome else 1 - probability)
+        _choice_counts(path, branches, probability)
         touched = {q for event in common.events for q in event.wires}
         touched.update(q for branch in branches for event in branch.events for q in event.wires)
         path.record(Event('instrument', (wire,) + tuple(sorted(touched - {wire})),
