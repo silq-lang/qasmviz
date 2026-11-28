@@ -79,7 +79,8 @@ class Scope:
 
 
 class Analyzer:
-    def __init__(self):
+    def __init__(self, gate_models=None):
+        self.gate_models = gate_models or {}
         self.width = 0
         # Counts for large loops use interval multiplication instead of
         # enumerating an arbitrarily large number of classical executions.
@@ -150,8 +151,12 @@ class Analyzer:
                 high = None if any(s.upper is None for s in sizes) else max((s.upper for s in sizes), default=1)
                 copies = Bound(low, high)
             cost = {'gate-count': copies, 'gate:' + name: copies}
-            if name in ('t', 'tdg'):
-                cost['t-count'] = copies
+            model = self.gate_models.get(id(statement))
+            weight = int(name in ('t', 'tdg')) if model is None else model.t_cost
+            if weight is None and copies.upper != 0:
+                cost['t-count'] = Bound(0, None)
+            elif weight:
+                cost['t-count'] = copies.scale(weight)
             if name == 'cx':
                 cost['cx-count'] = copies
             if len(sizes) == 2:
@@ -303,8 +308,8 @@ class Analyzer:
         return flow
 
 
-def collect_dynamic_costs(program):
-    analyzer = Analyzer()
+def collect_dynamic_costs(program, *, gate_models=None):
+    analyzer = Analyzer(gate_models)
     counts = total(analyzer.block(program.statements, Scope()))
     declarations = Analyzer()
     declarations.block([statement for statement in program.statements if isinstance(
@@ -324,8 +329,8 @@ def collect_dynamic_costs(program):
     from qasmviz_expected import attach_expected_counts
     from qasmviz_expected_qasm import execute_qasm
     marginals = {}
-    attach_expected_counts(result, lambda budget: execute_qasm(program, budget, marginals))
-    return add_depth_bounds(result, lambda budget: source_depth_stream(program, budget), marginals)
+    attach_expected_counts(result, lambda budget: execute_qasm(program, budget, marginals, gate_models))
+    return add_depth_bounds(result, lambda budget: source_depth_stream(program, budget, gate_models), marginals)
 
 
 def mixed_number(value):

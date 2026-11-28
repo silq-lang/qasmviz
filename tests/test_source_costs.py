@@ -40,7 +40,7 @@ class OriginalSourceCostTests(unittest.TestCase):
         self.assertIsNone(report['expected-counts']['t-count'])
 
     def test_unsupported_semantics_are_not_given_a_source_cost(self):
-        for body in ('unknown q[0];', 'rz(pi/7) q[0];', 'gate f a { t a; } f q[0];',
+        for body in ('unknown q[0];', 'rz(1,2) q[0];', 'gate f a { t a; } f q[0];',
                      'cx q[0],q[0];', 'cx q[0];', 'x missing;', 'x q[2];',
                      'bit b; b=measure q;', 'missing=measure q[0];', 'ctrl @ x q[0],q[1];', 'include "other.inc";'):
             with self.subTest(body=body):
@@ -53,3 +53,34 @@ class OriginalSourceCostTests(unittest.TestCase):
         result = subprocess.run([sys.executable, str(ROOT / 'qasmviz.py'), '--json', str(a), str(b)],
                                 capture_output=True, text=True, check=True)
         self.assertEqual([row['file'] for row in json.loads(result.stdout)], [str(a), str(b)])
+
+
+    def test_raw_rotations_keep_source_counts_and_canonical_feedback(self):
+        source = HEADER + """qubit[2] q; int n=1; bit b; rx(pi/2) q[0]; b=measure q[0];
+if(b && n==1){p(pi/4) q[1]; cp(pi) q[0],q[1];}"""
+        report = original_costs(openqasm3.parse(source))
+        self.assertEqual(report['t-count'], {'lower': 0, 'upper': 1})
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
+        self.assertEqual(report['expected-counts']['gate-count'], {'numerator': 2, 'denominator': 1})
+        self.assertEqual(set(report['gate-counts']), {'rx', 'p', 'cp'})
+
+    def test_arbitrary_phase_leaves_only_its_synthesis_cost_unknown(self):
+        source = HEADER + 'qubit q; int i=2; if(i==2){rz(pi/7) q;}'
+        report = original_costs(openqasm3.parse(source))
+        self.assertIsNone(report['t-count']['upper'])
+        self.assertIsNone(report['expected-counts']['t-count'])
+        self.assertEqual(report['expected-counts']['gate-count'], {'numerator': 1, 'denominator': 1})
+
+    def test_toffoli_measurement_uses_its_logical_operation(self):
+        source = HEADER + """qubit[3] q; int n=0; bit b; h q[0]; h q[1];
+ccx q[0],q[1],q[2]; b=measure q[2]; if(b){t q[2];}"""
+        report = original_costs(openqasm3.parse(source))
+        self.assertIsNone(report['expected-counts']['t-count'])
+        self.assertEqual(report['expected-counts']['gate-counts']['t'], {'numerator': 1, 'denominator': 4})
+
+    def test_only_unshadowed_constants_fix_source_rotation_angles(self):
+        prefix = HEADER + 'const float theta=pi/4; qubit q; int n=1; '
+        report = original_costs(openqasm3.parse(prefix + 'if(n==1){p(theta) q;}'))
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
+        shadowed = original_costs(openqasm3.parse(prefix + 'if(n==1){int theta=2; p(theta) q;}'))
+        self.assertIsNone(shadowed['expected-counts']['t-count'])

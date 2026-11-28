@@ -1,26 +1,45 @@
 """Cost supported logical source gates when Qiskit cannot import classical code."""
 
-from dataclasses import replace
+from collections import Counter
+from dataclasses import dataclass, replace
 
 from openqasm3 import ast
 
-from qasmviz_constants import ConstantEvaluationError
+from qasmviz_constants import ConstantEvaluationError, ConstantEvaluator, Scalar
 from qasmviz_dynamic_costs import collect_dynamic_costs
-from qasmviz_expected import Budget, NotEasy, Path
+from qasmviz_expected import Budget, NotEasy, Path, canonical_phase
 from qasmviz_expected_qasm import Executor, selected
 from qasmviz_loops import nodes
 
 
-_SINGLE = {'id', 'x', 'y', 'z', 'h', 's', 'sdg', 't', 'tdg', 'sx'}
-_DOUBLE = {'cx', 'cy', 'cz', 'swap'}
+_ARITY = dict.fromkeys(('id', 'x', 'y', 'z', 'h', 's', 'sdg', 't', 'tdg', 'sx', 'p', 'rx', 'ry', 'rz'), 1)
+_ARITY.update(dict.fromkeys(('cx', 'cy', 'cz', 'swap', 'cp'), 2))
+_ARITY['ccx'] = 3
 _CLASSICAL = (ast.ClassicalDeclaration, ast.ConstantDeclaration, ast.ClassicalAssignment,
               ast.BranchingStatement, ast.SwitchStatement, ast.ForInLoop, ast.WhileLoop,
               ast.CompoundStatement, ast.BreakStatement, ast.ContinueStatement, ast.EndStatement)
 
 
+@dataclass(frozen=True)
+class OriginalGate:
+    t_cost: int | None
+    events: tuple | None
+
+
+def rotation_model(statement, evaluator, arity):
+    try:
+        angle = evaluator.evaluate(statement.arguments[0])
+    except ConstantEvaluationError:
+        return OriginalGate(None, None)
+    if angle.kind not in ('int', 'uint', 'float'):
+        return OriginalGate(None, None)
+    normalized = canonical_phase(statement.name.name, tuple(range(arity)), angle.value)
+    return OriginalGate(None, None) if normalized is None else OriginalGate(normalized[1], normalized[0])
+
+
 def original_costs(program):
-    # The source analyzer counts named T/Tdg gates after compilation. On an
-    # input already in this basis the same model counts its original gates.
+    # Preserve one logical operation per broadcast element. Give rotations
+    # their input angles' cost and action without changing their names.
     if not any(isinstance(s, ast.Include) and s.filename == 'stdgates.inc' for s in program.statements):
         return None
     from qasmviz_qasm3 import needs_source_compilation
@@ -29,6 +48,7 @@ def original_costs(program):
     budget, env = Budget(), Path(track=False)
     executor = Executor(program, budget)
     top_level = {id(stmt) for stmt in program.statements}
+    models = {}
     def measurement_fits(operand, target):
         wires = executor.wires(operand, env)
         if target is None:
@@ -53,15 +73,30 @@ def original_costs(program):
                 executor.statement(stmt, env, 0)
             elif isinstance(stmt, ast.ClassicalDeclaration) and isinstance(stmt.type, ast.BitType):
                 executor.statement(replace(stmt, init_expression=None), env, 0)
+        names = Counter(node.identifier.name for node in nodes(program)
+                        if isinstance(node, (ast.ClassicalDeclaration, ast.ConstantDeclaration, ast.ForInLoop)))
+        # A shadowed name can denote a different value in a nested block.
+        constants = {name: cell.value for name, cell in env.values.items()
+                     if names[name] == 1 and isinstance(cell.value, Scalar)}
+        angles = ConstantEvaluator(constants, names)
         for node in nodes(program):
             budget.spend()
             if getattr(node, 'annotations', None) or isinstance(node, ast.FunctionCall):
                 return None
             if isinstance(node, ast.QuantumGate):
                 name = node.name.name
-                arity = 1 if name in _SINGLE else 2 if name in _DOUBLE else None
-                if arity != len(node.qubits) or node.modifiers or node.arguments:
+                arity = _ARITY.get(name)
+                if node.modifiers or arity != len(node.qubits):
                     return None
+                if name in ('p', 'rx', 'ry', 'rz', 'cp'):
+                    if len(node.arguments) != 1:
+                        return None
+                    models[id(node)] = rotation_model(node, angles, arity)
+                else:
+                    if node.arguments:
+                        return None
+                    if name == 'ccx':
+                        models[id(node)] = OriginalGate(None, None)
                 for wires in executor.gate_wires(node, env):
                     budget.spend(len(wires))
                     if len(set(wires)) != arity:
@@ -86,4 +121,4 @@ def original_costs(program):
                 return None
     except (NotEasy, ConstantEvaluationError):
         return None
-    return collect_dynamic_costs(program)
+    return collect_dynamic_costs(program, gate_models=models)

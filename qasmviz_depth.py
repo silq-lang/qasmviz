@@ -191,8 +191,8 @@ def circuit_depth_stream(circuit, t_cost, budget):
     return executor.stream(*executor.prepare(), timing=True)
 
 
-def source_depth_stream(program, budget):
+def source_depth_stream(program, budget, gate_models=None):
     from qasmviz_expected_qasm import Executor
-    executor = Executor(program, budget)
+    executor = Executor(program, budget, gate_models)
     executor.preflight()
     return executor.stream(timing=True)

@@ -164,7 +164,8 @@ def selected(node, path, budget):
 
 
 class Executor:
-    def __init__(self, program, budget):
+    def __init__(self, program, budget, gate_models=None):
+        self.gate_models = gate_models or {}
         self.program, self.budget = program, budget
         self.qubits = 0
         self.definitions = {}
@@ -429,17 +430,25 @@ class Executor:
     def quantum_gate(self, statement, path, depth=0, *, count=True):
         self.budget.depth(depth)
         name = statement.name.name
+        model = self.gate_models.get(id(statement))
+        cost = int(name in ('t', 'tdg')) if model is None else model.t_cost
         for wires in self.gate_wires(statement, path):
             if count:
-                path.layer(wires, 1, int(name in ('t', 'tdg')))
+                path.layer(wires, 1, cost)
                 path.count('gate-count')
                 path.count('gate:' + name)
-                path.count('t-count', int(name in ('t', 'tdg')))
+                path.count('t-count', cost)
                 if len(wires) == 2:
                     path.count('2q-count')
                 if name == 'cx':
                     path.count('cx-count')
-            if statement.modifiers or statement.arguments:
+            if model is not None:
+                if model.events is None:
+                    gate(path, name, wires, self.budget, None, count=False)
+                else:
+                    for event in model.events:
+                        path.record(Event(event.kind, tuple(wires[i] for i in event.wires), event.value), self.budget)
+            elif statement.modifiers or statement.arguments:
                 # Compiled Clifford+T output has neither. A parameterized
                 # diagonal can still be skipped by a commutation proof.
                 diagonal = name in ('p', 'u1', 'rz', 'cp', 'cu1') and not statement.modifiers
@@ -489,6 +498,19 @@ class Executor:
                 path.layer((wire,), 1, 0)
                 path.count('resets')
                 path.record(Event('reset', (wire,)), self.budget)
+        elif isinstance(statement, ast.ConstantDeclaration) and isinstance(statement.type, ast.FloatType):
+            # A compile-time angle can be retained without interpreting
+            # runtime floating-point classical computation.
+            bindings = {}
+            for node in nodes(statement):
+                self.budget.spend()
+                if isinstance(node, ast.Identifier) and node.name in path.values:
+                    value = path.values[node.name].value
+                    if isinstance(value, Scalar):
+                        bindings[node.name] = value
+            constants = ConstantEvaluator(bindings, path.values.keys())
+            value = constants.cast(statement.type, constants.evaluate(statement.init_expression))
+            self.bind(path, statement.identifier.name, Cell(statement.type, value))
         elif isinstance(statement, (ast.ClassicalDeclaration, ast.ConstantDeclaration)):
             type_node = statement.type
             size = getattr(type_node, 'size', None)
@@ -574,5 +596,5 @@ class Executor:
         return [path]
 
 
-def execute_qasm(program, budget, marginals=None):
-    return Executor(program, budget).run(partial=True, marginals=marginals)
+def execute_qasm(program, budget, marginals=None, gate_models=None):
+    return Executor(program, budget, gate_models).run(partial=True, marginals=marginals)
