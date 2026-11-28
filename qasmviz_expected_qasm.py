@@ -11,7 +11,7 @@ from itertools import count
 from openqasm3 import ast
 
 from qasmviz_constants import ConstantEvaluationError, ConstantEvaluator, Scalar
-from qasmviz_expected import Event, NotEasy, Path, apply_retry, gate, measure
+from qasmviz_expected import Event, NotEasy, PartialWord, Path, apply_retry, gate, measure
 from qasmviz_expected_stream import Choice, Quantum, Sample, UnsupportedStream, execute, plan
 from qasmviz_indices import SelectionError, select_indices
 from qasmviz_loops import iterations, nodes
@@ -21,6 +21,24 @@ from qasmviz_loops import iterations, nodes
 class Cell:
     type: object
     value: object = None
+
+
+def integer_width(cell):
+    if isinstance(cell.type, (ast.IntType, ast.UintType)) and cell.type.size is not None:
+        if isinstance(cell.type.size, ast.IntegerLiteral):
+            return cell.type.size.value
+        if isinstance(cell.value, Scalar):
+            return cell.value.width
+    return None
+
+
+def word_bits(cell, width):
+    if isinstance(cell.value, PartialWord):
+        return cell.value
+    if cell.value is None:
+        return PartialWord(0, 0)
+    mask = (1 << width) - 1
+    return PartialWord(cell.value.value & mask, mask)
 
 
 class Evaluator(ConstantEvaluator):
@@ -49,7 +67,7 @@ class Evaluator(ConstantEvaluator):
     def _evaluate(self, node):
         if isinstance(node, ast.Identifier):
             cell = self.path.values.get(node.name)
-            if cell is None or cell.value is None or cell.type == 'qubits':
+            if cell is None or cell.value is None or isinstance(cell.value, PartialWord) or cell.type == 'qubits':
                 raise NotEasy(f'classical value is unknown: {node.name}')
             if isinstance(cell.value, tuple):
                 return self.pack(cell.value)
@@ -61,6 +79,9 @@ class Evaluator(ConstantEvaluator):
         if isinstance(node, ast.IndexExpression):
             name, indices = selected(node, self.path, self.budget)
             cell = self.path.values[name]
+            width = integer_width(cell)
+            if width is not None:
+                return Scalar(word_bits(cell, width).extract(indices), 'bits', len(indices))
             if not isinstance(cell.type, ast.BitType) or not isinstance(cell.value, tuple):
                 raise NotEasy('unsupported classical indexing')
             return self.pack([cell.value[i] for i in indices])
@@ -123,6 +144,11 @@ def selected(node, path, budget):
     if cell is None:
         raise NotEasy(f'unknown operand: {name}')
     size = len(cell.value) if isinstance(cell.value, tuple) else 1
+    width = integer_width(cell)
+    if index is not None and width is not None:
+        if width > budget.limits.integer_bits:
+            raise NotEasy('classical size limit reached')
+        size = width
     if isinstance(index, list):
         if len(index) != 1:
             raise NotEasy('multidimensional operand')
@@ -321,21 +347,27 @@ class Executor:
         name, indices = selected(target, path, self.budget)
         cell = path.values[name]
         evaluator = Evaluator(path, self.budget)
-        if isinstance(cell.value, tuple):
-            self.budget.spend(len(cell.value) + len(indices))
-            values = list(cell.value)
+        width = integer_width(cell) if not isinstance(target, ast.Identifier) else None
+        if isinstance(cell.value, tuple) or width is not None:
             if isinstance(value, tuple):
-                incoming = value
-            elif len(indices) == 1:
-                incoming = (value,)
+                if len(value) != len(indices):
+                    raise NotEasy('classical assignment width mismatch')
+                packed = evaluator.pack(value)
             else:
                 packed = evaluator.cast(ast.BitType(ast.IntegerLiteral(len(indices))), value)
-                incoming = [Scalar(bool((packed.value >> i) & 1), 'bool') for i in range(len(indices))]
-            if len(incoming) != len(indices):
-                raise NotEasy('classical assignment width mismatch')
-            for i, v in zip(indices, incoming):
-                values[i] = evaluator.cast(ast.BitType(), v)
-            path.values[name] = Cell(cell.type, tuple(values))
+            if width is not None:
+                word = word_bits(cell, width).updated(indices, packed.value)
+                if word.known == (1 << width) - 1:
+                    signed = isinstance(cell.type, ast.IntType)
+                    sign = (1 << width) if signed and word.value >> (width - 1) else 0
+                    word = Scalar(word.value - sign, 'int' if signed else 'uint', width)
+                path.values[name] = Cell(cell.type, word)
+            else:
+                self.budget.spend(len(cell.value))
+                values = list(cell.value)
+                for i, bit in enumerate(indices):
+                    values[bit] = Scalar(bool((packed.value >> i) & 1), 'bool')
+                path.values[name] = Cell(cell.type, tuple(values))
         else:
             if not isinstance(target, ast.Identifier):
                 raise NotEasy('unsupported scalar assignment index')
@@ -481,7 +513,10 @@ class Executor:
         elif isinstance(statement, ast.CompoundStatement):
             return self.block(statement.statements, [path], scoped=True, depth=depth + 1)
         elif isinstance(statement, ast.SwitchStatement):
-            value = evaluator.integer(statement.target)
+            target = evaluator.evaluate(statement.target)
+            if target.kind not in ('int', 'uint', 'bits', 'bool'):
+                raise NotEasy('unsupported switch selector')
+            value = target.value
             body = statement.default
             for labels, case in statement.cases:
                 if value in [evaluator.integer(label) for label in labels]:

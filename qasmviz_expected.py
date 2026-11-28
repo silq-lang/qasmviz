@@ -73,6 +73,28 @@ class Budget:
 
 
 @dataclass(frozen=True)
+class PartialWord:
+    value: int
+    known: int
+
+    def extract(self, indices):
+        result = 0
+        for i, bit in enumerate(indices):
+            if not (self.known >> bit) & 1:
+                raise NotEasy('classical bit is unknown')
+            result |= ((self.value >> bit) & 1) << i
+        return result
+
+    def updated(self, indices, value):
+        result, known = self.value, self.known
+        for i, bit in enumerate(indices):
+            mask = 1 << bit
+            known |= mask
+            result = (result | mask) if (value >> i) & 1 else (result & ~mask)
+        return PartialWord(result, known)
+
+
+@dataclass(frozen=True)
 class Event:
     kind: str
     wires: tuple

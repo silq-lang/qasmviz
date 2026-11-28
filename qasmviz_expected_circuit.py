@@ -1,7 +1,6 @@
 """Bounded classical execution of Qiskit circuits for exact expected counts."""
 
 import operator
-from dataclasses import dataclass
 from itertools import count
 
 from qiskit.circuit import (
@@ -11,7 +10,7 @@ from qiskit.circuit import (
 from qiskit.circuit.classical import expr, types
 from qiskit.circuit.library import GlobalPhaseGate, get_standard_gate_name_mapping
 
-from qasmviz_expected import Event, NotEasy, Path, apply_retry, canonical_phase, gate, measure
+from qasmviz_expected import Event, NotEasy, PartialWord, Path, apply_retry, canonical_phase, gate, measure
 from qasmviz_expected_stream import Choice, Quantum, Sample, UnsupportedStream, execute, plan
 
 
@@ -21,12 +20,6 @@ _BINARY = {
     'EQUAL': operator.eq, 'NOT_EQUAL': operator.ne, 'LESS': operator.lt,
     'LESS_EQUAL': operator.le, 'GREATER': operator.gt, 'GREATER_EQUAL': operator.ge,
 }
-
-
-@dataclass(frozen=True)
-class PartialUint:
-    value: int
-    known: int
 
 
 def standard_gate_name(operation):
@@ -178,7 +171,7 @@ class Executor:
             if isinstance(value.var, (Clbit, ClassicalRegister)):
                 return self.read(value.var, path, cmap, depth + 1)
             raw = path.values.get(value.var)
-            if raw is None or isinstance(raw, PartialUint):
+            if raw is None or isinstance(raw, PartialWord):
                 raise NotEasy('classical input is unknown')
             return raw
         if isinstance(value, expr.Index):
@@ -188,10 +181,8 @@ class Executor:
                 if isinstance(target, ClassicalRegister):
                     return self.read(target[index], path, cmap, depth + 1)
                 partial = path.values.get(target)
-                if isinstance(partial, PartialUint):
-                    if not (partial.known >> index) & 1:
-                        raise NotEasy('classical input is unknown')
-                    return bool((partial.value >> index) & 1)
+                if isinstance(partial, PartialWord):
+                    return bool(partial.extract((index,)))
             return bool((self.read(value.target, path, cmap, depth + 1) >> index) & 1)
         if isinstance(value, expr.Cast):
             raw = self.read(value.operand, path, cmap, depth + 1)
@@ -239,13 +230,11 @@ class Executor:
             if isinstance(var, ClassicalRegister):
                 path.values[cmap[var[index]]] = bool(value)
             else:
-                mask = 1 << index
                 full = (1 << target.target.type.width) - 1
-                old = path.values.get(var, PartialUint(0, 0))
-                bits, known = (old.value, old.known) if isinstance(old, PartialUint) else (old, full)
-                bits = (bits | mask) if value else (bits & ~mask)
-                known |= mask
-                path.values[var] = bits if known == full else PartialUint(bits, known)
+                old = path.values.get(var, PartialWord(0, 0))
+                word = old if isinstance(old, PartialWord) else PartialWord(old, full)
+                word = word.updated((index,), value)
+                path.values[var] = word.value if word.known == full else word
             return
         if isinstance(target, expr.Var):
             target = target.var

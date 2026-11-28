@@ -217,6 +217,24 @@ bit[2] pair=b[{4,1}]; if(uint[2](pair)==2){ t q; }''')
         self.assertIsNone(expected(result, 't-count'))
         self.assertIn('width mismatch', result['expected-counts']['reason'])
 
+    def test_signed_integer_slices_read_and_write_twos_complement_bits(self):
+        report = source_costs('''qubit q; int[8] n=-16; bit[4] hi=n[-4:-1];
+n[{7,0}]="10"; if(uint[4](hi)==15 && n==113) {t q;}
+n[7]=1; if(n==-15) {t q;}''')
+        self.assertEqual(expected(report, 't-count'), 2)
+
+    def test_partial_integer_preserves_only_initialized_bits(self):
+        for guard, want in (('n[3]', 1), ('n[2]', None), ('n==8', None)):
+            report = source_costs(f'qubit q; uint[4] n; n[3]=1; if({guard}){{t q;}}')
+            self.assertEqual(expected(report, 't-count'), want)
+        report = source_costs('qubit q; int[4] n; n[0:3]="1001"; if(n==-7) {t q;}')
+        self.assertEqual(expected(report, 't-count'), 1)
+
+    def test_switch_reads_a_bit_slice_after_measurement(self):
+        report = source_costs('''qubit q; uint[4] n=0; bit b; h q; b=measure q; n[3]=b;
+switch(n[{0,3}]) { case 2 { t q; } default { h q; } }''')
+        self.assertEqual(expected(report, 't-count'), Fraction(1, 2))
+
     def test_conditional_break_continue_and_switch(self):
         result = source_costs('''qubit q; bit b; int n=0;
 for int i in [0:2] {
