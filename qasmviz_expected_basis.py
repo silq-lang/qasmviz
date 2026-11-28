@@ -27,6 +27,7 @@ class BasisFacts:
     def __init__(self):
         self.expressions = {}
         self.atoms = {}
+        self.products = {}
         self.functions = {}
         self.users = {}
         self.candidates = {}
@@ -37,6 +38,7 @@ class BasisFacts:
         other = BasisFacts()
         other.expressions = dict(self.expressions)
         other.atoms = dict(self.atoms)
+        other.products = dict(self.products)
         other.functions = dict(self.functions)
         other.users = {q: set(users) for q, users in self.users.items()}
         other.candidates = dict(self.candidates)
@@ -45,7 +47,7 @@ class BasisFacts:
         return other
 
     def copy_size(self):
-        return (len(self.expressions) + len(self.atoms) + len(self.functions) + len(self.candidates)
+        return (len(self.expressions) + len(self.atoms) + len(self.products) + len(self.functions) + len(self.candidates)
                 + len(self.fair) + sum(map(len, self.users.values())))
 
     def expression(self, q):
@@ -92,6 +94,21 @@ class BasisFacts:
         if expression not in self.atoms:
             self.atoms[expression] = self._fresh()
         return self.atoms[expression]
+
+    def _product(self, a, b):
+        if not a or not b or a ^ b == {0}:
+            return frozenset()
+        if a == {0}:
+            return self._atom(b)
+        if b == {0} or a == b:
+            return self._atom(a)
+        # An AND of the same two basis values denotes the same Boolean
+        # function even when those values are correlated. A single symbol
+        # permits XOR cancellation without expanding a polynomial.
+        key = frozenset((self._atom(a), self._atom(b)))
+        if key not in self.products:
+            self.products[key] = self._fresh()
+        return self.products[key]
 
     def _set(self, q, expression):
         self.expressions[q] = expression
@@ -187,9 +204,15 @@ class BasisFacts:
         elif name == 'ccx':
             a, b, q = wires
             old = self.function(q)
-            ae, be, qe = self._atom(self.expression(a)), self._atom(self.expression(b)), self.expression(q)
-            value = qe if not ae or not be else (qe ^ be if ae == {0} else qe ^ ae if be == {0} else self._fresh())
-            self._change(q, value, None if old is None else old | {a, b}, budget)
+            ae, be = self.expression(a), self.expression(b)
+            budget.spend(len(ae) + len(be) + len(self.expression(q)))
+            term = self._product(ae, be)
+            if term == {0}:
+                self._set(q, self.expression(q) ^ {0})
+            elif term:
+                target = self.expression(q)
+                value = frozenset() if self._atom(target) == term else target ^ term
+                self._change(q, value, None if old is None else old | {a, b}, budget)
         elif name == 'h':
             q = wires[0]
             is_function = self.function(q) is not None

@@ -340,6 +340,50 @@ if(!(b==true)) { t q[0]; } else { t q[0]; t q[1]; t q[2]; }
         paths = CircuitExecutor(circuit, _dynamic_t_cost, Budget()).run()
         self.assertEqual(paths[0].counts.get('t-count', 0), 0)
 
+    def test_toffoli_compute_uncompute_cancels_without_a_global_query(self):
+        from unittest.mock import patch
+        circuit = QuantumCircuit(3, 1)
+        circuit.h(0)
+        circuit.h(1)
+        circuit.ccx(0, 1, 2)
+        circuit.t(2)
+        circuit.ccx(1, 0, 2)
+        circuit.measure(2, 0)
+        with circuit.if_test((circuit.clbits[0], True)):
+            circuit.x(2)
+        with patch('qasmviz_expected_stream.probability_one', side_effect=AssertionError('global query')):
+            path, = CircuitExecutor(circuit, _dynamic_t_cost, Budget()).run()
+        self.assertEqual(path.counts.get('gate:x', 0), 0)
+
+    def test_equal_complementary_and_changed_controls_have_distinct_products(self):
+        from unittest.mock import patch
+        for opposite in (False, True):
+            circuit = QuantumCircuit(3, 1)
+            circuit.h(0)
+            circuit.cx(0, 1)
+            if opposite:
+                circuit.x(1)
+            circuit.ccx(0, 1, 2)
+            if not opposite:
+                circuit.cx(0, 2)
+            circuit.measure(2, 0)
+            with circuit.if_test((circuit.clbits[0], True)):
+                circuit.t(2)
+            with patch('qasmviz_expected_stream.probability_one', side_effect=AssertionError('global query')):
+                path, = CircuitExecutor(circuit, _dynamic_t_cost, Budget()).run()
+            self.assertEqual(path.counts.get('gate:t', 0), 0)
+        circuit = QuantumCircuit(3, 1)
+        circuit.h(0)
+        circuit.h(1)
+        circuit.ccx(0, 1, 2)
+        circuit.x(1)
+        circuit.ccx(0, 1, 2)
+        circuit.measure(2, 0)
+        with circuit.if_test((circuit.clbits[0], True)):
+            circuit.t(2)
+        path, = CircuitExecutor(circuit, _dynamic_t_cost, Budget()).run()
+        self.assertEqual(path.counts['gate:t'], Fraction(1, 2))
+
     def test_changing_a_function_witness_invalidates_the_relation(self):
         circuit = QuantumCircuit(2, 1)
         circuit.h(0)
