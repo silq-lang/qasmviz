@@ -11,10 +11,10 @@ from itertools import count
 from openqasm3 import ast
 
 from qasmviz_constants import ConstantEvaluationError, ConstantEvaluator, Scalar
-from qasmviz_expected import Event, NotEasy, Path, gate, measure
+from qasmviz_expected import Event, NotEasy, Path, apply_retry, gate, measure
 from qasmviz_expected_stream import Choice, Quantum, Sample, UnsupportedStream, execute, plan
 from qasmviz_indices import SelectionError, select_indices
-from qasmviz_loops import iterations
+from qasmviz_loops import iterations, nodes
 
 
 @dataclass(frozen=True)
@@ -146,6 +146,24 @@ class Executor:
         self.qubits = 0
         self.definitions = {}
 
+    @staticmethod
+    def retry_shape(loop):
+        body = loop.block
+        if not body or not isinstance(body[-1], ast.QuantumMeasurementStatement):
+            return False
+        target = body[-1].target
+        if not isinstance(target, ast.Identifier):
+            return False
+        # A fixed guard location is essential. An index computed from the
+        # measurement itself could select a different bit on the next test.
+        if any(isinstance(n, ast.IndexExpression) or
+               (isinstance(n, ast.Identifier) and n.name != target.name)
+               for n in nodes(loop.while_condition)):
+            return False
+        return (any(isinstance(s, ast.QuantumReset) for s in body[:-1]) and
+                all(isinstance(s, (ast.QuantumGate, ast.QuantumPhase, ast.QuantumBarrier, ast.QuantumReset))
+                    for s in body[:-1]))
+
     def preflight(self):
         # Reject expensive/unsupported constructs before any probability work.
         pending = [(self.program, 0)]
@@ -158,8 +176,9 @@ class Executor:
                 self.budget.input(min(max(0, node.size.value), self.budget.limits.qubits))
             if isinstance(node, ast.BitType) and isinstance(node.size, ast.IntegerLiteral):
                 self.budget.input(min(max(0, node.size.value), self.budget.limits.integer_bits))
-            if isinstance(node, (ast.WhileLoop, ast.ExternDeclaration, ast.SubroutineDefinition,
-                                 ast.FunctionCall, ast.IODeclaration)):
+            if ((isinstance(node, ast.WhileLoop) and not self.retry_shape(node)) or
+                    isinstance(node, (ast.ExternDeclaration, ast.SubroutineDefinition,
+                                      ast.FunctionCall, ast.IODeclaration))):
                 raise NotEasy(f'unsupported expectation construct: {type(node).__name__}')
             if isinstance(node, ast.ForInLoop):
                 try:
@@ -336,6 +355,24 @@ class Executor:
                 self.assign(target, values, child)
         return [child for child, _ in outcomes]
 
+    def retry(self, loop, path):
+        try:
+            key, repeat_on = self.condition_bit(loop.while_condition, path)
+        except UnsupportedStream as exc:
+            raise NotEasy('unsupported retry condition') from exc
+        if not Evaluator(path, self.budget).evaluate(loop.while_condition).value:
+            return
+        measurement = loop.block[-1]
+        if key != (measurement.target.name, 0):
+            raise NotEasy('retry measurement must write the guard')
+        wires = self.wires(measurement.measure.qubit, path)
+        if len(wires) != 1:
+            raise NotEasy('retry requires one measured qubit')
+        self.budget.spend(len(path.values))
+        trial = self.quantum(loop.block[:-1], Path(values=path.values.copy(), track=False))
+        apply_retry(path, trial, wires[0], repeat_on, self.budget)
+        self.assign(measurement.target, Scalar(not repeat_on, 'bool'), path)
+
     def gate_wires(self, statement, path):
         operands = [self.wires(q, path) for q in statement.qubits]
         length = 0 if any(not operand for operand in operands) else max(map(len, operands), default=0)
@@ -439,6 +476,8 @@ class Executor:
         elif isinstance(statement, ast.BranchingStatement):
             body = statement.if_block if evaluator.evaluate(statement.condition).value else statement.else_block
             return self.block(body, [path], scoped=True, depth=depth + 1)
+        elif isinstance(statement, ast.WhileLoop):
+            self.retry(statement, path)
         elif isinstance(statement, ast.CompoundStatement):
             return self.block(statement.statements, [path], scoped=True, depth=depth + 1)
         elif isinstance(statement, ast.SwitchStatement):

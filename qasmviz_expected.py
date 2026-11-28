@@ -461,6 +461,38 @@ def measure(path, wire, budget):
     return result
 
 
+def apply_retry(path, trial, measured_wire, repeat_on, budget):
+    """Sum a geometric retry and retain its success-conditioned output state."""
+    fresh = set()
+    for event in trial.events:
+        budget.spend(1 + len(event.wires))
+        if event.kind == 'reset':
+            fresh.update(event.wires)
+        elif event.kind != 'gate' or any(q not in fresh for q in event.wires):
+            raise NotEasy('retry trial must reset each qubit before use')
+    if measured_wire not in fresh:
+        raise NotEasy('retry trial must reset the measured qubit')
+
+    # The only trial write is to the guard. After failure its entry value
+    # is restored, and resets remove all quantum correlations with earlier
+    # attempts. One successful trial therefore represents the exit state.
+    for event in trial.events:
+        path.record(event, budget)
+    p = path.facts.probability(measured_wire)
+    if p is None:
+        p = probability_one(path.history, measured_wire, budget)
+    success = 1 - p if repeat_on else p
+    if not success:
+        raise NotEasy('retry has zero probability of terminating')
+    for name, value in trial.counts.items():
+        path.count(name, None if value is None else value / success)
+    path.count('measurements', 1 / success)
+    if success != 1:
+        path.record(Event('measure', (measured_wire,), (int(not repeat_on), success)), budget)
+    # Eventual success has probability one. The incoming path weight stays
+    # unchanged, including when a different earlier measurement enabled it.
+
+
 def gate(path, name, wires, budget, t_cost, *, count=True):
     budget.spend(len(wires))
     if len(set(wires)) != len(wires):
