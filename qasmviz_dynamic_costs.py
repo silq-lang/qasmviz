@@ -323,8 +323,9 @@ def collect_dynamic_costs(program):
     result['t-depth'] = fixed_t_depth(result['t-count'], source_prefix(program, result['width']))
     from qasmviz_expected import attach_expected_counts
     from qasmviz_expected_qasm import execute_qasm
-    attach_expected_counts(result, lambda budget: execute_qasm(program, budget))
-    return add_depth_bounds(result, lambda budget: source_depth_stream(program, budget))
+    marginals = {}
+    attach_expected_counts(result, lambda budget: execute_qasm(program, budget, marginals))
+    return add_depth_bounds(result, lambda budget: source_depth_stream(program, budget), marginals)
 
 
 def mixed_number(value):

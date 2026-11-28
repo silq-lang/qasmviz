@@ -124,7 +124,7 @@ def depth_bounds(items, metric, budget):
     return {'lower': limits[0], 'upper': limits[1]}
 
 
-def add_depth_bounds(result, build_stream):
+def add_depth_bounds(result, build_stream, marginals=None):
     from qasmviz_expected_stream import UnsupportedStream
     budget = Budget()
     if result['width'] > budget.limits.qubits or result.get('clbits', 0) > budget.limits.integer_bits:
@@ -150,10 +150,12 @@ def add_depth_bounds(result, build_stream):
     variable = [name for name, interval in bounds.items() if interval['lower'] != interval['upper']]
     if variable:
         from qasmviz_depth_mean import expected_depth, small_path_means
-        from qasmviz_expected_stream import execute, plan
-        marginals = {}
+        from qasmviz_expected_stream import execute, live_readouts, plan
+        if marginals is None:
+            marginals = {}
         try:
-            execute(plan(items, budget), budget, marginals, partial=True)
+            if not marginals or any(sample not in marginals for _, sample in live_readouts(items, budget)):
+                execute(plan(items, budget), budget, marginals, partial=True)
         except (UnsupportedStream, NotEasy):
             pass  # A later proof can still be independent of a missing marginal.
         means = {}

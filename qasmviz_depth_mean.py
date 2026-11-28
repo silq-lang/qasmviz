@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 from qasmviz_depth import advance, branch_clocks, measure_layer
-from qasmviz_expected_stream import Choice, Sample
+from qasmviz_expected_stream import Choice, Sample, live_readouts
 
 
 @dataclass(frozen=True)
@@ -106,19 +106,11 @@ def small_path_means(items, metrics, budget):
     """Resolve a nonlinear maximum for at most three observed measurements."""
     from qasmviz_expected import Event, NotEasy, Path, measure
 
-    needed, live = set(), set()
-    for index in reversed(range(len(items))):
-        budget.spend()
-        item = items[index]
-        if isinstance(item, Choice):
-            needed.add(item.key)
-        elif isinstance(item, Sample) and item.key in needed:
-            live.add(index)
-            needed.remove(item.key)
-            if len(live) > 3:  # At most eight schedules, checked before any forks.
-                raise NotEasy('too many measurements for joint depth analysis')
-    if needed:
-        raise NotEasy('classical input is unknown')
+    live = set()
+    for index, _ in live_readouts(items, budget):
+        live.add(index)
+        if len(live) > 3:  # At most eight schedules, checked before any forks.
+            raise NotEasy('too many measurements for joint depth analysis')
 
     def copy_clocks(clocks):
         budget.spend(sum(len(clock) + len(ready) for clock, ready in clocks.values()))

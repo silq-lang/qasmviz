@@ -156,3 +156,18 @@ if(b){t q[0];} b=measure q[1]; if(b){t q[1];}"""
         with patch('qasmviz_expected.measure', side_effect=AssertionError('unnecessary probability query')):
             with self.assertRaisesRegex(NotEasy, 'too many measurements'):
                 small_path_means(items, ['depth'], Budget())
+
+    def test_count_and_depth_share_one_proof_per_observed_measurement(self):
+        from unittest.mock import patch
+        from qasmviz_expected_stream import _probability
+        source = (ROOT / 'tests/circuits/adder-31.qasm').read_text()
+        with patch('qasmviz_expected_stream._probability', wraps=_probability) as queries:
+            result = circuit_costs(parse(source))
+        self.assertEqual(result['expected-depths']['depth'], {'numerator': 279, 'denominator': 2})
+        self.assertEqual(queries.call_count, 9)
+
+    def test_probability_reuse_distinguishes_overwrites_across_barriers(self):
+        source = HEADER + """qubit q; bit b; x q; b=measure q; if(b){t q;} barrier q;
+reset q; b=measure q; if(b){t q; t q;}"""
+        for report in (collect_dynamic_costs(openqasm3.parse(source)), circuit_costs(parse(source))):
+            self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 1})

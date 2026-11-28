@@ -6,6 +6,7 @@ not affect compilation or the conservative execution-count bounds.
 """
 
 from dataclasses import dataclass, fields, replace
+from itertools import count
 
 from openqasm3 import ast
 
@@ -176,7 +177,7 @@ class Executor:
                     raise NotEasy('analysis work limit reached')
                 pending.extend((item, depth) for item in node)
 
-    def run(self, *, partial=False):
+    def run(self, *, partial=False, marginals=None):
         try:
             self.preflight()
             try:
@@ -186,7 +187,7 @@ class Executor:
                 # selector can resolve on a concrete path under this budget.
                 self.qubits, self.definitions = 0, {}
             else:
-                return execute(stream, self.budget, partial=partial)
+                return execute(stream, self.budget, marginals, partial=partial)
             return self.block(self.program.statements, [Path()])
         except ConstantEvaluationError as exc:
             raise NotEasy(f'unsupported classical evaluation: {exc}') from exc
@@ -197,15 +198,15 @@ class Executor:
             raise UnsupportedStream()
         return name, indices[0]
 
-    def samples(self, operand, target, path):
+    def samples(self, operand, target, path, ordinals):
         wires = self.wires(operand, path)
         self.budget.spend(len(wires))
         if target is None:
-            return [Sample(q, None) for q in wires]
+            return [Sample(q, None, next(ordinals)) for q in wires]
         name, indices = selected(target, path, self.budget)
         if not isinstance(path.values[name].type, ast.BitType) or len(indices) != len(wires):
             raise NotEasy('measurement target type or width mismatch')
-        return [Sample(q, (name, i)) for q, i in zip(wires, indices)]
+        return [Sample(q, (name, i), next(ordinals)) for q, i in zip(wires, indices)]
 
     def condition_bit(self, node, path):
         self.budget.spend()
@@ -233,6 +234,7 @@ class Executor:
         return Quantum.capture(path)
 
     def stream(self, *, timing=False):
+        ordinals = count()
         path, items = Path(track=False, layers=[] if timing else None), []
         for statement in self.program.statements:
             self.budget.spend()
@@ -246,9 +248,9 @@ class Executor:
                     raise UnsupportedStream()
                 self.statement(replace(statement, init_expression=None), path, 0)
                 if init is not None:
-                    items.extend(self.samples(init.qubit, statement.identifier, path))
+                    items.extend(self.samples(init.qubit, statement.identifier, path, ordinals))
             elif isinstance(statement, ast.QuantumMeasurementStatement):
-                items.extend(self.samples(statement.measure.qubit, statement.target, path))
+                items.extend(self.samples(statement.measure.qubit, statement.target, path, ordinals))
             elif isinstance(statement, ast.BranchingStatement):
                 key, polarity = self.condition_bit(statement.condition, path)
                 yes = self.quantum(statement.if_block, path)
@@ -490,5 +492,5 @@ class Executor:
         return [path]
 
 
-def execute_qasm(program, budget):
-    return Executor(program, budget).run(partial=True)
+def execute_qasm(program, budget, marginals=None):
+    return Executor(program, budget).run(partial=True, marginals=marginals)

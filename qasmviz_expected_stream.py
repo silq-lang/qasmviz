@@ -5,7 +5,7 @@ channel. This preserves correlations with later measurements. Only the cost
 of this correction uses its marginal probability; no independence is assumed.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from qasmviz_expected import Event, NotEasy, Path, WorkLimit, probability_one
 
@@ -29,10 +29,13 @@ class Quantum:
         return result
 
 
-@dataclass(eq=False)
+@dataclass(frozen=True)
 class Sample:
     wire: int
     key: object
+    # Independent count and timing streams share a measurement ordinal. A
+    # manually constructed sample is unique unless given an ordinal.
+    ordinal: object = field(default_factory=object)
 
 
 @dataclass
@@ -45,6 +48,21 @@ class Choice:
 class TerminalFeedback:
     acquisition: list
     corrections: list
+
+
+def live_readouts(items, budget):
+    """Yield only measurements whose value reaches a subsequent guard."""
+    needed = set()
+    for index in reversed(range(len(items))):
+        budget.spend()
+        item = items[index]
+        if isinstance(item, Choice):
+            needed.add(item.key)
+        elif isinstance(item, Sample) and item.key in needed:
+            needed.remove(item.key)
+            yield index, item
+    if needed:
+        raise NotEasy('classical input is unknown')
 
 
 def plan(items, budget):
@@ -152,15 +170,20 @@ def _probability(path, sample, budget, partial):
         return None
 
 
+def sample_probability(path, sample, budget, partial, marginals):
+    if marginals is None:
+        return _probability(path, sample, budget, partial)
+    if sample not in marginals:
+        marginals[sample] = _probability(path, sample, budget, partial)
+    return marginals[sample]
+
+
 def _terminal(path, batch, budget, marginals, partial):
     by_key = {}
     for step in batch.acquisition:
         budget.spend()
         if isinstance(step, Sample):
-            probability = _probability(path, step, budget, partial)
-            by_key[step.key] = probability
-            if marginals is not None:
-                marginals[step] = probability
+            by_key[step.key] = sample_probability(path, step, budget, partial, marginals)
             path.count('measurements')
             path.record(Event('discard', (step.wire,)), budget)
         else:
@@ -199,9 +222,7 @@ def execute(items, budget, marginals=None, *, partial=False):
             continue
         sample, common, branches = item
         wire = sample.wire
-        probability = _probability(path, sample, budget, partial)
-        if marginals is not None:
-            marginals[sample] = probability
+        probability = sample_probability(path, sample, budget, partial, marginals)
         path.count('measurements')
         _count(path, common.counts)
         _choice_counts(path, branches, probability)

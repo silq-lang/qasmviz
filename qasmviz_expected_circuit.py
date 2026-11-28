@@ -2,6 +2,7 @@
 
 import operator
 from dataclasses import dataclass
+from itertools import count
 
 from qiskit.circuit import (
     Barrier, BoxOp, BreakLoopOp, CASE_DEFAULT, ClassicalRegister, Clbit, ContinueLoopOp,
@@ -71,14 +72,14 @@ class Executor:
         cmap = {c: i for i, c in enumerate(self.circuit.clbits)}
         return qmap, cmap
 
-    def run(self, *, partial=False):
+    def run(self, *, partial=False, marginals=None):
         qmap, cmap = self.prepare()
         try:
             stream = plan(self.stream(qmap, cmap), self.budget)
         except UnsupportedStream:
             pass
         else:
-            return execute(stream, self.budget, partial=partial)
+            return execute(stream, self.budget, marginals, partial=partial)
         return self.block(self.circuit, [Path()], qmap, cmap)
 
     def condition_bit(self, condition, cmap, depth=0):
@@ -123,14 +124,14 @@ class Executor:
         return Quantum.capture(path)
 
     def stream(self, qmap, cmap, *, timing=False):
-        items = []
+        ordinals, items = count(), []
         for instruction in self.circuit.data:
             self.budget.spend()
             operation = instruction.operation
             if operation.base_class is Measure:
                 if len(instruction.qubits) != 1 or len(instruction.clbits) != 1:
                     raise UnsupportedStream()
-                items.append(Sample(qmap[instruction.qubits[0]], cmap[instruction.clbits[0]]))
+                items.append(Sample(qmap[instruction.qubits[0]], cmap[instruction.clbits[0]], next(ordinals)))
             elif isinstance(operation, IfElseOp):
                 key, polarity = self.condition_bit(operation.condition, cmap)
                 branches = []
@@ -364,5 +365,5 @@ class Executor:
         return [path]
 
 
-def execute_circuit(circuit, t_cost, budget):
-    return Executor(circuit, t_cost, budget).run(partial=True)
+def execute_circuit(circuit, t_cost, budget, marginals=None):
+    return Executor(circuit, t_cost, budget).run(partial=True, marginals=marginals)
