@@ -91,3 +91,46 @@ x pair[int(a)]; b=measure q[2]; if(b){t q[3];}"""
                                ('bit b; h q[int(b)+unknown];', 'unknown classical')):
             with self.subTest(source=source), self.assertRaisesRegex(SourceCompilationError, reason):
                 compile_clifford_t_source_with_ast(HEADER + source)
+
+    def test_multiple_runtime_operands_keep_their_roles_and_spectators(self):
+        from qiskit import QuantumCircuit
+        from qiskit.quantum_info import Operator
+        from qasmviz_qasm3 import needs_source_compilation
+        ast = openqasm3.ast
+        source = ('include "stdgates.inc"; qubit[3] a; qubit[2] b; bit m; '
+                  'swap b[int(m)], a[2-int(m)]; ccx a[0], a[-1], b[int(m)];')
+        self.assertTrue(needs_source_compilation(openqasm3.parse(source)))
+        for level in (0, 3):
+            compiled, _ = compile_clifford_t_source_with_ast(source, optimization_level=level)
+            for outcome in (0, 1):
+                with self.subTest(level=level, outcome=outcome):
+                    program = openqasm3.parse(compiled)
+                    for stmt in program.statements:
+                        if isinstance(stmt, ast.QuantumGate):
+                            for wire in stmt.qubits:
+                                if 'int(m)' in openqasm3.dumps(wire):
+                                    value = outcome if wire.name.name == 'b' else 2 - outcome
+                                    wire.indices = [[ast.IntegerLiteral(value)]]
+                    reference = QuantumCircuit(5)
+                    reference.swap(3 + outcome, 2 - outcome)
+                    reference.ccx(0, 2, 3 + outcome)
+                    self.assertTrue(Operator(convert(program)).equiv(Operator(reference)))
+
+    def test_addressed_control_changes_feedback_on_the_target(self):
+        source = HEADER + """bit b; qubit target; bit out; h q[0]; b=measure q[0];
+x q[1]; cx q[int(b)+1], target; out=measure target; if(out){t q[3];}"""
+        proc = subprocess.run([sys.executable, str(ROOT / 'qasmviz.py'), '--clifford-t', '--json'],
+                              input=source, text=True, capture_output=True, check=True)
+        self.assertEqual(json.loads(proc.stdout)['expected-counts']['t-count'],
+                         {'numerator': 1, 'denominator': 2})
+
+    def test_addressed_gate_requires_scalar_disjoint_operands(self):
+        for gate, error in (
+                ('cx q[int(b)],q[-1];', 'disjoint'),
+                ('cx q[int(b)],q[int(b)];', 'disjoint'),
+                ('ccx q[0],q[-4],r[int(b)];', 'disjoint'),
+                ('cx q,r[int(b)];', 'scalar'),
+                ('cx q[4],r[int(b)];', 'range'),
+                ('cx r[int(b)],q[f(b)];', 'side-effect-free')):
+            with self.subTest(gate=gate), self.assertRaisesRegex(SourceCompilationError, error):
+                compile_clifford_t_source_with_ast(HEADER + 'qubit[2] r; bit b; ' + gate)

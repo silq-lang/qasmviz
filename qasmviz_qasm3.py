@@ -23,7 +23,7 @@ from qasmviz_basis import clifford_decomposition, validate_clifford_basis
 from qasmviz_clifford_qasm import clifford_definitions
 from qasmviz_phases import normalize_controlled_phases
 from qasmviz_constants import ConstantEvaluationError, ConstantEvaluator
-from qasmviz_indices import prepare_import_range
+from qasmviz_indices import SelectionError, prepare_import_range, select_indices
 from qasmviz_loops import Iterations, iterations, writes_name
 from qasmviz_inline import (
     DEFAULT_MAX_INLINE_STATEMENTS, InliningError, inline_subroutines, quantum_definitions,
@@ -109,21 +109,20 @@ def _nodes(value):
             yield from _nodes(item)
 
 
-def runtime_scalar_wire(statement, mutable):
-    if not mutable or not isinstance(statement, (ast.QuantumGate, ast.QuantumPhase)):
-        return None
-    if len(statement.qubits) != 1:
-        return None
-    wire = statement.qubits[0]
-    if (not isinstance(wire, ast.IndexedIdentifier) or len(wire.indices) != 1
-            or not isinstance(wire.indices[0], list) or len(wire.indices[0]) != 1):
-        return None
-    index = wire.indices[0][0]
-    if isinstance(index, (ast.RangeDefinition, ast.DiscreteSet)):
-        return None
-    if any(isinstance(n, ast.Identifier) and n.name in mutable for n in _nodes(index)):
-        return wire
+def scalar_index(wire):
+    if (isinstance(wire, ast.IndexedIdentifier) and len(wire.indices) == 1
+            and isinstance(wire.indices[0], list) and len(wire.indices[0]) == 1):
+        index = wire.indices[0][0]
+        if not isinstance(index, (ast.RangeDefinition, ast.DiscreteSet)):
+            return index
     return None
+
+
+def runtime_addressed(statement, mutable):
+    if not mutable or not isinstance(statement, (ast.QuantumGate, ast.QuantumPhase)):
+        return False
+    return any(isinstance(node, ast.Identifier) and node.name in mutable
+               for wire in statement.qubits for node in _nodes(scalar_index(wire)))
 
 
 def needs_source_compilation(program):
@@ -136,7 +135,7 @@ def needs_source_compilation(program):
     )
     bits = set()
     for statement in program.statements:
-        if runtime_scalar_wire(statement, bits) is not None:
+        if runtime_addressed(statement, bits):
             return True
         if isinstance(statement, circuit_statements):
             continue
@@ -319,33 +318,63 @@ class _Compiler:
         if self.width is not None and len(scope.qubit_operands) > self.width:
             raise _error(statement, f"circuit has more qubits than --width {self.width}")
 
-    def compile_addressed_gate(self, statement, wire, scope):
-        if wire.name.name not in scope.registers or wire.name.name not in scope.quantum_names:
-            raise _error(wire, 'runtime operand requires a declared quantum register')
-        for node in _nodes(wire.indices):
-            if isinstance(node, (ast.FunctionCall, ast.QuantumMeasurement, ast.DurationOf)):
-                raise _error(wire, 'runtime qubit indices must be side-effect-free')
-            if isinstance(node, ast.Identifier) and node.name not in scope.classical_names:
-                raise _error(node, f'unknown classical index name {node.name!r}')
-        # Synthesize on a single formal wire with no ancillas. No classical
-        # operation occurs between the resulting primitives, so a pure
-        # selector denotes the same wire each time it is evaluated.
+    def compile_addressed_gate(self, statement, scope):
+        # Each formal denotes one distinct physical qubit for the entire
+        # decomposition. A dynamic scalar index can select any array element.
+        sizes = {decl.qubit.name: decl.size.value if decl.size is not None else 1
+                 for decl in scope.preamble if isinstance(decl, ast.QubitDeclaration)}
+        evaluator = ConstantEvaluator(scope.constants, scope.classical_names)
+        domains = {}
+        for wire in statement.qubits:
+            name = wire.name if isinstance(wire, ast.Identifier) else wire.name.name
+            index = scalar_index(wire)
+            position = None
+            if name not in scope.quantum_names:
+                raise _error(wire, 'runtime operand requires a declared quantum register or qubit')
+            if isinstance(wire, ast.Identifier) and name not in scope.registers:
+                position = 0
+            elif index is None or name not in scope.registers:
+                raise _error(wire, 'runtime gate operands must be scalar qubits or scalar indices of a register')
+            else:
+                for node in _nodes(index):
+                    if isinstance(node, (ast.FunctionCall, ast.QuantumMeasurement, ast.DurationOf)):
+                        raise _error(wire, 'runtime qubit indices must be side-effect-free')
+                    if isinstance(node, ast.Identifier) and node.name not in scope.classical_names:
+                        raise _error(node, f'unknown classical index name {node.name!r}')
+                if name in sizes and not any(isinstance(n, ast.Identifier) and n.name not in scope.constants
+                                             for n in _nodes(index)):
+                    try:
+                        position, = select_indices(index, sizes[name], evaluator)
+                    except (ConstantEvaluationError, SelectionError) as exc:
+                        raise _error(wire, str(exc)) from exc
+            if len(statement.qubits) > 1 and name not in sizes:
+                raise _error(wire, 'cannot prove runtime gate operands with this alias are disjoint')
+            previous = domains.setdefault(name, set())
+            if previous and (position is None or None in previous or position in previous):
+                raise _error(wire, 'cannot prove runtime gate operands are disjoint')
+            previous.add(position)
+
         preamble = [entry for entry in scope.preamble
                     if isinstance(entry, (ast.Include, ast.QuantumGateDefinition))]
-        name = '__qasmviz_address'
         occupied = scope.classical_names | {g.name.name for g in preamble
-                                            if isinstance(g, ast.QuantumGateDefinition)}
-        while name in occupied:
-            name += '_'
-        formal = ast.Identifier(name)
-        local = _Scope(preamble=preamble + [ast.QubitDeclaration(formal, None)], qubit_operands=[formal],
-                       quantum_names={name}, classical_names=scope.classical_names, constants=scope.constants)
+                                             if isinstance(g, ast.QuantumGateDefinition)}
+        actual = {}
+        formals = []
+        for i, wire in enumerate(statement.qubits):
+            name = f'__qasmviz_address_{i}'
+            while name in occupied:
+                name += '_'
+            formal = ast.Identifier(name)
+            actual[name] = wire
+            formals.append(formal)
+            preamble.append(ast.QubitDeclaration(formal, None))
+        local = _Scope(preamble=preamble, qubit_operands=formals, quantum_names=set(actual),
+                       classical_names=scope.classical_names, constants=scope.constants)
         gate = copy.copy(statement)
-        gate.qubits = [formal]
+        gate.qubits = formals
         body = self.compile_region([gate], local)
         for primitive in body:
-            if primitive.qubits:
-                primitive.qubits = [copy.deepcopy(wire)]
+            primitive.qubits = [copy.deepcopy(actual[formal.name]) for formal in primitive.qubits]
         return body
 
     def compile_region(self, region, scope):
@@ -394,13 +423,12 @@ class _Compiler:
 
             return specialize(used, scope)
         mutable = scope.classical_names - scope.constants.keys()
-        addressed = [(i, wire) for i, statement in enumerate(region)
-                     if (wire := runtime_scalar_wire(statement, mutable)) is not None]
+        addressed = [i for i, statement in enumerate(region) if runtime_addressed(statement, mutable)]
         if addressed:
             result, start = [], 0
-            for i, wire in addressed:
+            for i in addressed:
                 result.extend(self.compile_region(region[start:i], scope))
-                result.extend(self.compile_addressed_gate(region[i], wire, scope))
+                result.extend(self.compile_addressed_gate(region[i], scope))
                 start = i + 1
             return result + self.compile_region(region[start:], scope)
         if not any(isinstance(node, ast.Include) and node.filename == "stdgates.inc"
