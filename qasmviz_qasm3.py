@@ -123,6 +123,51 @@ def parameter_names(statement, mutable):
     return {n.name for n in _nodes(params) if isinstance(n, ast.Identifier) and n.name in mutable}
 
 
+def predicate_variants(statement, mutable, declared):
+    """Specialize one int(predicate) without enumerating its input values."""
+    if not mutable:
+        return None
+    params = statement.arguments if isinstance(statement, ast.QuantumGate) else [statement.argument]
+    for cast in _nodes(params):
+        if not (isinstance(cast, ast.Cast) and isinstance(cast.type, (ast.IntType, ast.UintType))
+                and cast.type.size is None):
+            continue
+        guard = cast.argument
+        boolean_ops = ('==', '!=', '<', '<=', '>', '>=', '&&', '||')
+        if ((isinstance(guard, ast.BinaryExpression) and guard.op.name in boolean_ops)
+                or isinstance(guard, ast.UnaryExpression) and guard.op.name == '!'):
+            break
+    else:
+        return None
+    functions = set()
+    for node in _nodes(guard):
+        if isinstance(node, (ast.QuantumMeasurement, ast.DurationOf)):
+            return None
+        if isinstance(node, ast.FunctionCall):
+            if node.name.name not in BIT_FUNCTIONS or node.name.name in declared:
+                return None
+            functions.add(id(node.name))
+        elif isinstance(node, ast.Identifier) and id(node) not in functions and node.name not in declared:
+            try:
+                ConstantEvaluator({}).evaluate(node)
+            except ConstantEvaluationError:
+                return None
+    # Substitute just the cast being evaluated. Every other parameter must
+    # be independent of runtime values for two variants to suffice.
+    arms = []
+    for outcome in (1, 0):
+        arm = copy.copy(statement)
+        values = copy.deepcopy(params, {id(cast): ast.IntegerLiteral(outcome)})
+        if isinstance(arm, ast.QuantumGate):
+            arm.arguments = values
+        else:
+            arm.argument, = values
+        if parameter_names(arm, mutable):
+            return None
+        arms.append(arm)
+    return guard, arms
+
+
 def needs_source_compilation(program):
     """Keep ordinary static circuits on qasmviz's existing circuit path."""
     circuit_statements = (
@@ -497,24 +542,32 @@ class _Compiler:
         dynamic = []
         for i, statement in enumerate(region):
             names = parameter_names(statement, mutable)
+            selection = None
             if len(names) == 1 and names <= scope.scalar_bits:
-                dynamic.append((i, next(iter(names))))
-            elif runtime_addressed(statement, mutable):
-                dynamic.append((i, None))
+                bit, = names
+                variants = []
+                for value in (True, False):
+                    constants = scope.constants | {bit: Scalar(value, 'bool')}
+                    variants.append((statement, replace(scope, constants=constants)))
+                selection = ast.Identifier(bit), variants
+            elif names:
+                found = predicate_variants(statement, names, scope.classical_names)
+                if found is not None:
+                    guard, arms = found
+                    selection = guard, [(arm, scope) for arm in arms]
+            if selection is not None or runtime_addressed(statement, mutable):
+                dynamic.append((i, selection))
         if dynamic:
             result, start = [], 0
-            for i, bit in dynamic:
+            for i, selection in dynamic:
                 result.extend(self.compile_region(region[start:i], scope))
-                if bit is None:
+                if selection is None:
                     result.extend(self.compile_addressed_gate(region[i], scope))
                 else:
-                    # Branch on the live bit at the original gate. Independent
-                    # gates each have two variants; their arms never multiply.
-                    arms = []
-                    for value in (True, False):
-                        constants = scope.constants | {bit: Scalar(value, 'bool')}
-                        arms.append(self.compile_region([region[i]], replace(scope, constants=constants)))
-                    result.append(ast.BranchingStatement(ast.Identifier(bit), *arms))
+                    # Branch at this gate. Variants of adjacent gates never multiply.
+                    guard, variants = selection
+                    arms = [self.compile_region([gate], child) for gate, child in variants]
+                    result.append(ast.BranchingStatement(guard, *arms))
                 start = i + 1
             return result + self.compile_region(region[start:], scope)
         if not any(isinstance(node, ast.Include) and node.filename == "stdgates.inc"

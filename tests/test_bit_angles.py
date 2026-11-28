@@ -71,3 +71,29 @@ rx(pi*int(b)) q[1]; m=measure q[1]; if(m){t q[0];}"""
         result = original_costs(openqasm3.parse(src))
         self.assertIsNone(result['t-count']['upper'])
         self.assertEqual(result['expected-counts']['t-count'], {'numerator': 0, 'denominator': 1})
+
+    def test_integer_predicate_selects_an_angle_without_specializing_the_integer(self):
+        from qasmviz_source_costs import original_costs
+        from qasmviz_dynamic_costs import collect_dynamic_costs
+        source = HEADER + """qubit[2] q; bit a; bit b; int[64] i;
+h q; a=measure q[0]; b=measure q[1]; i=int(a)+int(b);
+p(pi/4*int(i==2 && b)) q[0];"""
+        raw = original_costs(openqasm3.parse(source))
+        output, compiled = compile_clifford_t_source_with_ast(source, optimization_level=0)
+        self.assertEqual(output.count('if ('), 1)
+        for report in (raw, collect_dynamic_costs(compiled)):
+            self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 4})
+
+    def test_external_word_predicate_needs_two_arms_regardless_of_width(self):
+        source = HEADER + 'input uint[64] n; qubit q; rx(pi/4*int(n>200)) q;'
+        output, _ = compile_clifford_t_source_with_ast(source, max_loop_variants=1)
+        for take in (False, True):
+            reference = QuantumCircuit(1)
+            reference.rx(math.pi/4 * take, 0)
+            actual = emitted_circuit(output, otherwise=not take)
+            np.testing.assert_allclose(Operator(actual).data, Operator(reference).data, atol=1e-12)
+
+    def test_extracting_a_predicate_does_not_hide_undefined_names_or_calls(self):
+        for predicate in ('n>missing', 'n>f(n)'):
+            with self.subTest(predicate=predicate), self.assertRaises(SourceCompilationError):
+                compile_clifford_t_source_with_ast(HEADER + 'int n; qubit q; rx(pi*int(' + predicate + ')) q;')

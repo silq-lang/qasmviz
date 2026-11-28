@@ -165,7 +165,7 @@ class SourceValidator:
             yield tuple(wires[0 if key is None else values[key]] for key, wires in choices)
 
     def gate_models(self, stmt, angles, env):
-        from qasmviz_qasm3 import parameter_names
+        from qasmviz_qasm3 import parameter_names, predicate_variants
         names = [name for name in parameter_names(stmt, env.values)
                  if not isinstance(angles.bindings.get(name), Scalar)]
         if len(names) == 1:
@@ -184,6 +184,14 @@ class SourceValidator:
                     return ast.BranchingStatement(ast.Identifier(bit), [yes], [no]), arms
                 self.models[id(stmt)] = arms[0]
                 return stmt, arms[:1]
+        found = predicate_variants(stmt, names, env.values)
+        if found is not None:
+            guard, (yes, no) = found
+            arms = original_gate(yes, angles), original_gate(no, angles)
+            if None in arms:
+                raise NotEasy('unsupported source gate')
+            self.models[id(yes)], self.models[id(no)] = arms
+            return ast.BranchingStatement(guard, [yes], [no]), arms
         model = original_gate(stmt, angles)
         if model is None:
             raise NotEasy('unsupported source gate')
