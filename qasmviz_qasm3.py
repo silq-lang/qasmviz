@@ -8,7 +8,7 @@ regions with compile-time parameters and operands are sent to Qiskit.
 import copy
 import math
 from bisect import bisect_left
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 
 from antlr4 import InputStream
 import openqasm3
@@ -22,7 +22,7 @@ from qasmviz_clifford_t import CLIFFORD_T_BASIS, clifford_t_pass_manager
 from qasmviz_basis import clifford_decomposition, validate_clifford_basis
 from qasmviz_clifford_qasm import clifford_definitions
 from qasmviz_phases import normalize_controlled_phases
-from qasmviz_constants import BIT_FUNCTIONS, ConstantEvaluationError, ConstantEvaluator
+from qasmviz_constants import BIT_FUNCTIONS, ConstantEvaluationError, ConstantEvaluator, Scalar
 from qasmviz_indices import SelectionError, bit_indices, prepare_import_range, scalar_index, select_indices
 from qasmviz_loops import Iterations, iterations, writes_name
 from qasmviz_inline import (
@@ -116,6 +116,13 @@ def runtime_addressed(statement, mutable):
                for wire in statement.qubits for node in _nodes(scalar_index(wire)))
 
 
+def parameter_names(statement, mutable):
+    if not mutable or not isinstance(statement, (ast.QuantumGate, ast.QuantumPhase)):
+        return set()
+    params = statement.arguments if isinstance(statement, ast.QuantumGate) else [statement.argument]
+    return {n.name for n in _nodes(params) if isinstance(n, ast.Identifier) and n.name in mutable}
+
+
 def needs_source_compilation(program):
     """Keep ordinary static circuits on qasmviz's existing circuit path."""
     circuit_statements = (
@@ -126,7 +133,7 @@ def needs_source_compilation(program):
     )
     bits = set()
     for statement in program.statements:
-        if runtime_addressed(statement, bits):
+        if runtime_addressed(statement, bits) or parameter_names(statement, bits):
             return True
         if isinstance(statement, circuit_statements):
             continue
@@ -487,12 +494,27 @@ class _Compiler:
 
             return specialize(used, scope)
         mutable = scope.classical_names - scope.constants.keys()
-        addressed = [i for i, statement in enumerate(region) if runtime_addressed(statement, mutable)]
-        if addressed:
+        dynamic = []
+        for i, statement in enumerate(region):
+            names = parameter_names(statement, mutable)
+            if len(names) == 1 and names <= scope.scalar_bits:
+                dynamic.append((i, next(iter(names))))
+            elif runtime_addressed(statement, mutable):
+                dynamic.append((i, None))
+        if dynamic:
             result, start = [], 0
-            for i in addressed:
+            for i, bit in dynamic:
                 result.extend(self.compile_region(region[start:i], scope))
-                result.extend(self.compile_addressed_gate(region[i], scope))
+                if bit is None:
+                    result.extend(self.compile_addressed_gate(region[i], scope))
+                else:
+                    # Branch on the live bit at the original gate. Independent
+                    # gates each have two variants; their arms never multiply.
+                    arms = []
+                    for value in (True, False):
+                        constants = scope.constants | {bit: Scalar(value, 'bool')}
+                        arms.append(self.compile_region([region[i]], replace(scope, constants=constants)))
+                    result.append(ast.BranchingStatement(ast.Identifier(bit), *arms))
                 start = i + 1
             return result + self.compile_region(region[start:], scope)
         if not any(isinstance(node, ast.Include) and node.filename == "stdgates.inc"
