@@ -31,6 +31,32 @@ def select_indices(index, size, evaluator):
     return range(start, end + (1 if step > 0 else -1), step)
 
 
+def bit_indices(node, is_bit):
+    """Two ordered indices for int(bit), optionally offset by an integer."""
+    left = right = None
+    if isinstance(node, ast.BinaryExpression) and node.op.name in ('+', '-'):
+        if isinstance(node.lhs, ast.IntegerLiteral):
+            left, value = node.lhs.value, node.rhs
+        elif isinstance(node.rhs, ast.IntegerLiteral):
+            right, value = node.rhs.value, node.lhs
+        else:
+            return None
+        op = node.op.name
+    else:
+        value = node
+    if not (isinstance(value, ast.Cast) and isinstance(value.type, ast.IntType)
+            and value.type.size is None and isinstance(value.argument, ast.Identifier)
+            and is_bit(value.argument.name)):
+        return None
+    indices = (0, 1)
+    if left is not None:
+        indices = (left, left + (1 if op == '+' else -1))
+    elif right is not None:
+        start = right if op == '+' else -right
+        indices = (start, start + 1)
+    return value.argument.name, indices
+
+
 def prepare_import_range(index):
     # The Qiskit importer adds +/-1 to the end and then uses a Python
     # slice. Crossing zero changes which end of the register it is relative

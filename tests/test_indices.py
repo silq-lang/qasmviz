@@ -126,7 +126,7 @@ x q[1]; cx q[int(b)+1], target; out=measure target; if(out){t q[3];}"""
 
     def test_addressed_gate_requires_scalar_disjoint_operands(self):
         for gate, error in (
-                ('cx q[int(b)],q[-1];', 'disjoint'),
+                ('cx q[int(b)],q[-3];', 'disjoint'),
                 ('cx q[int(b)],q[int(b)];', 'disjoint'),
                 ('ccx q[0],q[-4],r[int(b)];', 'disjoint'),
                 ('cx q,r[int(b)];', 'scalar'),
@@ -159,3 +159,31 @@ x q[1]; cx q[int(b)+1], target; out=measure target; if(out){t q[3];}"""
         for gate in ('cx odd[int(b)],q[-1];', 'cx odd[int(b)],tail[int(b)];'):
             with self.subTest(gate=gate), self.assertRaisesRegex(SourceCompilationError, 'disjoint'):
                 compile_clifford_t_source_with_ast(source + gate)
+
+    def test_complementary_bit_addresses_preserve_control_and_target(self):
+        from qiskit import QuantumCircuit
+        from qiskit.quantum_info import Operator
+        ast = openqasm3.ast
+        source = HEADER + 'bit b; cx q[int(b)],q[1-int(b)]; cx q[int(b)],q[2+int(b)];'
+        compiled, _ = compile_clifford_t_source_with_ast(source)
+        for b in (0, 1):
+            program = openqasm3.parse(compiled)
+            for stmt in program.statements:
+                if isinstance(stmt, ast.QuantumGate):
+                    for wire in stmt.qubits:
+                        index = wire.indices[0][0]
+                        if isinstance(index, ast.Cast):
+                            actual = b
+                        else:
+                            actual = 1-b if index.op.name == '-' else 2+b
+                        wire.indices = [[ast.IntegerLiteral(actual)]]
+            reference = QuantumCircuit(4)
+            reference.cx(b, 1-b)
+            reference.cx(b, 2+b)
+            self.assertTrue(Operator(convert(program)).equiv(Operator(reference)))
+
+    def test_bit_address_proof_checks_both_outcomes_and_symbol_bindings(self):
+        for statement in ('cx q[int(b)],q[int(a)];', 'cx q[int(b)],q[1];',
+                          'if(a){int b=0; cx q[int(b)],q[1-int(b)];}'):
+            with self.subTest(statement=statement), self.assertRaisesRegex(SourceCompilationError, 'disjoint'):
+                compile_clifford_t_source_with_ast(HEADER + 'bit a; bit b; ' + statement)

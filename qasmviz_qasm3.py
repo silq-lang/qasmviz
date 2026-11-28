@@ -23,7 +23,7 @@ from qasmviz_basis import clifford_decomposition, validate_clifford_basis
 from qasmviz_clifford_qasm import clifford_definitions
 from qasmviz_phases import normalize_controlled_phases
 from qasmviz_constants import BIT_FUNCTIONS, ConstantEvaluationError, ConstantEvaluator
-from qasmviz_indices import SelectionError, prepare_import_range, select_indices
+from qasmviz_indices import SelectionError, bit_indices, prepare_import_range, select_indices
 from qasmviz_loops import Iterations, iterations, writes_name
 from qasmviz_inline import (
     DEFAULT_MAX_INLINE_STATEMENTS, InliningError, inline_subroutines, quantum_definitions,
@@ -158,13 +158,14 @@ class _Scope:
     loops: dict = field(default_factory=dict)
     registers: set = field(default_factory=set)
     wire_ranges: dict = field(default_factory=dict)
+    scalar_bits: set = field(default_factory=set)
 
     def child(self):
         return _Scope(
             list(self.preamble), list(self.qubit_operands),
             set(self.quantum_names), set(self.classical_names),
             dict(self.constants),
-            dict(self.loops), set(self.registers), dict(self.wire_ranges),
+            dict(self.loops), set(self.registers), dict(self.wire_ranges), set(self.scalar_bits),
         )
 
 
@@ -218,6 +219,18 @@ def ranges_may_overlap(left, right):
     if max(left[0], left[-1]) < min(right[0], right[-1]) or max(right[0], right[-1]) < min(left[0], left[-1]):
         return False
     return (left.start - right.start) % math.gcd(left.step, right.step) == 0
+
+
+def addressed_overlap(left, right):
+    left_key, a = left
+    right_key, b = right
+    if left_key is not None and left_key == right_key:
+        return any(x == y for x, y in zip(a, b))
+    if left_key is not None:
+        return any(x in b for x in a)
+    if right_key is not None:
+        return any(y in a for y in b)
+    return ranges_may_overlap(a, b)
 
 
 class _Compiler:
@@ -372,7 +385,7 @@ class _Compiler:
             name = wire.name if isinstance(wire, ast.Identifier) else wire.name.name
             index = scalar_index(wire)
             domain = scope.wire_ranges.get(name)
-            position = None
+            position = key = None
             if name not in scope.quantum_names:
                 raise _error(wire, 'runtime operand requires a declared quantum register or qubit')
             if isinstance(wire, ast.Identifier) and name not in scope.registers:
@@ -405,9 +418,14 @@ class _Compiler:
                 raise _error(wire, 'runtime gate operand selects an empty register')
             if position is not None:
                 domain = range(domain[position], domain[position] + 1)
-            if any(ranges_may_overlap(domain, other) for other in domains):
+            elif index is not None:
+                selection = bit_indices(index, scope.scalar_bits.__contains__)
+                if selection is not None and all(-len(domain) <= i < len(domain) for i in selection[1]):
+                    key, indices = selection
+                    domain = tuple(domain[i] for i in indices)
+            if any(addressed_overlap((key, domain), other) for other in domains):
                 raise _error(wire, 'cannot prove runtime gate operands are disjoint')
-            domains.append(domain)
+            domains.append((key, domain))
 
         preamble = [entry for entry in scope.preamble
                     if isinstance(entry, (ast.Include, ast.QuantumGateDefinition))]
@@ -618,6 +636,7 @@ class _Compiler:
                 continue
             elif isinstance(statement, ast.AliasStatement):
                 name = statement.target.name
+                scope.scalar_bits.discard(name)
                 if _quantum_alias(statement.value, scope.quantum_names):
                     if name in scope.quantum_names:
                         raise _error(statement, "shadowing a quantum name with an alias is not yet supported")
@@ -643,6 +662,7 @@ class _Compiler:
                 scope.loops.pop(name, None)
             elif isinstance(statement, ast.ConstantDeclaration):
                 name = statement.identifier.name
+                scope.scalar_bits.discard(name)
                 evaluator = ConstantEvaluator(scope.constants, scope.classical_names)
                 try:
                     value = evaluator.evaluate(statement.init_expression)
@@ -657,12 +677,17 @@ class _Compiler:
                 scope.loops.pop(name, None)
             elif isinstance(statement, (ast.ClassicalDeclaration, ast.IODeclaration)):
                 name = statement.identifier.name
+                scope.scalar_bits.discard(name)
+                if (isinstance(statement.type, ast.BoolType) or
+                        isinstance(statement.type, ast.BitType) and statement.type.size is None):
+                    scope.scalar_bits.add(name)
                 scope.classical_names.add(name)
                 scope.quantum_names.discard(name)
                 scope.constants.pop(name, None)
                 scope.loops.pop(name, None)
             elif isinstance(statement, (ast.SubroutineDefinition, ast.ExternDeclaration)):
                 name = statement.name.name
+                scope.scalar_bits.discard(name)
                 scope.classical_names.add(name)
                 scope.constants.pop(name, None)
                 scope.loops.pop(name, None)
@@ -673,6 +698,7 @@ class _Compiler:
                 child = scope.child()
                 if isinstance(statement, ast.ForInLoop):
                     name = statement.identifier.name
+                    child.scalar_bits.discard(name)
                     try:
                         space = iterations(statement, scope.constants, scope.classical_names)
                         if writes_name(statement.block, name):
