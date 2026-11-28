@@ -5,7 +5,7 @@ channel. This preserves correlations with later measurements. Only the cost
 of this correction uses its marginal probability; no independence is assumed.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import chain
 
 from qasmviz_expected import Event, NotEasy, Path, WorkLimit, probability_one
@@ -37,12 +37,44 @@ class Sample:
     # Independent count and timing streams share a measurement ordinal. A
     # manually constructed sample is unique unless given an ordinal.
     ordinal: object = field(default_factory=object)
+    address: object = None
 
 
 @dataclass
 class Choice:
     key: object
     branches: tuple  # false, true
+    address: object = None
+
+
+@dataclass(frozen=True)
+class BitCopy:
+    source: object
+    target: object
+    positive: bool
+
+
+def resolve_copies(items, budget):
+    """Snapshot the measurement version and polarity at each assignment."""
+    versions, result = {}, []
+    for item in items:
+        budget.spend()
+        if isinstance(item, Sample) and item.key is not None:
+            versions[item.key] = (item.ordinal, True)
+            item = replace(item, key=item.ordinal, address=item.key)
+        elif isinstance(item, BitCopy):
+            if item.source not in versions:
+                raise UnsupportedStream()
+            key, positive = versions[item.source]
+            versions[item.target] = (key, positive == item.positive)
+        elif isinstance(item, Choice):
+            if item.key not in versions:
+                raise UnsupportedStream()
+            key, positive = versions[item.key]
+            arms = item.branches if positive else tuple(reversed(item.branches))
+            item = Choice(key, arms, item.key)
+        result.append(item)
+    return result
 
 
 @dataclass
@@ -83,7 +115,8 @@ def plan(items, budget):
     # lifetime, without splitting paths for its unused value.
     budget.spend(len(items))
     items = [Quantum((Event('discard', (step.wire,)),), {'measurements': 1})
-             if isinstance(step, Sample) and i not in last_read else step
+             if isinstance(step, Sample) and i not in last_read else
+             Quantum((), {}) if isinstance(step, BitCopy) else step
              for i, step in enumerate(items)]
 
     def combine(chunks):

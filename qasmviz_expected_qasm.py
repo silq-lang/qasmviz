@@ -12,7 +12,7 @@ from openqasm3 import ast
 
 from qasmviz_constants import ConstantEvaluationError, ConstantEvaluator, Scalar
 from qasmviz_expected import Event, NotEasy, PartialWord, Path, apply_retry, gate, measure
-from qasmviz_expected_stream import Choice, Quantum, Sample, UnsupportedStream, execute, plan
+from qasmviz_expected_stream import BitCopy, Choice, Quantum, Sample, UnsupportedStream, execute, plan, resolve_copies
 from qasmviz_indices import SelectionError, select_indices
 from qasmviz_loops import iterations, nodes
 
@@ -278,6 +278,7 @@ class Executor:
 
     def stream(self, *, timing=False):
         ordinals = count()
+        has_copies = False
         path, items = Path(track=False, layers=[] if timing else None), []
         for statement in self.program.statements:
             self.budget.spend()
@@ -286,12 +287,19 @@ class Executor:
                 self.statement(statement, path, 0)
             elif isinstance(statement, ast.ClassicalDeclaration):
                 init = statement.init_expression
-                if not isinstance(statement.type, ast.BitType) or (init is not None and
-                        not isinstance(init, ast.QuantumMeasurement)):
+                if not isinstance(statement.type, ast.BitType):
                     raise UnsupportedStream()
                 self.statement(replace(statement, init_expression=None), path, 0)
-                if init is not None:
+                if isinstance(init, ast.QuantumMeasurement):
                     items.extend(self.samples(init.qubit, statement.identifier, path, ordinals))
+                elif init is not None:
+                    key, polarity = self.condition_bit(init, path)
+                    items.append(BitCopy(key, self.bit_key(statement.identifier, path), polarity))
+                    has_copies = True
+            elif isinstance(statement, ast.ClassicalAssignment) and statement.op.name == '=':
+                key, polarity = self.condition_bit(statement.rvalue, path)
+                items.append(BitCopy(key, self.bit_key(statement.lvalue, path), polarity))
+                has_copies = True
             elif isinstance(statement, ast.QuantumMeasurementStatement):
                 items.extend(self.samples(statement.measure.qubit, statement.target, path, ordinals))
             elif isinstance(statement, ast.BranchingStatement):
@@ -303,7 +311,7 @@ class Executor:
                 item = self.quantum((statement,), path)
                 if item.events or item.counts or item.layers:
                     items.append(item)
-        return items
+        return resolve_copies(items, self.budget) if has_copies else items
 
     def bind(self, path, name, cell):
         if path.scopes and name not in path.scopes[-1]:

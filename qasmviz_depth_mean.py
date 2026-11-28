@@ -3,8 +3,8 @@
 from dataclasses import dataclass
 from fractions import Fraction
 
-from qasmviz_depth import advance, branch_clocks, measure_layer
-from qasmviz_expected_stream import Choice, Sample, live_readouts
+from qasmviz_depth import address, advance, branch_clocks, copy_layer, measure_layer
+from qasmviz_expected_stream import BitCopy, Choice, Sample, live_readouts
 
 
 @dataclass(frozen=True)
@@ -93,9 +93,11 @@ def expected_depth(items, metric, marginals, budget):
         if isinstance(item, Sample):
             measure_layer(clock, bits, item, metric, latest, ZERO)
             versions[item.key] = item
+        elif isinstance(item, BitCopy):
+            copy_layer(bits, item, latest, ZERO)
         elif isinstance(item, Choice):
             sample = versions.get(item.key, item.key)
-            left, right = branch_clocks(clock, bits.get(item.key, ZERO), item.branches,
+            left, right = branch_clocks(clock, bits.get(address(item), ZERO), item.branches,
                                         metric, budget, latest, ZERO)
             for wire in left:
                 clock[wire] = expressions.choice(sample, marginals.get(sample), left[wire], right[wire])
@@ -135,11 +137,14 @@ def small_path_means(items, metrics, budget):
                     continue
                 if index < last:
                     state.record(Event('discard', (item.wire,)), budget)
+            elif isinstance(item, BitCopy):
+                for _, ready in clocks.values():
+                    copy_layer(ready, item)
             else:
                 if isinstance(item, Choice):
                     outcome = state.values[item.key]
                     for name, (clock, ready) in clocks.items():
-                        arms = branch_clocks(clock, ready[item.key], item.branches, name, budget)
+                        arms = branch_clocks(clock, ready[address(item)], item.branches, name, budget)
                         clock.update(arms[outcome])
                     block = item.branches[outcome]
                 else:

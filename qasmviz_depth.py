@@ -105,15 +105,34 @@ def branch_clocks(clock, ready, branches, metric, budget, latest=max, zero=0):
     return arms
 
 
+# Stored values are ready at their last write. A write also waits for earlier
+# copies that read the same address while waiting for their own destination.
+_LAST_READ = object()
+
+
+def address(item):
+    return item.key if item.address is None else item.address
+
+
+def copy_layer(bits, item, latest=max, zero=0):
+    finish = latest((bits.get(item.source, zero), bits.get(item.target, zero),
+                     bits.get((_LAST_READ, item.target), zero)))
+    bits[item.target] = finish
+    read = (_LAST_READ, item.source)
+    bits[read] = latest((bits.get(read, zero), finish))
+
+
 def measure_layer(clock, bits, item, metric, latest=max, zero=0):
-    finish = latest((clock.get(item.wire, zero), bits.get(item.key, zero))) + int(metric == 'depth')
+    dest = address(item)
+    finish = latest((clock.get(item.wire, zero), bits.get(dest, zero),
+                     bits.get((_LAST_READ, dest), zero))) + int(metric == 'depth')
     clock[item.wire] = finish
-    if item.key is not None:
-        bits[item.key] = finish
+    if dest is not None:
+        bits[dest] = finish
 
 
 def depth_bounds(items, metric, budget):
-    from qasmviz_expected_stream import Choice, Sample
+    from qasmviz_expected_stream import BitCopy, Choice, Sample
     limits = []
     for extreme in (min, max):
         clock, bits = {}, {}
@@ -121,8 +140,10 @@ def depth_bounds(items, metric, budget):
             budget.spend()
             if isinstance(item, Sample):
                 measure_layer(clock, bits, item, metric)
+            elif isinstance(item, BitCopy):
+                copy_layer(bits, item)
             elif isinstance(item, Choice):
-                left, right = branch_clocks(clock, bits.get(item.key, 0), item.branches, metric, budget)
+                left, right = branch_clocks(clock, bits.get(address(item), 0), item.branches, metric, budget)
                 for q in left:
                     clock[q] = extreme(left[q], right[q])
             else:

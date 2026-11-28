@@ -11,7 +11,7 @@ from qiskit.circuit.classical import expr, types
 from qiskit.circuit.library import GlobalPhaseGate, get_standard_gate_name_mapping
 
 from qasmviz_expected import Event, NotEasy, PartialWord, Path, apply_retry, canonical_phase, gate, measure
-from qasmviz_expected_stream import Choice, Quantum, Sample, UnsupportedStream, execute, plan
+from qasmviz_expected_stream import BitCopy, Choice, Quantum, Sample, UnsupportedStream, execute, plan, resolve_copies
 
 
 _STANDARD = get_standard_gate_name_mapping()
@@ -96,6 +96,8 @@ class Executor:
             key, polarity = self.condition_bit(condition[0], cmap, depth + 1)
             return key, polarity == bool(condition[1])
         if isinstance(condition, expr.Var):
+            if isinstance(condition.type, types.Bool) and not isinstance(condition.var, (Clbit, ClassicalRegister)):
+                return condition.var, True
             return self.condition_bit(condition.var, cmap, depth + 1)
         if (isinstance(condition, expr.Index) and isinstance(condition.target, expr.Var)
                 and isinstance(condition.target.var, ClassicalRegister)
@@ -127,6 +129,7 @@ class Executor:
 
     def stream(self, qmap, cmap, *, timing=False):
         ordinals, items = count(), []
+        has_copies = False
         for instruction in self.circuit.data:
             self.budget.spend()
             operation = instruction.operation
@@ -134,6 +137,11 @@ class Executor:
                 if len(instruction.qubits) != 1 or len(instruction.clbits) != 1:
                     raise UnsupportedStream()
                 items.append(Sample(qmap[instruction.qubits[0]], cmap[instruction.clbits[0]], next(ordinals)))
+            elif isinstance(operation, Store):
+                source, positive = self.condition_bit(operation.rvalue, cmap)
+                target, _ = self.condition_bit(operation.lvalue, cmap)
+                items.append(BitCopy(source, target, positive))
+                has_copies = True
             elif isinstance(operation, IfElseOp):
                 key, polarity = self.condition_bit(operation.condition, cmap)
                 branches = []
@@ -148,7 +156,7 @@ class Executor:
                 item = self.quantum((instruction,), qmap, cmap, timing)
                 if item.events or item.counts or item.layers:
                     items.append(item)
-        return items
+        return resolve_copies(items, self.budget) if has_copies else items
 
     def read(self, value, path, cmap, depth=0):
         self.budget.spend()
