@@ -100,3 +100,66 @@ def expected_depth(items, metric, marginals, budget):
         else:
             advance(clock, item.layers, metric, budget, latest, ZERO)
     return latest(list(clock.values()) or [ZERO]).mean
+
+
+def small_path_means(items, metrics, budget):
+    """Resolve a nonlinear maximum for at most three observed measurements."""
+    from qasmviz_expected import Event, NotEasy, Path, measure
+
+    needed, live = set(), set()
+    for index in reversed(range(len(items))):
+        budget.spend()
+        item = items[index]
+        if isinstance(item, Choice):
+            needed.add(item.key)
+        elif isinstance(item, Sample) and item.key in needed:
+            live.add(index)
+            needed.remove(item.key)
+            if len(live) > 3:  # At most eight schedules, checked before any forks.
+                raise NotEasy('too many measurements for joint depth analysis')
+    if needed:
+        raise NotEasy('classical input is unknown')
+
+    def copy_clocks(clocks):
+        budget.spend(sum(len(clock) + len(ready) for clock, ready in clocks.values()))
+        return {name: (clock.copy(), ready.copy()) for name, (clock, ready) in clocks.items()}
+
+    paths = [(Path(), {name: ({}, {}) for name in metrics})]
+    last = max(live, default=-1)
+    for index, item in enumerate(items):
+        following = []
+        for state, clocks in paths:
+            budget.spend()
+            if isinstance(item, Sample):
+                for name, (clock, ready) in clocks.items():
+                    measure_layer(clock, ready, item, name)
+                if index in live:
+                    outcomes = measure(state, item.wire, budget)
+                    for n, (child, bit) in enumerate(outcomes):
+                        child.values[item.key] = bit
+                        following.append((child, copy_clocks(clocks) if n else clocks))
+                    continue
+                if index < last:
+                    state.record(Event('discard', (item.wire,)), budget)
+            else:
+                if isinstance(item, Choice):
+                    outcome = state.values[item.key]
+                    for name, (clock, ready) in clocks.items():
+                        arms = branch_clocks(clock, ready[item.key], item.branches, name, budget)
+                        clock.update(arms[outcome])
+                    block = item.branches[outcome]
+                else:
+                    block = item
+                    for name, (clock, _) in clocks.items():
+                        advance(clock, block.layers, name, budget)
+                if index < last:
+                    for event in block.events:
+                        state.record(event, budget)
+            following.append((state, clocks))
+        paths = following
+    means = dict.fromkeys(metrics, Fraction(0))
+    for state, clocks in paths:
+        for name, (clock, _) in clocks.items():
+            budget.spend(len(clock))
+            means[name] += state.probability * max(clock.values(), default=0)
+    return means

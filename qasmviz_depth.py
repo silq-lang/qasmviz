@@ -149,20 +149,31 @@ def add_depth_bounds(result, build_stream):
         result['depth-bounds'] = bounds
     variable = [name for name, interval in bounds.items() if interval['lower'] != interval['upper']]
     if variable:
-        from qasmviz_depth_mean import expected_depth
+        from qasmviz_depth_mean import expected_depth, small_path_means
         from qasmviz_expected_stream import execute, plan
         marginals = {}
         try:
             execute(plan(items, budget), budget, marginals)
         except (UnsupportedStream, NotEasy):
             pass  # A later proof can still be independent of a missing marginal.
+        means = {}
         for name in variable:
             try:
                 mean = expected_depth(items, name, marginals, budget)
             except NotEasy:
                 continue
             if mean is not None:
-                result.setdefault('expected-depths', {'initial-state': 'zero'})[name] = {
+                means[name] = mean
+        missing = [name for name in variable if name not in means]
+        if missing:
+            try:
+                means.update(small_path_means(items, missing, budget))
+            except NotEasy:
+                pass
+        if means:
+            result['expected-depths'] = {'initial-state': 'zero'}
+            for name, mean in means.items():
+                result['expected-depths'][name] = {
                     'numerator': mean.numerator, 'denominator': mean.denominator}
     return result
 

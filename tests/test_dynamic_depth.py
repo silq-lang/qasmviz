@@ -130,3 +130,29 @@ a=measure q[0]; if(a) { t q[0]; } b=measure q[1]; if(b) { t q[1]; }"""
             self.assertEqual(max(clocks), 135 + mask.bit_count())
         self.assertEqual(circuit_costs(circuit)['expected-depths'],
                          {'initial-state': 'zero', 'depth': {'numerator': 279, 'denominator': 2}})
+
+    def test_maximum_of_two_parallel_paths_uses_the_joint_law(self):
+        for prep, numerator, denominator in (('h q[1];', 3, 4), ('cx q[0],q[1];', 1, 2),
+                                              ('cx q[0],q[1]; x q[1];', 1, 1)):
+            source = HEADER + ('qubit[2] q; bit a; bit b; h q[0]; ' + prep +
+                               'a=measure q[0]; b=measure q[1]; if(a){t q[0];} if(b){t q[1];}')
+            for report in (collect_dynamic_costs(openqasm3.parse(source)), circuit_costs(parse(source))):
+                self.assertEqual(report['expected-depths']['t-depth'],
+                                 {'numerator': numerator, 'denominator': denominator})
+
+    def test_joint_depth_treats_overwritten_results_as_distinct_samples(self):
+        source = HEADER + """qubit[2] q; bit b; h q[0]; h q[1]; b=measure q[0];
+if(b){t q[0];} b=measure q[1]; if(b){t q[1];}"""
+        for report in (collect_dynamic_costs(openqasm3.parse(source)), circuit_costs(parse(source))):
+            self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 3, 'denominator': 4})
+
+    def test_joint_depth_rejects_four_live_samples_before_quantum_work(self):
+        from unittest.mock import patch
+        from qasmviz_depth_mean import small_path_means
+        from qasmviz_expected import Budget, NotEasy
+        from qasmviz_expected_stream import Choice, Quantum, Sample
+        branch = Quantum((), {})
+        items = [Sample(i, i) for i in range(4)] + [Choice(i, (branch, branch)) for i in range(4)]
+        with patch('qasmviz_expected.measure', side_effect=AssertionError('unnecessary probability query')):
+            with self.assertRaisesRegex(NotEasy, 'too many measurements'):
+                small_path_means(items, ['depth'], Budget())
