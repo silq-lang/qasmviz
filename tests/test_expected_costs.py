@@ -342,6 +342,37 @@ switch(n) { case 0 { t q; } case 1 { t q; t q; } default { h q; } }
             circuit.t(0)
         self.assertEqual(expected(circuit_costs(circuit), 't-count'), 2)
 
+    def test_measured_uint_arithmetic_and_shifts_control_feedback(self):
+        from qiskit.circuit.classical import types
+        width = types.Uint(4)
+        for operation, left, right, wanted in (
+                (expr.add, 4, 3, 8), (expr.sub, 7, 3, 5), (expr.mul, 2, 3, 9),
+                (expr.div, 5, 3, 2), (expr.shift_left, 8, 1, 2), (expr.shift_right, 1, 1, 1)):
+            with self.subTest(operation=operation.__name__):
+                circuit = QuantumCircuit(1, 1)
+                circuit.h(0)
+                circuit.measure(0, 0)
+                measured = expr.cast(circuit.clbits[0], width)
+                value = operation(expr.add(measured, left), right)
+                with circuit.if_test(expr.equal(value, wanted)):
+                    circuit.t(0)
+                self.assertEqual(expected(circuit_costs(circuit), 't-count'), Fraction(1, 2))
+
+    def test_uint_out_of_range_arithmetic_and_very_large_shifts(self):
+        from qiskit.circuit.classical import types
+        value = expr.Value(15, types.Uint(4))
+        for op, reason in ((expr.add(value, 1), 'width'), (expr.sub(2, value), 'width'),
+                           (expr.mul(value, 2), 'width'), (expr.div(value, 0), 'zero'),
+                           (expr.shift_left(value, 1 << 80), None), (expr.shift_right(value, 1 << 80), None)):
+            with self.subTest(op=op):
+                circuit = QuantumCircuit(1)
+                with circuit.if_test(expr.equal(op, 0)):
+                    circuit.t(0)
+                result = circuit_costs(circuit)
+                self.assertEqual(expected(result, 't-count'), 1 if reason is None else None)
+                if reason:
+                    self.assertIn(reason, result['expected-counts']['reason'])
+
     def test_qiskit_counted_loop_retains_measurement_correlations(self):
         circuit = QuantumCircuit(1, 1)
         circuit.h(0)

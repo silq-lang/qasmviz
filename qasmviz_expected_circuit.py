@@ -20,6 +20,7 @@ _BINARY = {
     'EQUAL': operator.eq, 'NOT_EQUAL': operator.ne, 'LESS': operator.lt,
     'LESS_EQUAL': operator.le, 'GREATER': operator.gt, 'GREATER_EQUAL': operator.ge,
 }
+_UINT_ARITHMETIC = {'ADD': operator.add, 'SUB': operator.sub, 'MUL': operator.mul, 'DIV': operator.floordiv}
 
 
 def standard_gate_name(operation):
@@ -160,6 +161,8 @@ class Executor:
                 raise NotEasy('classical input is unknown')
             return path.values[key]
         if isinstance(value, ClassicalRegister):
+            if len(value) > self.budget.limits.integer_bits:
+                raise NotEasy('classical size limit reached')
             return sum(int(self.read(bit, path, cmap, depth + 1)) << i for i, bit in enumerate(value))
         if isinstance(value, expr.Value):
             if not isinstance(value.value, (bool, int)):
@@ -214,6 +217,25 @@ class Executor:
                 return bool(right)
             if name in _BINARY:
                 return _BINARY[name](left, right)
+            if isinstance(value.type, types.Uint):
+                width = value.type.width
+                if width > self.budget.limits.integer_bits:
+                    raise NotEasy('classical size limit reached')
+                if name in ('SHIFT_LEFT', 'SHIFT_RIGHT'):
+                    if right < 0:
+                        raise NotEasy('negative classical shift count')
+                    if right >= width:
+                        return 0
+                    if name == 'SHIFT_RIGHT':
+                        return left >> right
+                    return (left << right) & ((1 << width) - 1)
+                if name in _UINT_ARITHMETIC:
+                    if name == 'DIV' and not right:
+                        raise NotEasy('classical division by zero')
+                    result = _UINT_ARITHMETIC[name](left, right)
+                    if result < 0 or result.bit_length() > width:
+                        raise NotEasy('classical arithmetic exceeds its unsigned width')
+                    return result
         raise NotEasy('unsupported classical expression')
 
     def index(self, node, path, cmap, depth):
