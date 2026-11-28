@@ -169,6 +169,29 @@ if(b) { t q[0]; } else { t q[1]; t q[1]; t q[1]; reset q[0]; }
         operation = circuit.assign_parameters({'theta': math.pi}).data[0].operation
         self.assertIsNone(_dynamic_t_cost(operation))
 
+    def test_dynamic_rotation_costs_match_only_the_canonical_angle(self):
+        from qiskit.circuit.library import RXGate, PhaseGate, RZGate
+        for k in (-1001, -12, 0, 13, 1000):
+            angle = k * math.pi / 4
+            for gate in (RXGate, PhaseGate, RZGate):
+                self.assertEqual(_dynamic_t_cost(gate(angle)), k % 2)
+                self.assertIsNone(_dynamic_t_cost(gate(math.nextafter(angle, math.inf))))
+        for angle in (float('nan'), float('inf'), 1e300, Parameter('theta')):
+            self.assertIsNone(_dynamic_t_cost(RXGate(angle)))
+
+    def test_custom_gates_with_standard_names_keep_unknown_t_cost(self):
+        from qiskit.circuit import Gate
+        for name, width in (('h', 1), ('t', 1), ('cx', 2), ('rz', 1)):
+            gate = Gate(name, width, [math.pi / 4] if name == 'rz' else [])
+            self.assertIsNone(_dynamic_t_cost(gate))
+        circuit = QuantumCircuit(1, 1)
+        circuit.measure(0, 0)
+        with circuit.if_test((circuit.clbits[0], False)):
+            circuit.append(Gate('t', 1, []), [0])
+        report = costs(circuit)
+        self.assertBound(report, 't-count', 0, None)
+        self.assertIsNone(report['expected-counts']['t-count'])
+
     def test_expected_counts_use_the_same_cost_callback_as_bounds(self):
         circuit = QuantumCircuit(3, 1)
         circuit.h(0)

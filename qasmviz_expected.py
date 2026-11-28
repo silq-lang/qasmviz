@@ -189,15 +189,27 @@ _CCX = (
 )
 _DIAGONAL = frozenset(('diagonal', 'rz', 'p', 'u1', 'cp', 'cu1', 'crz', 'cs', 'csdg', 'ccz'))
 _AXES = {'rx': 'x', 'ry': 'y', 'rxx': 'xx', 'ryy': 'yy', 'rzz': 'zz', 'rzx': 'zx'}
-_QUARTERS = {k * math.pi / 4: k % 8 for k in range(-8, 9)}
 _PHASE_WORDS = ((), ('t',), ('s',), ('s', 't'), ('z',), ('z', 't'), ('sdg',), ('tdg',))
+
+
+def quarter_turns(angle):
+    """Recognize the canonical float for k*pi/4, modulo eight."""
+    unit = math.pi / 4
+    if isinstance(angle, int):
+        return 0 if angle == 0 else None
+    # Reject magnitudes where neighboring canonical angles could be
+    # ambiguous. Reconstruct the literal with no tolerance.
+    if not isinstance(angle, float) or not math.isfinite(angle) or math.ulp(angle) >= unit / 2:
+        return None
+    k = round(angle / unit)
+    return k % 8 if angle == k * unit else None
 
 
 def canonical_phase(name, wires, angle):
     """Interpret exactly matching canonical pi literals; never use a tolerance."""
-    if not isinstance(angle, (int, float)) or angle not in _QUARTERS:
+    quarter = quarter_turns(angle)
+    if quarter is None:
         return None
-    quarter = _QUARTERS[angle]
     if name in ('p', 'u1', 'rz'):
         return tuple(Event('gate', tuple(wires), (word,)) for word in _PHASE_WORDS[quarter]), quarter % 2
     if name in ('cp', 'cu1') and quarter in (0, 4):

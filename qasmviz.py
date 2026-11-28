@@ -495,23 +495,25 @@ def t_cost_fully_known(circuit) -> bool:
 
 
 def _dynamic_t_cost(operation):
-    if operation.name in _ROTATION_GATES:
-        return _gate_t_cost(operation)
-    if operation.name in _CLIFFORD_GATES:
+    from qasmviz_expected import quarter_turns
+    from qasmviz_expected_circuit import standard_gate_name
+
+    name = standard_gate_name(operation)
+    if name in _FIXED_T_COST:
+        return _FIXED_T_COST[name]
+    if name in _CLIFFORD_GATES:
         return 0
-    from qiskit.circuit import ControlledGate
-    from qiskit.circuit.library import CPhaseGate, CU1Gate, XGate, YGate, ZGate
-    if operation.base_class in (CPhaseGate, CU1Gate):
-        # CP(pi) is CZ, including open controls. Use the same exact-literal
-        # rule as probability normalization; nearby angles remain unknown.
-        from qasmviz_expected import canonical_phase
-        normalized = canonical_phase('cp', (0, 1), operation.params[0])
-        if normalized is not None:
-            return normalized[1]
-    if (isinstance(operation, ControlledGate) and operation.num_ctrl_qubits == 1
-            and isinstance(operation.base_gate, (XGate, YGate, ZGate))):
-        return 0  # Negative controls on Paulis are still Clifford.
+    if name in ('cp', 'cu1'):
+        quarter = quarter_turns(operation.params[0])
+        return 0 if quarter in (0, 4) else None
+    if name in _ROTATION_GATES:
+        # Use the same serialized-angle convention as the probability proof.
+        # For U gates this counts the rotations in their Euler decomposition.
+        quarters = [quarter_turns(angle) for angle in operation.params]
+        if all(q is not None for q in quarters):
+            return sum(q % 2 for q in quarters)
     return None
+
 
 def _iter_condition_clbits(cond):
     """

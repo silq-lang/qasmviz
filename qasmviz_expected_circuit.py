@@ -21,6 +21,12 @@ _BINARY = {
 }
 
 
+def standard_gate_name(operation):
+    name = operation.name.split('_o')[0] if isinstance(operation, ControlledGate) else operation.name
+    standard = _STANDARD.get(name)
+    return name if standard is not None and operation.base_class is standard.base_class else None
+
+
 class Executor:
     def __init__(self, circuit, t_cost, budget):
         self.circuit, self.t_cost, self.budget = circuit, t_cost, budget
@@ -289,9 +295,7 @@ class Executor:
             raise NotEasy('unsupported instruction with classical effects')
         if not isinstance(operation, Gate):
             raise NotEasy('unsupported quantum instruction')
-        canonical = operation.name.split('_o')[0] if isinstance(operation, ControlledGate) else operation.name
-        standard = _STANDARD.get(canonical)
-        name = canonical if standard is not None and operation.base_class is standard.base_class else 'unsupported:' + operation.name
+        name = standard_gate_name(operation) or 'unsupported:' + operation.name
         path.count('gate-count')
         path.count('gate:' + operation.name)
         normalized = (canonical_phase(name, wires, operation.params[0])
