@@ -47,6 +47,22 @@ _ARITHMETIC = {'+': operator.add, '-': operator.sub, '*': operator.mul,
 _MAX_BITS = 4096
 
 
+BIT_FUNCTIONS = frozenset(('popcount', 'rotl', 'rotr'))
+
+
+def bit_function(node, name, values):
+    if name == 'popcount' and len(values) == 1 and values[0].kind == 'bits':
+        return Scalar(values[0].value.bit_count(), 'uint')
+    if name in ('rotl', 'rotr') and len(values) == 2:
+        word, distance = values
+        if word.kind in ('uint', 'bits') and word.width and distance.kind in ('int', 'uint'):
+            shift = (distance.value if name == 'rotl' else -distance.value) % word.width
+            mask = (1 << word.width) - 1
+            result = ((word.value << shift) | (word.value >> (word.width - shift))) & mask
+            return Scalar(result, word.kind, word.width)
+    raise ConstantEvaluationError(node, f'unsupported operands for {name}')
+
+
 def _checked(node, value, kind, width=None):
     if kind == 'bool':
         return Scalar(bool(value), kind)
@@ -116,6 +132,14 @@ class ConstantEvaluator:
             name = node.name.name
             if name in self.classical_names or name in self.bindings:
                 raise ConstantEvaluationError(node, f'function {name!r} is not a built-in constant function')
+            if name in BIT_FUNCTIONS:
+                values = []
+                for arg in node.arguments:
+                    if isinstance(arg, ast.BitstringLiteral) and 1 <= arg.width <= _MAX_BITS:
+                        values.append(Scalar(arg.value, 'bits', arg.width))
+                    else:
+                        values.append(self.evaluate(arg))
+                return bit_function(node, name, values)
             values = [self.evaluate(argument) for argument in node.arguments]
             if name in ('pow', 'mod') and len(values) == 2:
                 return self.binary(node, '**' if name == 'pow' else '%', *values,

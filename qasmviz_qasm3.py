@@ -22,7 +22,7 @@ from qasmviz_clifford_t import CLIFFORD_T_BASIS, clifford_t_pass_manager
 from qasmviz_basis import clifford_decomposition, validate_clifford_basis
 from qasmviz_clifford_qasm import clifford_definitions
 from qasmviz_phases import normalize_controlled_phases
-from qasmviz_constants import ConstantEvaluationError, ConstantEvaluator
+from qasmviz_constants import BIT_FUNCTIONS, ConstantEvaluationError, ConstantEvaluator
 from qasmviz_indices import SelectionError, prepare_import_range, select_indices
 from qasmviz_loops import Iterations, iterations, writes_name
 from qasmviz_inline import (
@@ -270,7 +270,7 @@ class _Compiler:
             return result
         try:
             value = ConstantEvaluator(scope.constants, scope.classical_names).evaluate(node)
-            if value.kind == 'bool':
+            if value.kind not in ('int', 'uint', 'float'):
                 raise ConstantEvaluationError(node, 'quantum parameters must be numeric constants')
             return value.literal()
         except ConstantEvaluationError as exc:
@@ -380,10 +380,16 @@ class _Compiler:
             elif index is None or name not in scope.registers:
                 raise _error(wire, 'runtime gate operands must be scalar qubits or scalar indices of a register')
             else:
+                function_names = set()
                 for node in _nodes(index):
+                    if (isinstance(node, ast.FunctionCall) and node.name.name in BIT_FUNCTIONS
+                            and node.name.name not in scope.classical_names):
+                        function_names.add(id(node.name))
+                        continue
                     if isinstance(node, (ast.FunctionCall, ast.QuantumMeasurement, ast.DurationOf)):
                         raise _error(wire, 'runtime qubit indices must be side-effect-free')
-                    if isinstance(node, ast.Identifier) and node.name not in scope.classical_names:
+                    if (isinstance(node, ast.Identifier) and id(node) not in function_names
+                            and node.name not in scope.classical_names):
                         raise _error(node, f'unknown classical index name {node.name!r}')
                 if domain is not None and not any(isinstance(n, ast.Identifier) and n.name not in scope.constants
                                                   for n in _nodes(index)):

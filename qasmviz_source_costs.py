@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 
 from openqasm3 import ast
 
-from qasmviz_constants import ConstantEvaluationError, ConstantEvaluator
+from qasmviz_constants import BIT_FUNCTIONS, ConstantEvaluationError, ConstantEvaluator
 from qasmviz_dynamic_costs import collect_dynamic_costs
 from qasmviz_expected import Budget, Event, NotEasy, Path, canonical_phase
 from qasmviz_expected_qasm import Cell, Executor, selected
@@ -83,11 +83,16 @@ class SourceValidator:
         self.standard_gates = False
 
     def expression(self, expression, env):
+        function_names = set()
         for node in nodes(expression):
             self.budget.spend()
+            if (isinstance(node, ast.FunctionCall) and node.name.name in BIT_FUNCTIONS
+                    and node.name.name not in env.values):
+                function_names.add(id(node.name))
+                continue
             if isinstance(node, (ast.FunctionCall, ast.DurationOf, ast.QuantumMeasurement)):
                 raise NotEasy('unsupported classical expression in source cost analysis')
-            if isinstance(node, ast.Identifier):
+            if isinstance(node, ast.Identifier) and id(node) not in function_names:
                 if node.name not in env.values:
                     ConstantEvaluator({}).evaluate(node)  # Only a built-in constant can resolve.
                 elif env.values[node.name].type == 'qubits':

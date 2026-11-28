@@ -10,7 +10,7 @@ from itertools import count
 
 from openqasm3 import ast
 
-from qasmviz_constants import ConstantEvaluationError, ConstantEvaluator, Scalar
+from qasmviz_constants import BIT_FUNCTIONS, ConstantEvaluationError, ConstantEvaluator, Scalar, bit_function
 from qasmviz_expected import Event, NotEasy, PartialWord, Path, apply_retry, gate, measure
 from qasmviz_expected_stream import BitCopy, Choice, Quantum, Sample, UnsupportedStream, execute, plan, resolve_copies
 from qasmviz_indices import SelectionError, select_indices
@@ -92,6 +92,9 @@ class Evaluator(ConstantEvaluator):
                 return Scalar(left, 'bool')
             return Scalar(bool(self.evaluate(node.rhs).value), 'bool')
         if isinstance(node, ast.FunctionCall):
+            name = node.name.name
+            if name in BIT_FUNCTIONS and name not in self.path.values:
+                return bit_function(node, name, [self.evaluate(arg) for arg in node.arguments])
             raise NotEasy('classical function call')
         return super()._evaluate(node)
 
@@ -208,8 +211,8 @@ class Executor:
                 if induction is None:
                     raise NotEasy('unsupported expectation construct: WhileLoop')
                 self.inductions[id(node)] = induction
-            if require_easy and isinstance(node, (ast.ExternDeclaration, ast.SubroutineDefinition,
-                                                   ast.FunctionCall, ast.IODeclaration)):
+            if require_easy and (isinstance(node, (ast.ExternDeclaration, ast.SubroutineDefinition, ast.IODeclaration))
+                                 or isinstance(node, ast.FunctionCall) and node.name.name not in BIT_FUNCTIONS):
                 raise NotEasy(f'unsupported expectation construct: {type(node).__name__}')
             if require_easy and isinstance(node, ast.ForInLoop):
                 try:
