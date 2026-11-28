@@ -196,6 +196,27 @@ if(n == 0) { t q; }
         self.assertEqual(result['expected-counts']['status'], 'exact')
         self.assertEqual(expected(result, 't-count'), Fraction(1, 2))
 
+    def test_source_bitstrings_and_overlapping_slices_keep_bit_order(self):
+        result = source_costs('''qubit q; bit[4] b = "1010"; bit[4] copy=b;
+b[{0,1}]=b[{1,0}]; if(uint[4](b)==9 && uint[4](copy)==10) { t q; }
+b[1:2] = "11"; if(int[4](b)==-1) { t q; }''')
+        self.assertEqual(expected(result, 't-count'), 2)
+
+    def test_source_bitwise_registers_and_signed_roundtrip(self):
+        result = source_costs('''qubit q; int[4] n=-6; bit[4] b=bit[4](n);
+b ^= "0011"; bit[4] c=~b; if(int[4](b)==-7 && uint[4](c)==6) { t q; }''')
+        self.assertEqual(expected(result, 't-count'), 1)
+
+    def test_source_slice_can_read_known_bits_of_a_partially_measured_register(self):
+        result = source_costs('''qubit q; bit[5] b; b[4]=measure q; h q; b[1]=measure q;
+bit[2] pair=b[{4,1}]; if(uint[2](pair)==2){ t q; }''')
+        self.assertEqual(expected(result, 't-count'), Fraction(1, 2))
+
+    def test_mismatched_register_width_does_not_truncate(self):
+        result = source_costs('qubit q; bit[3] b="1001"; if(b[0]) { t q; }')
+        self.assertIsNone(expected(result, 't-count'))
+        self.assertIn('width mismatch', result['expected-counts']['reason'])
+
     def test_conditional_break_continue_and_switch(self):
         result = source_costs('''qubit q; bit b; int n=0;
 for int i in [0:2] {

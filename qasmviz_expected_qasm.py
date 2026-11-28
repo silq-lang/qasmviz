@@ -38,22 +38,35 @@ class Evaluator(ConstantEvaluator):
         finally:
             self.level -= 1
 
+    def pack(self, values):
+        self.budget.spend(len(values))
+        if any(v is None for v in values):
+            raise NotEasy('classical bit is unknown')
+        return Scalar(sum(int(v.value) << i for i, v in enumerate(values)), 'bits', len(values))
+
     def _evaluate(self, node):
         if isinstance(node, ast.Identifier):
             cell = self.path.values.get(node.name)
             if cell is None or cell.value is None or cell.type == 'qubits':
                 raise NotEasy(f'classical value is unknown: {node.name}')
             if isinstance(cell.value, tuple):
-                if any(v is None for v in cell.value):
-                    raise NotEasy(f'classical value is unknown: {node.name}')
-                return Scalar(sum(int(v.value) << i for i, v in enumerate(cell.value)), 'uint', len(cell.value))
+                return self.pack(cell.value)
             return cell.value
+        if isinstance(node, ast.BitstringLiteral):
+            if not 1 <= node.width <= self.budget.limits.integer_bits:
+                raise NotEasy('classical size limit reached')
+            return Scalar(node.value, 'bits', node.width)
         if isinstance(node, ast.IndexExpression):
             name, indices = selected(node, self.path, self.budget)
-            values = self.path.values[name].value
-            if len(indices) != 1 or values[indices[0]] is None:
-                raise NotEasy('classical slice or uninitialized bit in expression')
-            return values[indices[0]]
+            cell = self.path.values[name]
+            if not isinstance(cell.type, ast.BitType) or not isinstance(cell.value, tuple):
+                raise NotEasy('unsupported classical indexing')
+            return self.pack([cell.value[i] for i in indices])
+        if isinstance(node, ast.UnaryExpression) and node.op.name == '~':
+            value = self.evaluate(node.expression)
+            if value.kind in ('bits', 'uint') and value.width is not None:
+                return Scalar(value.value ^ ((1 << value.width) - 1), value.kind, value.width)
+            raise NotEasy('unsupported bitwise complement')
         if isinstance(node, ast.BinaryExpression) and node.op.name in ('&&', '||'):
             left = bool(self.evaluate(node.lhs).value)
             if (node.op.name == '&&' and not left) or (node.op.name == '||' and left):
@@ -63,11 +76,31 @@ class Evaluator(ConstantEvaluator):
             raise NotEasy('classical function call')
         return super()._evaluate(node)
 
+    @staticmethod
+    def binary(node, op, left, right, *, float_mod=False):
+        # Bit registers use unsigned bitwise operations but retain their
+        # width and bit pattern across assignments and signed casts.
+        bit_result = left.kind == 'bits' and op in ('&', '|', '^', '<<', '>>')
+        left = replace(left, kind='uint') if left.kind == 'bits' else left
+        right = replace(right, kind='uint') if right.kind == 'bits' else right
+        result = ConstantEvaluator.binary(node, op, left, right, float_mod=float_mod)
+        return replace(result, kind='bits') if bit_result else result
+
     def cast(self, type_node, value, *, explicit=False):
-        if isinstance(type_node, ast.BitType) and type_node.size is None:
-            if value.value not in (0, 1):
-                raise NotEasy('non-bit value assigned to a bit')
-            return Scalar(bool(value.value), 'bool')
+        if isinstance(type_node, ast.BitType):
+            width = 1 if type_node.size is None else self.integer(type_node.size)
+            if not 1 <= width <= self.budget.limits.integer_bits:
+                raise NotEasy('classical size limit reached')
+            if width == 1 and value.value in (0, 1) and value.width in (1, None):
+                return Scalar(bool(value.value), 'bool')
+            if value.kind in ('bits', 'int', 'uint') and value.width == width:
+                return Scalar(value.value % (1 << width), 'bits', width)
+            raise NotEasy('bit register cast width mismatch')
+        if value.kind == 'bits' and isinstance(type_node, (ast.IntType, ast.UintType)):
+            if type_node.size is None or self.integer(type_node.size) != value.width:
+                raise NotEasy('bit register cast width mismatch')
+            if isinstance(type_node, ast.IntType) and value.value >> (value.width - 1):
+                value = Scalar(value.value - (1 << value.width), 'int', value.width)
         if not isinstance(type_node, (ast.BoolType, ast.IntType, ast.UintType)):
             raise NotEasy('unsupported classical type')
         return super().cast(type_node, value, explicit=explicit)
@@ -273,14 +306,23 @@ class Executor:
         cell = path.values[name]
         evaluator = Evaluator(path, self.budget)
         if isinstance(cell.value, tuple):
+            self.budget.spend(len(cell.value) + len(indices))
             values = list(cell.value)
-            incoming = value if isinstance(value, tuple) else (value,)
+            if isinstance(value, tuple):
+                incoming = value
+            elif len(indices) == 1:
+                incoming = (value,)
+            else:
+                packed = evaluator.cast(ast.BitType(ast.IntegerLiteral(len(indices))), value)
+                incoming = [Scalar(bool((packed.value >> i) & 1), 'bool') for i in range(len(indices))]
             if len(incoming) != len(indices):
                 raise NotEasy('classical assignment width mismatch')
             for i, v in zip(indices, incoming):
                 values[i] = evaluator.cast(ast.BitType(), v)
             path.values[name] = Cell(cell.type, tuple(values))
         else:
+            if not isinstance(target, ast.Identifier):
+                raise NotEasy('unsupported scalar assignment index')
             if isinstance(value, tuple):
                 if len(value) != 1:
                     raise NotEasy('classical assignment width mismatch')
