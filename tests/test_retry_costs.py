@@ -3,9 +3,11 @@ import unittest
 from unittest.mock import patch
 
 import openqasm3
+from qiskit import QuantumCircuit
+from qiskit_qasm3_import import parse
 
 from qasmviz_dynamic_costs import collect_dynamic_costs
-from test_expected_costs import HEADER, expected, source_costs
+from test_expected_costs import HEADER, circuit_costs, expected, source_costs
 
 
 class RetryCostTests(unittest.TestCase):
@@ -53,3 +55,37 @@ while(!done) {reset q[1]; h q[0]; cx q[0],q[1]; done=measure q[1];}""")
 while(!done) {reset q[1]; h q[1]; done=measure q[1];}
 h q[0]; m=measure q[0]; if(m){t q[0];}""")
         self.assertEqual(expected(result, 't-count'), Fraction(1, 2))
+
+
+    def test_imported_and_source_retry_loops_agree_on_counts(self):
+        source = """qubit[3] q; bit flag; bit m; flag=measure q[2];
+while(!flag) {reset q[2]; reset q[0]; h q[2]; cx q[2],q[0]; flag=measure q[2];}
+m=measure q[0]; if(m){t q[1];}"""
+        raw, compiled = circuit_costs(parse(HEADER + source)), source_costs(source)
+        for name, want in (('resets', 4), ('measurements', 4), ('cx-count', 2), ('t-count', 1)):
+            self.assertEqual(expected(raw, name), want)
+            self.assertEqual(expected(compiled, name), want)
+
+    def test_qiskit_writes_the_same_guard_and_rejects_live_data(self):
+        for wrong_bit in (True, False):
+            q = QuantumCircuit(2, 2)
+            q.store(q.clbits[1], True)
+            with q.while_loop((q.clbits[1], True)):
+                q.reset(1)
+                q.h(0)
+                q.cx(0, 1)
+                q.measure(1, int(not wrong_bit))
+            report = circuit_costs(q)
+            self.assertIsNone(expected(report, 'resets'))
+            self.assertIn('write the guard' if wrong_bit else 'reset each qubit',
+                          report['expected-counts']['reason'])
+
+    def test_qiskit_retry_can_be_skipped_or_have_zero_exit_probability(self):
+        for entering, want in ((False, 0), (True, None)):
+            q = QuantumCircuit(1, 1)
+            q.store(q.clbits[0], entering)
+            with q.while_loop((q.clbits[0], True)):
+                q.reset(0)
+                q.x(0)
+                q.measure(0, 0)
+            self.assertEqual(expected(circuit_costs(q), 'resets'), want)

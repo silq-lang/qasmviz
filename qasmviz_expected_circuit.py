@@ -11,7 +11,7 @@ from qiskit.circuit import (
 from qiskit.circuit.classical import expr, types
 from qiskit.circuit.library import GlobalPhaseGate, get_standard_gate_name_mapping
 
-from qasmviz_expected import Event, NotEasy, Path, canonical_phase, gate, measure
+from qasmviz_expected import Event, NotEasy, Path, apply_retry, canonical_phase, gate, measure
 from qasmviz_expected_stream import Choice, Quantum, Sample, UnsupportedStream, execute, plan
 
 
@@ -39,6 +39,14 @@ class Executor:
     def __init__(self, circuit, t_cost, budget):
         self.circuit, self.t_cost, self.budget = circuit, t_cost, budget
 
+    @staticmethod
+    def retry_shape(operation):
+        body = operation.blocks[0].data
+        return (bool(body) and body[-1].operation.base_class is Measure and
+                any(inst.operation.base_class is Reset for inst in body[:-1]) and
+                all(isinstance(inst.operation, Gate) or inst.operation.base_class in (Reset, Barrier)
+                    for inst in body[:-1]))
+
     def preflight(self):
         pending = [(self.circuit, 0)]
         while pending:
@@ -50,7 +58,7 @@ class Executor:
             for instruction in circuit.data:
                 self.budget.spend()
                 operation = instruction.operation
-                if isinstance(operation, WhileLoopOp):
+                if isinstance(operation, WhileLoopOp) and not self.retry_shape(operation):
                     raise NotEasy('unsupported expectation construct: while loop')
                 if isinstance(operation, ForLoopOp):
                     try:
@@ -271,6 +279,24 @@ class Executor:
                           {q: qmap[outer] for q, outer in zip(block.qubits, instruction.qubits)},
                           {c: cmap[outer] for c, outer in zip(block.clbits, instruction.clbits)}, depth + 1)
 
+    def retry(self, instruction, path, qmap, cmap):
+        operation = instruction.operation
+        try:
+            key, repeat_on = self.condition_bit(operation.condition, cmap)
+        except UnsupportedStream as exc:
+            raise NotEasy('unsupported retry condition') from exc
+        if not self.read(operation.condition, path, cmap):
+            return
+        body = operation.blocks[0]
+        qubits = {q: qmap[outer] for q, outer in zip(body.qubits, instruction.qubits)}
+        clbits = {c: cmap[outer] for c, outer in zip(body.clbits, instruction.clbits)}
+        measured = body.data[-1]
+        if len(measured.clbits) != 1 or clbits[measured.clbits[0]] != key or len(measured.qubits) != 1:
+            raise NotEasy('retry measurement must write the guard')
+        trial = self.quantum(body.data[:-1], qubits, clbits, False)
+        apply_retry(path, trial, qubits[measured.qubits[0]], repeat_on, self.budget)
+        path.values[key] = not repeat_on
+
     def instruction(self, instruction, path, qmap, cmap, depth):
         operation = instruction.operation
         if isinstance(operation, IfElseOp):
@@ -286,6 +312,9 @@ class Executor:
                 if CASE_DEFAULT in labels:
                     default = block
             return self.subblock(default, instruction, [path], qmap, cmap, depth) if default is not None else [path]
+        if isinstance(operation, WhileLoopOp):
+            self.retry(instruction, path, qmap, cmap)
+            return [path]
         if isinstance(operation, ForLoopOp):
             paths, finished = [path], []
             for _ in operation.params[0]:
