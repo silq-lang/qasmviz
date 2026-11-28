@@ -378,13 +378,32 @@ class Executor:
             path.values[name] = Cell(cell.type, evaluator.cast(cell.type, value))
 
     def measurement(self, operand, target, path):
-        outcomes = [(path, ())]
-        for wire in self.wires(operand, path):
-            outcomes = [(child, values + (Scalar(bool(bit), 'bool'),))
-                        for before, values in outcomes for child, bit in measure(before, wire, self.budget)]
-        for child, values in outcomes:
-            if target is not None:
-                self.assign(target, values, child)
+        wires = self.wires(operand, path)
+        if target is None:
+            for wire in wires:
+                path.record(Event('discard', (wire,)), self.budget)
+            path.count('measurements', len(wires))
+            return [path]
+        _, indices = selected(target, path, self.budget)
+        if len(wires) != len(indices):
+            raise NotEasy('measurement target width mismatch')
+
+        # A fork shares its already sampled prefix. Copying a growing tuple
+        # at every step would be quadratic even for a deterministic register.
+        outcomes = [(path, None)]
+        for wire in wires:
+            following = []
+            for before, prefix in outcomes:
+                for child, bit in measure(before, wire, self.budget):
+                    following.append((child, (bit, prefix)))
+            outcomes = following
+        for child, prefix in outcomes:
+            self.budget.spend(len(wires))
+            values = [None] * len(wires)
+            for i in reversed(range(len(wires))):
+                bit, prefix = prefix
+                values[i] = Scalar(bool(bit), 'bool')
+            self.assign(target, tuple(values), child)
         return [child for child, _ in outcomes]
 
     def retry(self, loop, path):

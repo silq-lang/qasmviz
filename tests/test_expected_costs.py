@@ -478,6 +478,27 @@ if(a){t q[0];} if(b){t q[0];} if(!c){t q[0]; t q[0];}"""
             self.assertEqual(expected(report, 't-count'), 2)
             self.assertEqual(expected(report, 'measurements'), 3)
 
+    def test_interpreter_discards_a_wide_readout_without_splitting_paths(self):
+        # The integer store selects the classical interpreter. Measuring q
+        # is still a dephasing channel, even when no result is assigned.
+        source = HEADER + """qubit[40] q; int n=1; bit b; h q; measure q;
+h q[0]; b=measure q[0]; if(b && n==1){t q[1];}"""
+        program = openqasm3.parse(source)
+        budget = Budget()
+        paths = SourceExecutor(program, budget).run()
+        self.assertEqual(len(paths), 2)
+        self.assertEqual(budget.paths, 2)
+        report = collect_dynamic_costs(program)
+        self.assertEqual(expected(report, 'measurements'), 41)
+        self.assertEqual(expected(report, 't-count'), Fraction(1, 2))
+
+    def test_large_deterministic_vector_measurement_preserves_bit_order(self):
+        source = HEADER + """qubit[160] q; bit[160] b; int n=1; x q[159]; b=measure q;
+if(b[159] && !b[0] && n==1){t q[0];}"""
+        report = collect_dynamic_costs(openqasm3.parse(source))
+        self.assertEqual(expected(report, 't-count'), 1)
+        self.assertEqual(expected(report, 'measurements'), 160)
+
     def test_path_limit_discards_partial_totals(self):
         circuit = QuantumCircuit(1, 8)
         for i, bit in enumerate(circuit.clbits):
