@@ -337,16 +337,15 @@ class ExpectedCostBudgetTests(unittest.TestCase):
                 SourceExecutor(program, Budget()).run()
 
     def test_path_limit_discards_partial_totals(self):
-        circuit = QuantumCircuit(1, 1)
-        for _ in range(8):
+        circuit = QuantumCircuit(1, 8)
+        for bit in circuit.clbits:
             circuit.h(0)
-            circuit.measure(0, 0)
+            circuit.measure(0, bit)
             circuit.reset(0)
-            with circuit.if_test((circuit.clbits[0], True)):
+        # All eight outcomes remain live until the second half.
+        for bit in circuit.clbits:
+            with circuit.if_test((bit, True)):
                 circuit.t(0)
-            # A second read prevents eliminating this outcome immediately.
-            with circuit.if_test((circuit.clbits[0], True)):
-                circuit.s(0)
         result = circuit_costs(circuit)
         self.assertIsNone(expected(result, 't-count'))
         self.assertEqual(expected(result, 'measurements'), 8)

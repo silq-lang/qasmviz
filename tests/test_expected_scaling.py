@@ -162,6 +162,33 @@ class ExpectedScalingTests(unittest.TestCase):
             self.assertEqual(paths[0].counts.get('gate:t', 0), 0)
             self.assertEqual(budget.paths, 1)
 
+    def test_repeated_feedback_on_one_result_keeps_order_and_correlations(self):
+        circuit = QuantumCircuit(2, 1)
+        for _ in range(20):
+            circuit.reset(0)
+            circuit.h(0)
+            circuit.measure(0, 0)
+            circuit.reset(1)
+            with circuit.if_test((circuit.clbits[0], True)):
+                circuit.x(1)
+                circuit.t(0)
+            circuit.x(1)
+            with circuit.if_test((circuit.clbits[0], False)):
+                circuit.x(1)
+        # The two complementary guards together apply exactly one X. Including
+        # the intervening X, the final target must always be zero.
+        circuit.measure(1, 0)
+        with circuit.if_test((circuit.clbits[0], True)):
+            circuit.t(1)
+        for program in (circuit, openqasm3.parse(qasm3.dumps(circuit))):
+            budget = Budget()
+            executor = (CircuitExecutor(program, _dynamic_t_cost, budget) if program is circuit
+                        else SourceExecutor(program, budget))
+            paths = executor.run()
+            self.assertEqual(budget.paths, 1)
+            self.assertEqual(paths[0].counts['gate:t'], 10)
+            self.assertEqual(paths[0].counts['gate:x'], 40)
+
     def test_unused_measurement_still_dephases_state(self):
         circuit = QuantumCircuit(1, 1)
         circuit.h(0)

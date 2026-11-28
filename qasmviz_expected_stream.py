@@ -1,4 +1,4 @@
-"""Eliminate single-use measurement results without enumerating outcome paths.
+"""Eliminate measurement results after their last read without enumerating paths.
 
 Each matched measurement and correction becomes its unconditional quantum
 channel. This preserves correlations with later measurements. Only the cost
@@ -40,18 +40,24 @@ class Choice:
 
 def plan(items, budget):
     """Check all result lifetimes before doing any probability work."""
-    versions, uses, origins = {}, {}, {}
+    versions, last_read = {}, {}
     for index, item in enumerate(items):
         budget.spend()
-        if isinstance(item, Sample):
-            if item.key is not None:
-                versions[item.key] = index
+        if isinstance(item, Sample) and item.key is not None:
+            versions[item.key] = index
         elif isinstance(item, Choice):
-            origin = versions.get(item.key)
-            if origin is None:
+            if item.key not in versions:
                 raise UnsupportedStream()
-            origins[index] = origin
-            uses[origin] = uses.get(origin, 0) + 1
+            last_read[versions[item.key]] = index
+
+    def combine(chunks):
+        events, counts = [], Path()
+        for chunk in chunks:
+            budget.spend(len(chunk.events) + len(chunk.counts))
+            events.extend(chunk.events)
+            _count(counts, chunk.counts)
+        return Quantum(tuple(events), counts.counts)
+
     output, index = [], 0
     while index < len(items):
         budget.spend()
@@ -60,22 +66,31 @@ def plan(items, budget):
             output.append(item)
             index += 1
             continue
-        if not isinstance(item, Sample) or uses.get(index, 0) > 1:
+        if not isinstance(item, Sample):
             raise UnsupportedStream()
-        if not uses.get(index, 0):
+        if index not in last_read:
             output.append(Quantum((Event('discard', (item.wire,)),), {'measurements': 1}))
             index += 1
             continue
-        next_index, common = index + 1, Quantum((), {})
-        if next_index < len(items) and isinstance(items[next_index], Quantum):
-            candidate = items[next_index]
-            if candidate.events == (Event('reset', (item.wire,)),):
-                common = candidate
-                next_index += 1
-        if origins.get(next_index) != index:
-            raise UnsupportedStream()
-        output.append((item.wire, common, items[next_index].branches))
-        index = next_index + 1
+        end = last_read[index]
+        index += 1
+        common, branches = [], ([], [])
+        while index <= end and isinstance(items[index], Quantum):
+            common.append(items[index])
+            index += 1
+        while index <= end:
+            step = items[index]
+            if isinstance(step, Quantum):
+                branches[0].append(step)
+                branches[1].append(step)
+            elif isinstance(step, Choice) and step.key == item.key:
+                for outcome in (0, 1):
+                    branches[outcome].append(step.branches[outcome])
+            else:
+                # Overlapping live measurements require their joint law.
+                raise UnsupportedStream()
+            index += 1
+        output.append((item.wire, combine(common), tuple(combine(b) for b in branches)))
     return output
 
 

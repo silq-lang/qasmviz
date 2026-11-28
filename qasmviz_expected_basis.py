@@ -124,7 +124,9 @@ class BasisFacts:
         if event.kind == 'instrument':
             common, branches = event.value
             for item in common:
-                self.apply(item, history, budget)
+                # The joint channel is one history entry. Its internal gates
+                # have no separately recorded history for a local Pauli proof.
+                self.apply(item, None, budget)
             changed = set()
             for branch in branches:
                 for item in branch:
@@ -164,7 +166,7 @@ class BasisFacts:
             self.candidates.pop(q, None)
             if is_function:
                 self.fair.add(q)
-            if candidate is not None:
+            if candidate is not None and history is not None:
                 relation = self._recognize(q, event, history, candidate, budget)
                 if relation is not None:
                     witnesses, constant = relation
@@ -172,7 +174,7 @@ class BasisFacts:
                     if constant is not None:
                         self._set(q, frozenset((0,)) if constant else frozenset())
                     self.fair.discard(q)
-            if was_known:
+            if was_known and history is not None:
                 self.candidates[q] = before
         else:
             for q in wires:
