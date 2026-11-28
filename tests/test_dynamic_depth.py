@@ -223,3 +223,38 @@ if(b){h q[1];}"""
             self.assertEqual(max(clock), 135 + 4 * mask.bit_count() + (mask >> 8))
         report = collect_dynamic_costs(program)
         self.assertEqual(report['expected-depths']['depth'], {'numerator': 307, 'denominator': 2})
+
+
+class SingleWireDepthTests(unittest.TestCase):
+    def test_original_nested_integer_feedback_has_exact_serial_mean(self):
+        from pathlib import Path
+        from qasmviz_source_costs import original_costs
+        source = (Path(__file__).parent / 'conformance/classical-dataflow.qasm').read_text()
+        report = original_costs(openqasm3.parse(source))
+        # The first measurement ends a 4-layer or 7-layer execution.
+        self.assertEqual(report['expected-depths']['depth'], {'numerator': 11, 'denominator': 2})
+        self.assertEqual(report['t-depth'], 0)
+
+    def test_single_wire_geometric_retry_has_finite_mean_and_unbounded_depth(self):
+        from qiskit import QuantumCircuit
+        from test_expected_costs import circuit_costs, source_costs
+        circuit = QuantumCircuit(1, 1)
+        circuit.store(circuit.clbits[0], False)
+        with circuit.while_loop((circuit.clbits[0], False)):
+            circuit.reset(0)
+            circuit.h(0)
+            circuit.measure(0, 0)
+        source = 'qubit q; bit b=false; while(!b){reset q; h q; b=measure q;}'
+        for rep in (source_costs(source), circuit_costs(circuit)):
+            self.assertEqual(rep['expected-depths']['depth'], {'numerator': 6, 'denominator': 1})
+            self.assertIsNone(rep['depth-bounds']['depth']['upper'])
+
+    def test_timed_operations_do_not_get_a_serial_depth_from_gate_counts(self):
+        from qiskit import QuantumCircuit
+        from test_expected_costs import circuit_costs
+        circuit = QuantumCircuit(1, 1)
+        circuit.delay(500, 0)
+        circuit.measure(0, 0)
+        with circuit.if_test((circuit.clbits[0], True)):
+            circuit.t(0)
+        self.assertIsNone(circuit_costs(circuit)['depth'])

@@ -221,3 +221,63 @@ def source_depth_stream(program, budget, gate_models=None):
     executor = Executor(program, budget, gate_models)
     executor.preflight()
     return executor.stream(timing=True)
+
+
+def serial_source(program, models):
+    from openqasm3 import ast
+    from qasmviz_loops import nodes
+    supported = (ast.Include, ast.QubitDeclaration, ast.AliasStatement, ast.ConstantDeclaration,
+                 ast.ClassicalDeclaration, ast.ClassicalAssignment, ast.BranchingStatement,
+                 ast.SwitchStatement, ast.CompoundStatement, ast.ForInLoop, ast.WhileLoop,
+                 ast.BreakStatement, ast.ContinueStatement, ast.EndStatement, ast.QuantumGateDefinition,
+                 ast.QuantumGate, ast.QuantumPhase, ast.QuantumMeasurementStatement, ast.QuantumReset,
+                 ast.QuantumBarrier)
+    for node in nodes(program):
+        if isinstance(node, ast.Statement) and (not isinstance(node, supported) or node.annotations):
+            return False
+        if isinstance(node, ast.FunctionCall) or getattr(node, 'duration', None) is not None:
+            return False
+        if isinstance(node, ast.QuantumPhase) and (node.qubits or node.modifiers) and id(node) not in models:
+            return False
+    return True
+
+
+def serial_circuit(circuit):
+    from qiskit.circuit import (Barrier, BreakLoopOp, ContinueLoopOp, ForLoopOp, Gate, IfElseOp,
+                                Measure, Reset, Store, SwitchCaseOp, WhileLoopOp)
+    from qiskit.circuit.library import GlobalPhaseGate
+    pending = [circuit]
+    while pending:
+        for instruction in pending.pop().data:
+            op = instruction.operation
+            if isinstance(op, (ForLoopOp, IfElseOp, SwitchCaseOp, WhileLoopOp)):
+                pending.extend(op.blocks)
+            elif isinstance(op, Gate) and op.num_qubits == 1:
+                continue
+            elif op.base_class not in (Barrier, BreakLoopOp, ContinueLoopOp, Measure, Reset, Store, GlobalPhaseGate):
+                return False
+    return True
+
+
+def add_serial_depth(result):
+    """On one wire every counted gate, measurement and reset is serialized."""
+    from fractions import Fraction
+    observed = result['expected-counts']
+    bounds = result.setdefault('depth-bounds', {})
+    for metric, counts in (('depth', ('gate-count', 'measurements', 'resets')),
+                           ('t-depth', ('t-count',)), ('2q-depth', ('2q-count',))):
+        lower = sum(result[key]['lower'] for key in counts)
+        highs = [result[key]['upper'] for key in counts]
+        upper = None if None in highs else sum(highs)
+        if metric in bounds:
+            lower = max(lower, bounds[metric]['lower'])
+            finite = [v for v in (upper, bounds[metric]['upper']) if v is not None]
+            upper = min(finite) if finite else None
+        bounds[metric] = {'lower': lower, 'upper': upper}
+        if lower == upper:
+            result[metric] = lower
+        elif all(observed.get(key) is not None for key in counts):
+            mean = sum((Fraction(**observed[key]) for key in counts), Fraction(0))
+            means = result.setdefault('expected-depths', {'initial-state': 'zero'})
+            means[metric] = {'numerator': mean.numerator, 'denominator': mean.denominator}
+    return result
