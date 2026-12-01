@@ -634,8 +634,8 @@ if(b[159] && !b[0] && n==1){t q[0];}"""
                 self.assertEqual(expected(result, 't-count'), Fraction(1, 2))
                 self.assertNotIn('depth', result['expected-counts'])
             else:
-                self.assertIn('t-count: 0 + 1/2', process.stdout)
-                self.assertIn('  depth: 2..3', process.stdout)
+                self.assertIn('E[t-count]: 0 + 1/2  [0..1]', process.stdout)
+                self.assertIn('E[depth]: 2 + 1/2  [2..3]', process.stdout)
 
 
 if __name__ == '__main__':

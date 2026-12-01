@@ -76,8 +76,7 @@ if(b) { t q[0]; t q[0]; } if(!b) { t q[1]; t q[1]; }'''
             output = StringIO()
             with redirect_stdout(output):
                 print_dynamic_costs(report)
-            self.assertIn('Expected logical depth (qubits initially zero):\n  depth: 2 + 1/2',
-                          output.getvalue())
+            self.assertIn('E[depth]: 2 + 1/2  [2..3]\n', output.getvalue())
 
     def test_reused_guard_can_add_correlated_layers(self):
         source = HEADER + """qubit q; bit b; h q; b=measure q;

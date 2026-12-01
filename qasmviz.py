@@ -729,22 +729,13 @@ def format_gate_counts(circuit, *, physical: bool = False) -> tuple[int, str]:
     _MEASURE_OPS = {"reset", "measure", "barrier"}
     _VIRTUAL_GATE_NAMES = {"rz", "p", "u1", "id"} if physical else set()
 
-    preferred_order = [
-        # 2Q gates
-        "cx", "ecr", "cz", "iswap", "rzz", "xxphase", "zzphase", "zzmax", "syc", "sqrt_iswap", "sqrt_iswap_inv",
-        "swap", "xx", "yy", "zz", "rxx", "ryy",
-        # fixed 1Q
-        "h", "s", "sdg", "t", "tdg", "x", "y", "z", "sx", "sxdg",
-        # parameterized 1Q
-        "rx", "ry", "rz", "p", "phxz", "phasedx", "u", "u1", "u2", "u3", "id",
-    ]
-    rank = {name: i for i, name in enumerate(preferred_order)}
+    from qasmviz_dynamic_costs import gate_sort_key
 
     def fmt(items):
         return ", ".join(f"{name}={count}" for name, count in items)
 
     def sort_key(kv):
-        return (rank.get(kv[0], len(preferred_order)), kv[0])
+        return gate_sort_key(kv[0])
 
     gate_items = sorted(
         [(k, v) for k, v in counts.items()
@@ -1182,21 +1173,23 @@ def collect_costs(circuit, *, clifford_t: bool, cx_u: bool, cx_sx: bool, ecr_sx:
 def print_costs(circuit, *, clifford_t: bool, cx_u: bool, cx_sx: bool, ecr_sx: bool, cz_sx: bool, iswap_rx: bool, rzz_rx: bool, rxx_rx: bool, cx_rx: bool, cz_rx: bool, xxphase_rx: bool, quantinuum_h: bool, aqt: bool, tk2: bool, ionq_aria: bool, ionq_forte: bool, syc_phxz: bool, sqrtiswap_phxz: bool, quera_gemini: bool, fez: bool, ibm_eagle: bool, ibm_heron: bool, ibm_heron_frac: bool, rigetti: bool, iqm: bool) -> None:
     data = collect_costs(circuit, clifford_t=clifford_t, cx_u=cx_u, cx_sx=cx_sx, ecr_sx=ecr_sx, cz_sx=cz_sx, iswap_rx=iswap_rx, rzz_rx=rzz_rx, rxx_rx=rxx_rx, cx_rx=cx_rx, cz_rx=cz_rx, xxphase_rx=xxphase_rx, quantinuum_h=quantinuum_h, aqt=aqt, tk2=tk2, ionq_aria=ionq_aria, ionq_forte=ionq_forte, syc_phxz=syc_phxz, sqrtiswap_phxz=sqrtiswap_phxz, quera_gemini=quera_gemini, fez=fez, ibm_eagle=ibm_eagle, ibm_heron=ibm_heron, ibm_heron_frac=ibm_heron_frac, rigetti=rigetti, iqm=iqm)
 
+    print_cost_data(data)
+
+
+def print_cost_data(data: dict) -> None:
+    """Print one aligned ``metric: value`` block for static and dynamic reports alike."""
+    from qasmviz_dynamic_costs import print_dynamic_costs, print_rows
     if data.get('analysis') == 'dynamic':
-        from qasmviz_dynamic_costs import print_dynamic_costs
         print_dynamic_costs(data)
         return
 
-    rows: list[tuple[str, object] | None] = [
-        ("width", data["width"]),
-        ("depth", data["depth"]),
-        ("gates", f"{data['gates']['display_count']}  ({data['gates']['breakdown']})"),
-    ]
+    rows: list[tuple[str, object]] = [("width", data["width"])]
     if "clbits" in data:
         rows.append(("clbits", data["clbits"]))
+    rows.append(("gates", f"{data['gates']['display_count']}  ({data['gates']['breakdown']})"))
+    rows.append(("depth", data["depth"]))
 
-    metric_rows: list[tuple[str, object] | None] = []
-
+    metric_rows = rows
     if "2q-count" in data:
         metric_rows.append(("2q-count", data["2q-count"]))
         metric_rows.append(("2q-depth", data["2q-depth"]))
@@ -1241,28 +1234,12 @@ def print_costs(circuit, *, clifford_t: bool, cx_u: bool, cx_sx: bool, ecr_sx: b
             t_depth_annotation = ""
         metric_rows.append(("rot-depth", f"{rot['depth']}{t_depth_annotation}"))
 
-    measurement_rows: list[tuple[str, object] | None] = []
     if "mcm-count" in data:
-        measurement_rows.append(("mcm-count", data["mcm-count"]))
-        measurement_rows.append(("mcm-depth", data["mcm-depth"]))
+        rows.append(("mcm-count", data["mcm-count"]))
+        rows.append(("mcm-depth", data["mcm-depth"]))
     if "resets" in data:
-        measurement_rows.append(("resets", data["resets"]))
-
-    if metric_rows and measurement_rows:
-        metric_rows.append(None)
-    metric_rows.extend(measurement_rows)
-
-    all_rows = rows + ([None] + metric_rows if metric_rows else [])
-    header_width = max(len(row[0]) for row in rows if row is not None)
-    metric_width = max((len(row[0]) for row in metric_rows if row is not None), default=0)
-    for row in all_rows:
-        if row is None:
-            print()
-        else:
-            label, value = row
-            width = metric_width if metric_rows and row in metric_rows else header_width
-            print(f"{label.rjust(width)}: {value}")
-
+        rows.append(("resets", data["resets"]))
+    print_rows(rows)
 
 
 def format_rotation_breakdown(breakdown: dict) -> str:

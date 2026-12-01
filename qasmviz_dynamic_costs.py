@@ -365,51 +365,102 @@ def mixed_number(value):
     return f"{whole} + {remainder}/{value['denominator']}" if remainder else str(whole)
 
 
-def print_dynamic_costs(costs):
-    metrics = ('gate-count', 't-count', 'cx-count', '2q-count', 'measurements', 'resets')
-    print(f"width: {costs['width']}")
-    print('Execution-count bounds (conservative):')
-    for key in metrics:
-        if key not in costs:
-            continue
-        low, high = costs[key]['lower'], costs[key]['upper']
-        value = f'{low}..unknown' if high is None else (str(low) if low == high else f'{low}..{high}')
-        print(f'  {key}: {value}')
-    expected = costs.get('expected-counts')
-    rows = []
-    if expected is not None:
-        def informative(value, bound):
-            return value is not None and (bound is None or bound['lower'] != bound['upper'] or
-                                          value['numerator'] != bound['lower'] * value['denominator'])
+# Entanglers first, then fixed and parameterized one-qubit gates; other names
+# follow alphabetically. Shared by the static and the dynamic cost report.
+GATE_ORDER = {name: rank for rank, name in enumerate((
+    "cx", "ecr", "cz", "iswap", "rzz", "xxphase", "zzphase", "zzmax", "syc", "sqrt_iswap", "sqrt_iswap_inv",
+    "swap", "xx", "yy", "zz", "rxx", "ryy",
+    "h", "s", "sdg", "t", "tdg", "x", "y", "z", "sx", "sxdg",
+    "rx", "ry", "rz", "p", "phxz", "phasedx", "u", "u1", "u2", "u3", "id",
+))}
 
-        for key in metrics:
-            value = expected.get(key)
-            if informative(value, costs.get(key)):
-                rows.append((key, mixed_number(value)))
-        gate_bounds = costs.get('gate-counts', {})
-        names = [f'{name}={mixed_number(value)}' for name, value in sorted(expected.get('gate-counts', {}).items())
-                 if informative(value, gate_bounds.get(name))]
-        if names:
-            rows.append(('gate-counts', ', '.join(names)))
-    if rows:
-        print('Expected execution counts (qubits initially zero):')
-        for key, text in rows:
-            print(f'  {key}: {text}')
-        if 'reason' in expected:
-            print('Unavailable expected counts: ' + expected['reason'] + '.')
-    if costs.get('depth-bounds'):
-        print('Logical depth (unit gates, measurements and resets, zero classical latency):')
-        for key, interval in costs['depth-bounds'].items():
-            low, high = interval['lower'], interval['upper']
-            value = str(low) if low == high else f"{low}..{high if high is not None else 'unknown'}"
-            print(f'  {key}: {value}')
-    elif costs.get('t-depth') is not None:
-        print(f"T-depth: {costs['t-depth']}")
-        print('Total depth is not estimated.')
-    else:
-        print('Depth is not estimated.')
-    if costs.get('expected-depths'):
-        print('Expected logical depth (qubits initially zero):')
-        for key in ('depth', 't-depth', '2q-depth'):
-            if key in costs['expected-depths']:
-                print(f"  {key}: {mixed_number(costs['expected-depths'][key])}")
+
+def gate_sort_key(name):
+    return GATE_ORDER.get(name, len(GATE_ORDER)), name
+
+
+def print_rows(rows):
+    """Print ``label: value`` lines with the labels right-aligned to one column."""
+    width = max((len(label) for label, _ in rows), default=0)
+    for label, value in rows:
+        print(f'{label:>{width}}: {value}')
+
+
+def format_interval(bound):
+    low, high = bound['lower'], bound['upper']
+    if high is None:
+        return f'≥ {low}'
+    return str(low) if low == high else f'{low}..{high}'
+
+
+def _is_exact(bound, mean):
+    return (bound is not None and bound['lower'] == bound['upper'] and
+            (mean is None or mean['numerator'] == bound['lower'] * mean['denominator']))
+
+
+def metric_row(name, bound, mean):
+    """One metric as (label, value): exact, an expectation with its bounds, or bounds alone."""
+    if _is_exact(bound, mean):
+        return name, str(bound['lower'])
+    if mean is not None:
+        return f'E[{name}]', mixed_number(mean) + ('' if bound is None else f'  [{format_interval(bound)}]')
+    return name, 'unknown' if bound is None else format_interval(bound)
+
+
+def cost_rows(costs):
+    """Rows of the text report: one line per metric, whatever kind of value is known for it.
+
+    ``name: n`` is exact. ``E[name]: m  [low..high]`` is an exact expectation
+    (qubits initially zero) inside conservative bounds. ``name: low..high``
+    or ``name: ≥ low`` are conservative bounds without a known expectation.
+    Depths count unit gates, measurements and resets with zero classical latency.
+    """
+    expected = costs.get('expected-counts') or {}
+    rows = [('width', str(costs['width']))]
+    if costs.get('clbits'):
+        rows.append(('clbits', str(costs['clbits'])))
+
+    def count(name, key):
+        rows.append(metric_row(name, costs[key], expected.get(key)))
+
+    def depth(name):
+        interval = (costs.get('depth-bounds') or {}).get(name)
+        if interval is None and costs.get(name) is not None:
+            interval = {'lower': costs[name], 'upper': costs[name]}
+        rows.append(metric_row(name, interval, (costs.get('expected-depths') or {}).get(name)))
+
+    def shown(key):
+        return key in costs and costs[key] != {'lower': 0, 'upper': 0}
+
+    if 'gate-count' in costs:
+        label, value = metric_row('gates', costs['gate-count'], expected.get('gate-count'))
+        means = expected.get('gate-counts') or {}
+        parts = []
+        for name, bound in sorted((costs.get('gate-counts') or {}).items(), key=lambda item: gate_sort_key(item[0])):
+            mean = means.get(name)
+            if _is_exact(bound, mean):
+                parts.append(f"{name}={bound['lower']}")
+            elif mean is not None:
+                # Inside an E[gates] row every entry is an expectation already.
+                parts.append((name if label.startswith('E[') else f'E[{name}]') + '=' + mixed_number(mean))
+            else:
+                parts.append(f"{name}≥{bound['lower']}" if bound['upper'] is None
+                             else f'{name}={format_interval(bound)}')
+        rows.append((label, value + (f"  ({', '.join(parts)})" if parts else '')))
+    depth('depth')
+    for key in ('2q', 't'):
+        if shown(key + '-count'):
+            count(key + '-count', key + '-count')
+            depth(key + '-depth')
+    for key in ('measurements', 'resets'):
+        if shown(key):
+            count(key, key)
+    return rows
+
+
+def print_dynamic_costs(costs):
+    rows = cost_rows(costs)
+    print_rows(rows)
+    reason = (costs.get('expected-counts') or {}).get('reason')
+    if reason and any(not label.startswith('E[') and ('..' in value or '≥' in value) for label, value in rows):
+        print(f'expectation unavailable: {reason}.')

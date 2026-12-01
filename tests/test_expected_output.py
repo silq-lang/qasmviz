@@ -11,7 +11,6 @@ from qasmviz_dynamic_costs import print_dynamic_costs
 
 
 ROOT = Path(__file__).resolve().parents[1]
-HEADING = 'Expected execution counts (qubits initially zero):\n'
 
 
 def render(costs):
@@ -19,6 +18,11 @@ def render(costs):
     with redirect_stdout(output):
         print_dynamic_costs(costs)
     return output.getvalue()
+
+
+def cli(*args, source):
+    return subprocess.run([sys.executable, str(ROOT / 'qasmviz.py'), *args],
+                          input=source, text=True, capture_output=True, timeout=60)
 
 
 class ExpectedOutputTests(unittest.TestCase):
@@ -36,17 +40,21 @@ class ExpectedOutputTests(unittest.TestCase):
                     'width': 1, 't-count': {'lower': 0, 'upper': None},
                     'expected-counts': {'t-count': {'numerator': numerator, 'denominator': denominator}},
                 }
-                self.assertIn(HEADING + f'  t-count: {text}\n', render(costs))
+                self.assertIn(f'E[t-count]: {text}  [≥ 0]\n', render(costs))
 
-    def test_only_informative_expectations_are_displayed(self):
+    def test_each_metric_is_one_line_with_its_bounds_inline(self):
         costs = {
             'width': 1,
             'gate-count': {'lower': 1, 'upper': 2},
+            'gate-counts': {'h': {'lower': 1, 'upper': 1}, 't': {'lower': 0, 'upper': 1}},
             't-count': {'lower': 0, 'upper': None},
             'measurements': {'lower': 1, 'upper': 1},
             'resets': {'lower': 0, 'upper': 0},
+            'depth-bounds': {'depth': {'lower': 2, 'upper': 3}},
+            'expected-depths': {'depth': {'numerator': 5, 'denominator': 2}},
             'expected-counts': {
                 'gate-count': {'numerator': 3, 'denominator': 2},
+                'gate-counts': {'h': {'numerator': 1, 'denominator': 1}, 't': {'numerator': 1, 'denominator': 2}},
                 't-count': None,
                 'measurements': {'numerator': 1, 'denominator': 1},
                 'resets': {'numerator': 0, 'denominator': 1},
@@ -55,16 +63,17 @@ class ExpectedOutputTests(unittest.TestCase):
             },
         }
         before = deepcopy(costs)
-        output = render(costs)
-        self.assertEqual(output.split(HEADING)[1],
-                         '  gate-count: 1 + 1/2\n'
-                         'Unavailable expected counts: some gate costs are unknown.\n'
-                         'Depth is not estimated.\n')
-        self.assertIn('  measurements: 1\n', output)  # Still present in the bounds.
-        self.assertNotIn('exact where known', output)
+        self.assertEqual(render(costs),
+                         '       width: 1\n'
+                         '    E[gates]: 1 + 1/2  [1..2]  (h=1, t=0 + 1/2)\n'
+                         '    E[depth]: 2 + 1/2  [2..3]\n'
+                         '     t-count: ≥ 0\n'
+                         '     t-depth: unknown\n'
+                         'measurements: 1\n'
+                         'expectation unavailable: some gate costs are unknown.\n')
         self.assertEqual(costs, before)  # Rendering leaves the structured report intact.
 
-    def test_redundant_or_unavailable_expectations_leave_no_empty_section(self):
+    def test_exact_values_are_not_shown_as_expectations(self):
         for expected in (
             None,
             {'gate-count': {'numerator': 2, 'denominator': 1}, 't-count': None,
@@ -74,27 +83,36 @@ class ExpectedOutputTests(unittest.TestCase):
             costs = {
                 'width': 1,
                 'gate-count': {'lower': 2, 'upper': 2},
-                't-count': {'lower': 0, 'upper': None},
+                't-count': {'lower': 0, 'upper': 3},
             }
             if expected is not None:
                 costs['expected-counts'] = expected
             with self.subTest(expected=expected):
                 output = render(costs)
-                self.assertNotIn('Expected', output)
-                self.assertIn('  gate-count: 2\n', output)
+                self.assertNotIn('E[', output)
+                self.assertIn('  gates: 2\n', output)
+                self.assertIn('t-count: 0..3\n', output)
+                self.assertEqual('expectation unavailable' in output, bool(expected and 'reason' in expected))
 
     def test_zero_expectation_refines_a_nontrivial_bound(self):
         costs = {'width': 1, 't-count': {'lower': 0, 'upper': 1},
                  'expected-counts': {'t-count': {'numerator': 0, 'denominator': 1}}}
-        self.assertIn(HEADING + '  t-count: 0\n', render(costs))
+        self.assertIn('E[t-count]: 0  [0..1]\n', render(costs))
+
+    def test_zero_metrics_are_omitted_and_labels_are_aligned(self):
+        costs = {'width': 12, 'gate-count': {'lower': 3, 'upper': 3}, 'depth': 2,
+                 't-count': {'lower': 0, 'upper': 0}, '2q-count': {'lower': 0, 'upper': 0},
+                 'measurements': {'lower': 0, 'upper': 0}, 'resets': {'lower': 0, 'upper': 0},
+                 'gate-counts': {'tdg': {'lower': 1, 'upper': 1}, 'cx': {'lower': 1, 'upper': 1},
+                                 'h': {'lower': 1, 'upper': 1}}}
+        self.assertEqual(render(costs), 'width: 12\ngates: 3  (cx=1, h=1, tdg=1)\ndepth: 2\n')
 
     def test_cli_text_is_concise_and_json_keeps_numeric_fractions(self):
         source = 'include "stdgates.inc"; qubit q; bit b; h q; b=measure q; if(b) { t q; }'
         for mode in ([], ['--clifford-t']):
             for output in ('--cost', '--json'):
                 with self.subTest(mode=mode, output=output):
-                    result = subprocess.run([sys.executable, str(ROOT / 'qasmviz.py'), *mode, output],
-                                            input=source, text=True, capture_output=True, timeout=30)
+                    result = cli(*mode, output, source=source)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     if output == '--json':
                         expected = json.loads(result.stdout)['expected-counts']
@@ -102,29 +120,43 @@ class ExpectedOutputTests(unittest.TestCase):
                         self.assertEqual(expected['measurements'], {'numerator': 1, 'denominator': 1})
                         self.assertEqual(expected['initial-state'], 'zero')
                     else:
-                        section = result.stdout.split(HEADING)[1]
-                        self.assertIn('  gate-count: 1 + 1/2\n', section)
-                        self.assertIn('  t-count: 0 + 1/2\n', section)
-                        self.assertNotIn('measurements:', section)
-                        self.assertNotIn('resets:', section)
+                        lines = [line for line in result.stdout.splitlines() if 'clbits' not in line]
+                        self.assertEqual(lines, [
+                            '       width: 1',
+                            '    E[gates]: 1 + 1/2  [1..2]  (h=1, t=0 + 1/2)',
+                            '    E[depth]: 2 + 1/2  [2..3]',
+                            '  E[t-count]: 0 + 1/2  [0..1]',
+                            '  E[t-depth]: 0 + 1/2  [0..1]',
+                            'measurements: 1',
+                        ])
 
-    def test_variable_named_gates_show_up_even_when_the_total_is_fixed(self):
+    def test_variable_named_gates_are_marked_when_the_total_is_fixed(self):
         source = ('include "stdgates.inc"; qubit q; bit b; h q; b=measure q; '
                   'if(b){x q;} else {z q;}')
-        result = subprocess.run([sys.executable, str(ROOT / 'qasmviz.py'), '--cost'],
-                                input=source, text=True, capture_output=True, check=True)
-        section = result.stdout.split(HEADING)[1].split('Logical depth')[0]
-        self.assertEqual(section, '  gate-counts: x=0 + 1/2, z=0 + 1/2\n')
+        result = cli('--cost', source=source)
+        self.assertIn('gates: 2  (h=1, E[x]=0 + 1/2, E[z]=0 + 1/2)\n', result.stdout)
+        self.assertIn(' depth: 3\n', result.stdout)
 
-    def test_cli_fixed_costs_omit_the_expectation_section(self):
+    def test_cli_fixed_costs_have_no_expectations(self):
         source = ('include "stdgates.inc"; qubit q; bit b; h q; b=measure q; '
                   'if(b) { x q; } else { x q; }')
-        for mode in ([], ['--clifford-t']):
-            result = subprocess.run([sys.executable, str(ROOT / 'qasmviz.py'), *mode, '--cost'],
-                                    input=source, text=True, capture_output=True, timeout=30)
+        for mode, gates in (([], '2  (h=1, x=1)'), (['--clifford-t'], '5  (h=3, s=2)')):
+            result = cli(*mode, '--cost', source=source)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn('Execution-count bounds', result.stdout)
-            self.assertNotIn('Expected', result.stdout)
+            self.assertIn(f'gates: {gates}\n', result.stdout)
+            self.assertNotIn('E[', result.stdout)
+            self.assertNotIn('..', result.stdout)
+
+    def test_static_and_dynamic_reports_share_one_layout(self):
+        static = cli('--clifford-t', '--cost', source='include "stdgates.inc"; qubit[2] q; h q[0]; t q[0]; cx q[0],q[1];')
+        self.assertEqual(static.stdout,
+                         '   width: 2\n'
+                         '   gates: 3  (cx=1, h=1, t=1)\n'
+                         '   depth: 3\n'
+                         'cx-count: 1\n'
+                         'cx-depth: 1\n'
+                         ' t-count: 1\n'
+                         ' t-depth: 1\n')
 
 
 if __name__ == '__main__':

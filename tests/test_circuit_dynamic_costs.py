@@ -241,9 +241,8 @@ if(b) { t q[0]; } else { t q[1]; t q[1]; t q[1]; reset q[0]; }
                         self.assertEqual(report['expected-counts']['t-count'],
                                          {'numerator': count, 'denominator': 1})
                     else:
-                        self.assertIn(f'  t-count: {count}\n', result.stdout)
-                        self.assertNotIn(f't-count: {count}..unknown', result.stdout)
-                        self.assertNotIn('t-count:', result.stdout.split('Expected execution counts')[1])
+                        self.assertIn(f'     t-count: {count}\n', result.stdout)
+                        self.assertNotIn('E[t-count]', result.stdout)
 
     def test_bounds_contain_enumerated_nested_paths(self):
         circuit = parse(HEADER + '''qubit[2] q; bit a; bit b;
