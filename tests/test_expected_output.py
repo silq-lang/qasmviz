@@ -65,7 +65,7 @@ class ExpectedOutputTests(unittest.TestCase):
         before = deepcopy(costs)
         self.assertEqual(render(costs),
                          '       width: 1\n'
-                         '    E[gates]: 1 + 1/2  [1..2]  (h=1, t=0 + 1/2)\n'
+                         '    E[gates]: 1 + 1/2  [1..2]  (h=1, t=0 + 1/2 [0..1])\n'
                          '    E[depth]: 2 + 1/2  [2..3]\n'
                          '     t-count: ≥ 0\n'
                          '     t-depth: unknown\n'
@@ -123,7 +123,7 @@ class ExpectedOutputTests(unittest.TestCase):
                         lines = [line for line in result.stdout.splitlines() if 'clbits' not in line]
                         self.assertEqual(lines, [
                             '       width: 1',
-                            '    E[gates]: 1 + 1/2  [1..2]  (h=1, t=0 + 1/2)',
+                            '    E[gates]: 1 + 1/2  [1..2]  (h=1, t=0 + 1/2 [0..1])',
                             '    E[depth]: 2 + 1/2  [2..3]',
                             '  E[t-count]: 0 + 1/2  [0..1]',
                             '  E[t-depth]: 0 + 1/2  [0..1]',
@@ -134,7 +134,7 @@ class ExpectedOutputTests(unittest.TestCase):
         source = ('include "stdgates.inc"; qubit q; bit b; h q; b=measure q; '
                   'if(b){x q;} else {z q;}')
         result = cli('--cost', source=source)
-        self.assertIn('gates: 2  (h=1, E[x]=0 + 1/2, E[z]=0 + 1/2)\n', result.stdout)
+        self.assertIn('gates: 2  (h=1, E[x]=0 + 1/2 [0..1], E[z]=0 + 1/2 [0..1])\n', result.stdout)
         self.assertIn(' depth: 3\n', result.stdout)
 
     def test_cli_fixed_costs_have_no_expectations(self):

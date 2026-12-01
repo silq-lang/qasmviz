@@ -20,7 +20,7 @@ class OriginalSourceCostTests(unittest.TestCase):
             result = subprocess.run([sys.executable, str(ROOT / 'qasmviz.py'), flag, str(source)],
                                     capture_output=True, text=True, check=True)
             if flag == '--cost':
-                self.assertIn('E[gates]: 2 + 1/2  [1..4]  (h=2 + 1/4, x=0 + 1/4)', result.stdout)
+                self.assertIn('E[gates]: 2 + 1/2  [1..4]  (h=2 + 1/4 [1..3], x=0 + 1/4 [0..1])', result.stdout)
             else:
                 report = json.loads(result.stdout)
                 self.assertEqual(report['expected-counts']['gate-count'], {'numerator': 5, 'denominator': 2})

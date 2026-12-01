@@ -442,7 +442,8 @@ def cost_rows(costs):
                 parts.append(f"{name}={bound['lower']}")
             elif mean is not None:
                 # Inside an E[gates] row every entry is an expectation already.
-                parts.append((name if label.startswith('E[') else f'E[{name}]') + '=' + mixed_number(mean))
+                parts.append((name if label.startswith('E[') else f'E[{name}]') + '=' + mixed_number(mean)
+                             + f' [{format_interval(bound)}]')
             else:
                 parts.append(f"{name}≥{bound['lower']}" if bound['upper'] is None
                              else f'{name}={format_interval(bound)}')
