@@ -7,11 +7,13 @@ import subprocess
 import sys
 import unittest
 
+import openqasm3
 from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister, qasm2
 from qiskit.circuit import IfElseOp
 from qiskit.circuit.classical import expr
 
 from qasmviz import format_clbits, run_circuit_and_capture
+from qasmviz_import import flatten_scopes
 from qasmviz_qasm2 import dumps_qasm2
 
 
@@ -68,6 +70,74 @@ class TargetTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('If-0', result.stdout)
         self.assertIn('E[t-count]: 0 + 1/2  [0..1]', result.stdout)
+
+
+class SubroutineTests(unittest.TestCase):
+    """Subroutines are expanded on every path; the circuit ends in |11000000000> on every run."""
+    SOURCE = (ROOT / 'tests/circuits/mbu-subroutines.qasm').read_text()
+
+    def test_every_path_draws_runs_and_exports(self):
+        for target in ('', '--clifford-t', '--clifford-t-ext', '--cx-sx', *OPTIONAL):
+            if target in OPTIONAL and importlib.util.find_spec(OPTIONAL[target]) is None:
+                continue
+            with self.subTest(target=target):
+                result = cli(*filter(None, [target]), '--json', '--cost', '--run', '--show', '--dump', '--dump2',
+                             source=self.SOURCE)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertEqual((report['width'], report['measurements']), (11, {'lower': 12, 'upper': 12}))
+                state = [entry['basis'] for entry in report['run']['statevector']
+                         if abs(complex(entry['re'], entry['im'])) > 1e-6]
+                self.assertEqual(state, ['11000000000'])
+                self.assertIn('If-0', report['diagram'])
+                self.assertNotIn('def ', report['qasm3'])
+                self.assertEqual(simulate(qasm2.loads(report['qasm2'], strict=True))[1][:1], ['11000000000'])
+
+    def test_default_output_and_depth_do_not_need_a_target(self):
+        for target in ([], ['--clifford-t']):
+            with self.subTest(target=target):
+                result = cli(*target, source=self.SOURCE)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('q_10:', result.stdout)
+                self.assertRegex(result.stdout, r'\n +depth: \d+\.\.\d+\n')
+                self.assertRegex(result.stdout, r'\n +t-depth: \d+\n')
+
+    def test_inline_limit_applies_without_a_target(self):
+        result = cli('--max-inline-statements', '3', source=self.SOURCE)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('max-inline-statements', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+
+    def test_return_boundary_only_where_a_subroutine_returns(self):
+        plain = cli('--clifford-t', '--dump', source=HEADER + 'def f(qubit a) { bit m; m = measure a; } qubit q; f(q);')
+        self.assertNotIn('for ', plain.stdout)
+        self.assertNotIn('bool', plain.stdout)
+        early = cli('--clifford-t', '--dump', source=HEADER +
+                    'def f(qubit a) -> bit { bit m; m = measure a; if (m) { return m; } x a; return m; } '
+                    'qubit q; bit r; r = f(q);')
+        self.assertEqual(early.returncode, 0, early.stderr)
+        self.assertIn('break;', early.stdout)
+
+
+class ScopeLoweringTests(unittest.TestCase):
+    def lower(self, body):
+        program = openqasm3.parse(HEADER + body)
+        changed = flatten_scopes(program)
+        return changed, ' '.join(openqasm3.dumps(program).split()).split('include "stdgates.inc"; ')[1]
+
+    def test_scopes_are_spliced_and_bits_become_global(self):
+        self.assertEqual(self.lower('qubit q; { bit m; m = measure q; if (m) { { bit n; n = measure q; } } }'),
+                         (True, 'qubit q; bit m; m = measure q; bit n; if (m) { n = measure q; }'))
+
+    def test_bindings_that_could_change_meaning_stay(self):
+        for body in ('qubit[1] q; bit m; { bit m; m = measure q; }',
+                     'qubit[1] q; bit c; if (c) { bit m = 1; }',
+                     'qubit[1] q; bit c; if (c) { int n; }'):
+            with self.subTest(body=body):
+                self.assertEqual(self.lower(body), (False, body))
+
+    def test_ordinary_programs_are_untouched(self):
+        self.assertFalse(self.lower('qubit[2] q; bit[2] c; c = measure q; if (c[0]) { x q[1]; }')[0])
 
 
 class JsonTests(unittest.TestCase):

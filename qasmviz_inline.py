@@ -422,14 +422,19 @@ class Inliner:
         result = self.fresh('result') if definition.return_type is not None else None
         if result is not None:
             prefix.append(ast.ClassicalDeclaration(self.rewrite(definition.return_type, scope), result))
-        returned = self.fresh('returned')
-        prefix.append(ast.ClassicalDeclaration(ast.BoolType(), returned, ast.BooleanLiteral(False)))
-        body = self.block(definition.body, scope, stack=(*stack, name), returns=(result, returned, definition.return_type))
-        # The one-iteration loop supplies a function-local break target. Checks
-        # after original loops propagate a return through nested loop scopes.
-        boundary = ast.ForInLoop(ast.IntType(), self.fresh('once'),
-                                 ast.RangeDefinition(ast.IntegerLiteral(0), ast.IntegerLiteral(0), None), body)
-        prefix.append(boundary)
+        if any(isinstance(node, ast.ReturnStatement) for node in nodes(definition.body)):
+            returned = self.fresh('returned')
+            prefix.append(ast.ClassicalDeclaration(ast.BoolType(), returned, ast.BooleanLiteral(False)))
+            body = self.block(definition.body, scope, stack=(*stack, name), returns=(result, returned, definition.return_type))
+            # The one-iteration loop supplies a function-local break target. Checks
+            # after original loops propagate a return through nested loop scopes.
+            boundary = ast.ForInLoop(ast.IntType(), self.fresh('once'),
+                                     ast.RangeDefinition(ast.IntegerLiteral(0), ast.IntegerLiteral(0), None), body)
+            prefix.append(boundary)
+        else:
+            # Without a return the body simply runs to its end, in the scope of
+            # the compound statement that will hold this expansion.
+            prefix.extend(self.block(definition.body, scope, stack=(*stack, name)))
         # Child expansions are already inside prefix. Charge each generated
         # statement once, including nested calls, rather than once per ancestor.
         self.count = starting_count + sum(isinstance(n, ast.Statement) for n in nodes(prefix))

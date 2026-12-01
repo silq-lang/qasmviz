@@ -854,6 +854,21 @@ def compile_clifford_t_source_with_ast(source, *, program=None, optimization_lev
     return editor.finish(program.version), compiled
 
 
+def inline_source(source, *, program=None, max_inline_statements=DEFAULT_MAX_INLINE_STATEMENTS, width=None):
+    """Expand quantum subroutines and leave every other statement as written.
+
+    Returns the new text and its AST; both are the inputs if nothing was expanded.
+    """
+    program = openqasm3.parse(source) if program is None else program
+    try:
+        source, program, _ = inline_subroutines(
+            source, program, _SourceEditor(source), max_inline_statements=max_inline_statements, width=width,
+        )
+    except InliningError as exc:
+        raise SourceCompilationError(str(exc)) from exc
+    return source, program
+
+
 def compile_clifford_t_source(source, **kwargs):
     """Return compiled source, retaining the spelling of classical statements."""
     return compile_clifford_t_source_with_ast(source, **kwargs)[0]

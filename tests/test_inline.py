@@ -248,7 +248,7 @@ qubit q; bit m=sample(q);''', measurements=1, optimization_level=0)
     def test_expansion_budget_is_shared_and_validated(self):
         body = 'def f(qubit p) { h p; } qubit q; f(q); f(q);'
         with self.assertRaisesRegex(SourceCompilationError, 'max-inline-statements'):
-            compile_clifford_t_source(HEADER + body, max_inline_statements=5)
+            compile_clifford_t_source(HEADER + body, max_inline_statements=3)
         compile_clifford_t_source(HEADER + body, max_inline_statements=100)
         compile_clifford_t_source(HEADER + 'def f(qubit p) { h p; } qubit q; f(q);', max_inline_statements=4)
         with self.assertRaisesRegex(ValueError, 'positive'):
