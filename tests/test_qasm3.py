@@ -332,7 +332,8 @@ class CommandLineTests(unittest.TestCase):
             with self.subTest(option=option):
                 result = self.cli('--clifford-t', '--dump', option)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn('supports --dump, --cost and --json', result.stderr)
+                self.assertIn(f"{option} unavailable: Qiskit cannot import the compiled program (5,0: "
+                              "declarations of type 'int' are not supported)", result.stderr)
                 self.assertEqual(result.stdout, '')
                 self.assertNotIn('Traceback', result.stderr)
 

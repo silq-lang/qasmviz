@@ -3,8 +3,10 @@
 import math
 import re
 
-from qiskit import QuantumCircuit, qasm2
-from qiskit.circuit import ControlFlowOp, Gate
+from qiskit import ClassicalRegister, QuantumCircuit, qasm2
+from qiskit.circuit import (
+    BoxOp, BreakLoopOp, Clbit, ContinueLoopOp, ControlFlowOp, ForLoopOp, Gate, IfElseOp,
+)
 from qiskit.circuit.library import (
     CPhaseGate, CU1Gate, GlobalPhaseGate, PhaseGate, U1Gate, U3Gate, UGate,
     get_standard_gate_name_mapping,
@@ -64,6 +66,44 @@ class _Converter:
         self.gates.append((operation, prepared))
         return prepared
 
+    def unrolled(self, circuit, instruction):
+        operation = instruction.operation
+        if isinstance(operation, ForLoopOp):
+            values, parameter, body = operation.params
+        else:
+            values, parameter, body = (None,), None, operation.blocks[0]
+        pending = [body]
+        while pending:
+            for inner in pending.pop().data:
+                if isinstance(inner.operation, (BreakLoopOp, ContinueLoopOp)):
+                    raise qasm2.QASM2ExportError('OpenQASM 2 cannot express break or continue')
+                pending.extend(getattr(inner.operation, 'blocks', ()))
+        flat = circuit.copy_empty_like()
+        flat._layout = None
+        flat.global_phase = 0
+        for value in values:
+            bound = (body.assign_parameters({parameter: value})
+                     if parameter is not None and parameter in body.parameters else body)
+            flat.compose(bound, qubits=instruction.qubits, clbits=instruction.clbits, inplace=True)
+        return self.block(flat)
+
+    def register_condition(self, result, operation):
+        """OQ2 tests whole registers: express a test of a single bit as one where it can be."""
+        condition = operation.condition
+        if not isinstance(condition, tuple) or not isinstance(condition[0], Clbit):
+            return operation
+        bit, value = condition
+        registers = result.find_bit(bit).registers
+        register = next((register for register, _ in registers if register.size == 1), None)
+        if register is None:
+            if registers:
+                raise qasm2.QASM2ExportError(
+                    'OpenQASM 2 cannot test one bit of a larger register')
+            register = ClassicalRegister(name=self.unique('c'), bits=[bit])
+            result.add_register(register)
+        blocks = operation.blocks
+        return IfElseOp((register, int(value)), blocks[0], blocks[1] if len(blocks) > 1 else None)
+
     def block(self, circuit):
         result = circuit.copy_empty_like()
         result._layout = None
@@ -74,7 +114,14 @@ class _Converter:
             if isinstance(operation, GlobalPhaseGate):
                 phase += float(operation.params[0])
                 continue
+            if isinstance(operation, (ForLoopOp, BoxOp)):
+                # A loop over known values is its body repeated; OQ2 has no loops.
+                for item in self.unrolled(circuit, instruction).data:
+                    result.append(item.operation, item.qubits, item.clbits)
+                continue
             if isinstance(operation, ControlFlowOp):
+                if isinstance(operation, IfElseOp):
+                    operation = self.register_condition(result, operation)
                 blocks = []
                 for block in operation.blocks:
                     prepared = self.block(block)
@@ -90,7 +137,13 @@ class _Converter:
                         single = prepared.copy_empty_like()
                         single.append(self.gate(body.to_gate(label='conditional_body')), single.qubits)
                         prepared = single
-                    blocks.append(prepared)
+                    # Qiskit's exporter names the operands of a body by the outer circuit's bits.
+                    outer = QuantumCircuit(list(instruction.qubits), list(instruction.clbits))
+                    for i in prepared.data:
+                        outer.append(i.operation,
+                                     [instruction.qubits[prepared.find_bit(q).index] for q in i.qubits],
+                                     [instruction.clbits[prepared.find_bit(c).index] for c in i.clbits])
+                    blocks.append(outer)
                 operation = operation.replace_blocks(blocks)
             elif isinstance(operation, Gate):
                 operation = self.gate(operation)

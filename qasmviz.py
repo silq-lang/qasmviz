@@ -197,12 +197,174 @@ def sparse_statevector_from_sim(sim, nqubits: int) -> list[tuple[str, complex]]:
 
 def run_circuit_and_capture(circuit) -> tuple[object, list[tuple[str, complex]]]:
     import qblaze
-    import qblaze.qiskit
 
     sim = qblaze.Simulator()
-    clbits, _statevectors = qblaze.qiskit.run_circuit(sim, circuit)
+    clbits = _run_control_flow(sim, circuit)
     values = sparse_statevector_from_sim(sim, circuit.num_qubits)
     return clbits, values
+
+
+def _run_control_flow(sim, circuit) -> list:
+    """Simulate one shot of a circuit with classical control flow.
+
+    qblaze executes straight-line circuits. Conditions, loops and switches are
+    interpreted here on the measured bits, and every maximal run of ordinary
+    instructions between two decisions is handed to the simulator. Gates that
+    only have a definition, such as those declared in the program, are expanded.
+    """
+    import operator
+    import random
+    import qblaze.qiskit
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import (
+        BoxOp, BreakLoopOp, CASE_DEFAULT, Clbit, ContinueLoopOp, ControlFlowOp,
+        ForLoopOp, Gate, IfElseOp, Instruction, SwitchCaseOp, WhileLoopOp,
+    )
+    from qiskit.circuit.classical import expr, types
+
+    class Break(Exception):
+        pass
+
+    class Continue(Exception):
+        pass
+
+    def unsupported(what):
+        raise SystemExit(f"--run does not support {what}.")
+
+    rng = random.Random()
+    bits = {bit: False for bit in circuit.clbits}
+    binary = {
+        'BIT_AND': operator.and_, 'BIT_OR': operator.or_, 'BIT_XOR': operator.xor,
+        'LOGIC_AND': lambda a, b: bool(a) and bool(b), 'LOGIC_OR': lambda a, b: bool(a) or bool(b),
+        'EQUAL': operator.eq, 'NOT_EQUAL': operator.ne, 'LESS': operator.lt, 'LESS_EQUAL': operator.le,
+        'GREATER': operator.gt, 'GREATER_EQUAL': operator.ge,
+        'SHIFT_LEFT': operator.lshift, 'SHIFT_RIGHT': operator.rshift,
+        'ADD': operator.add, 'SUB': operator.sub, 'MUL': operator.mul,
+    }
+
+    def read(target, cmap):
+        if isinstance(target, Clbit):
+            return bits[cmap[target]]
+        return sum(int(bits[cmap[bit]]) << index for index, bit in enumerate(target))
+
+    def typed(value, kind):
+        if kind.kind is types.Bool:
+            return bool(value)
+        if kind.kind is types.Uint:
+            return int(value) & ((1 << kind.width) - 1)
+        return value
+
+    def evaluate(node, cmap):
+        if isinstance(node, expr.Value):
+            return node.value
+        if isinstance(node, expr.Var):
+            if node.standalone:
+                unsupported("classical variables other than bits and bit registers")
+            return read(node.var, cmap)
+        if isinstance(node, expr.Cast):
+            return typed(evaluate(node.operand, cmap), node.type)
+        if isinstance(node, expr.Unary):
+            value = evaluate(node.operand, cmap)
+            if node.op.name == 'LOGIC_NOT' or node.type.kind is types.Bool:
+                return not value
+            return typed(~int(value), node.type)
+        if isinstance(node, expr.Binary) and node.op.name in binary:
+            return typed(binary[node.op.name](evaluate(node.left, cmap), evaluate(node.right, cmap)), node.type)
+        if isinstance(node, expr.Index):
+            return bool(int(evaluate(node.target, cmap)) >> int(evaluate(node.index, cmap)) & 1)
+        unsupported(f"the classical expression {node!r}")
+
+    def test(condition, cmap):
+        if isinstance(condition, expr.Expr):
+            return bool(evaluate(condition, cmap))
+        target, wanted = condition
+        return read(target, cmap) == wanted
+
+    def flush(pending):
+        if not pending:
+            return
+        segment = QuantumCircuit(list(circuit.qubits), list(circuit.clbits))
+        for operation, qubits, clbits in pending:
+            segment.append(operation, qubits, clbits)
+        measured, _statevectors = qblaze.qiskit.run_circuit(sim, segment, rng)
+        for _operation, _qubits, clbits in pending:
+            for bit in clbits:
+                bits[bit] = measured[bit]
+        pending.clear()
+
+    def run(body, qmap, cmap):
+        # The maps translate the bits of a nested block to the circuit's own.
+        pending = []
+        for instruction in body.data:
+            operation = instruction.operation
+            qubits = [qmap[qubit] for qubit in instruction.qubits]
+            clbits = [cmap[bit] for bit in instruction.clbits]
+            if isinstance(operation, (BreakLoopOp, ContinueLoopOp)):
+                flush(pending)
+                raise Break if isinstance(operation, BreakLoopOp) else Continue
+            if not isinstance(operation, ControlFlowOp):
+                if operation.name == 'store':
+                    unsupported("assignments to classical variables")
+                # Qiskit's own gates are native to the simulator; other gates run by definition.
+                kind = type(operation)
+                native = kind not in (Gate, Instruction) and (kind.__module__ or 'qiskit.').startswith('qiskit.')
+                definition = None if native else operation.definition
+                if definition is None:
+                    pending.append((operation, qubits, clbits))
+                else:
+                    flush(pending)
+                    run(definition, dict(zip(definition.qubits, qubits)), dict(zip(definition.clbits, clbits)))
+                continue
+            flush(pending)
+
+            def nested(block):
+                run(block, dict(zip(block.qubits, qubits)), dict(zip(block.clbits, clbits)))
+
+            def loop(block):
+                try:
+                    nested(block)
+                except Continue:
+                    pass
+
+            if isinstance(operation, IfElseOp):
+                index = 0 if test(operation.condition, cmap) else 1
+                if index < len(operation.blocks):
+                    nested(operation.blocks[index])
+            elif isinstance(operation, WhileLoopOp):
+                try:
+                    while test(operation.condition, cmap):
+                        loop(operation.blocks[0])
+                except Break:
+                    pass
+            elif isinstance(operation, ForLoopOp):
+                indexset, parameter, block = operation.params
+                try:
+                    for value in indexset:
+                        loop(block.assign_parameters({parameter: value})
+                             if parameter is not None and parameter in block.parameters else block)
+                except Break:
+                    pass
+            elif isinstance(operation, SwitchCaseOp):
+                target = operation.target
+                value = evaluate(target, cmap) if isinstance(target, expr.Expr) else read(target, cmap)
+                chosen = None
+                for labels, block in operation.cases_specifier():
+                    if any(label is not CASE_DEFAULT and label == value for label in labels):
+                        chosen = block
+                        break
+                    if CASE_DEFAULT in labels:
+                        chosen = block
+                if chosen is not None:
+                    nested(chosen)
+            elif isinstance(operation, BoxOp):
+                nested(operation.blocks[0])
+            else:
+                unsupported(f"the control-flow operation '{operation.name}'")
+        flush(pending)
+
+    run(circuit, {qubit: qubit for qubit in circuit.qubits}, {bit: bit for bit in circuit.clbits})
+    # In declaration order: bits have no stable sort key of their own.
+    return [bits[bit] for bit in circuit.clbits]
 
 
 from collections.abc import Callable
@@ -1363,6 +1525,90 @@ PHXZ_GATE_DEF = (
 )
 
 
+def _blockwise(compile_static):
+    """Let a compiler for static circuits accept classical control flow.
+
+    The external compilers work on straight-line OpenQASM 2. Every maximal run
+    of ordinary instructions, at the top level and in each control-flow body,
+    is compiled on its own and put back in place. Nothing is optimized across
+    a classical decision.
+    """
+    import functools
+
+    @functools.wraps(compile_static)
+    def compile_dynamic(qc, **options):
+        from qiskit import QuantumCircuit, qasm2
+        from qiskit.circuit import BreakLoopOp, ContinueLoopOp, ControlFlowOp, ForLoopOp
+
+        if not any(isinstance(instruction.operation, ControlFlowOp) for instruction in qc.data):
+            return compile_static(qc, **options)
+
+        def block(circuit):
+            result = circuit.copy_empty_like()
+            pending = []
+
+            def flush():
+                if not pending:
+                    return
+                segment = QuantumCircuit(circuit.num_qubits, circuit.num_clbits)
+                for operation, wires, bits in pending:
+                    segment.append(operation,
+                                   [circuit.find_bit(qubit).index for qubit in wires],
+                                   [circuit.find_bit(bit).index for bit in bits])
+                pending.clear()
+                try:
+                    compiled = compile_static(segment, **options)[1]
+                except qasm2.QASM2ExportError as exc:
+                    raise SystemExit(f"this target cannot compile the circuit: {exc.message}.") from exc
+                if compiled.num_qubits > circuit.num_qubits or compiled.num_clbits > circuit.num_clbits:
+                    raise SystemExit("this target cannot compile circuits with classical control flow.")
+                result.global_phase += compiled.global_phase
+                for instruction in compiled.data:
+                    result.append(instruction.operation,
+                                  [result.qubits[compiled.find_bit(qubit).index] for qubit in instruction.qubits],
+                                  [result.clbits[compiled.find_bit(bit).index] for bit in instruction.clbits])
+
+            def steps(body, qubits, clbits):
+                # A loop index used as a gate angle has no OpenQASM 2 form: repeat that body.
+                qmap, cmap = dict(zip(body.qubits, qubits)), dict(zip(body.clbits, clbits))
+                for instruction in body.data:
+                    operation = instruction.operation
+                    wires = [qmap[qubit] for qubit in instruction.qubits]
+                    bits = [cmap[bit] for bit in instruction.clbits]
+                    if isinstance(operation, ForLoopOp) and operation.params[1] in operation.params[2].parameters:
+                        values, parameter, inner = operation.params
+                        pending_blocks = [inner]
+                        while pending_blocks:
+                            for nested in pending_blocks.pop().data:
+                                if isinstance(nested.operation, (BreakLoopOp, ContinueLoopOp)):
+                                    raise SystemExit("this target cannot compile a loop that uses its index "
+                                                     "as a gate angle together with break or continue.")
+                                pending_blocks.extend(getattr(nested.operation, 'blocks', ()))
+                        for value in values:
+                            yield from steps(inner.assign_parameters({parameter: value}), wires, bits)
+                    else:
+                        yield operation, wires, bits
+
+            for operation, wires, bits in steps(circuit, circuit.qubits, circuit.clbits):
+                if isinstance(operation, ControlFlowOp):
+                    flush()
+                    operation = operation.replace_blocks([block(body) for body in operation.blocks])
+                    result.append(operation, wires, bits)
+                elif isinstance(operation, (BreakLoopOp, ContinueLoopOp)):
+                    flush()
+                    result.append(operation, wires, bits)
+                else:
+                    pending.append((operation, wires, bits))
+            flush()
+            return result
+
+        # Only the circuit is used downstream; the empty text marks native gate names.
+        return None, block(qc), ""
+
+    return compile_dynamic
+
+
+@_blockwise
 def _compile_cirq(qc, *, gateset_name: str):
     """
     Compile a Qiskit QuantumCircuit to a Google native gateset using Cirq,
@@ -1706,6 +1952,7 @@ def _pytket_op_to_qasm_line(cmd, qubit_to_name: dict, precision: int = 17, phase
     raise ValueError(f"_compile_pytket: don't know how to emit QASM for {cmd}")
 
 
+@_blockwise
 def _compile_pytket(qc, *, rebase_pass, gateset_name: str, phasedx_gate_name: str = "phasedx", xxphase_gate_name: str = "xxphase"):
     """
     Compile a Qiskit QuantumCircuit using pytket, returning
@@ -1873,6 +2120,7 @@ _ZZ_GATE_DEF = (
 )
 
 
+@_blockwise
 def _compile_ionq(qc, *, gateset_name: str):
     """
     Compile a Qiskit QuantumCircuit to an IonQ hardware-native gateset using
@@ -2044,6 +2292,7 @@ def _compile_ionq(qc, *, gateset_name: str):
     return compiled_cirq, qiskit_circuit, dumps_qasm2(qiskit_circuit)
 
 
+@_blockwise
 def _compile_pytket_tk2(qc):
     """
     Compile a Qiskit QuantumCircuit to the pytket TK2+TK1 gateset, returning
@@ -2124,19 +2373,6 @@ def _compile_pytket_tk2(qc):
             raise ValueError(f'unexpected operation after TK2 rebasing: {kind}')
 
     return tk_circuit, qiskit_circuit, dumps_qasm2(qiskit_circuit)
-
-
-def _print_source_costs(costs, filename, as_json, results):
-    if as_json:
-        if results is not None:
-            costs['file'] = filename
-            results.append(costs)
-        else:
-            import json
-            print(json.dumps(costs, indent=2))
-    else:
-        from qasmviz_dynamic_costs import print_dynamic_costs
-        print_dynamic_costs(costs)
 
 
 def main() -> None:
@@ -2390,7 +2626,9 @@ def main() -> None:
     output_group.add_argument(
         "--json",
         action="store_true",
-        help="emit cost metrics as JSON. With `--run`, emit simulation results as JSON instead.",
+        help=("emit JSON: the cost metrics by default, or the outputs selected with `--run` (`clbits`, "
+              "`statevector`), `--dump` (`qasm3`), `--dump2` (`qasm2`) and `--show` (`diagram`). When several "
+              "are selected, simulation results are nested under `run`; add `--cost` to include the metrics."),
     )
     output_group.add_argument(
         "--show",
@@ -2410,12 +2648,15 @@ def main() -> None:
     output_group.add_argument(
         "--run",
         action="store_true",
-        help="simulate the selected circuit with qblaze and print the classical bits and final sparse state.",
+        help=("simulate one shot of the selected circuit with qblaze, including classical control flow, "
+              "and print the classical bits and final sparse state."),
     )
     output_group.add_argument(
         "--cost",
         action="store_true",
-        help="print operation counts even when not visualizing the circuit.",
+        help=("print operation counts even when not visualizing the circuit. One line per metric: "
+              "`name: n` is exact, `E[name]: m  [low..high]` is the expectation for qubits starting in "
+              "|0⟩ with conservative bounds, and `name: low..high` or `name: ≥ low` are bounds alone."),
     )
     output_group.add_argument(
         "--no-cost",
@@ -2474,12 +2715,6 @@ def main() -> None:
             parser.error("--max-inline-statements must be positive")
     if args.width is not None and args.fez:
         parser.error("--width cannot be used with --fez")
-    if args.json and args.show:
-        parser.error("--json and --show cannot be used together.")
-    if args.json and args.dump:
-        parser.error("--json and --dump cannot be used together.")
-    if args.json and args.cost and args.run:
-        parser.error("--json, --cost and --run cannot all be used together.")
 
     # Collect (filename_or_None, qasm_code) pairs.
     if args.qasm_files:
@@ -2495,6 +2730,127 @@ def main() -> None:
     basis_kwargs = dict(clifford_t=args.clifford_t, cx_u=args.cx_u, tk2=args.tk2, cx_sx=args.cx_sx, ecr_sx=args.ecr_sx, cz_sx=args.cz_sx, iswap_rx=args.iswap_rx, rzz_rx=args.rzz_rx, rxx_rx=args.rxx_rx, cx_rx=args.cx_rx, cz_rx=args.cz_rx, xxphase_rx=args.xxphase_rx, quantinuum_h=args.quantinuum_h, aqt=args.aqt, ionq_aria=args.ionq_aria, ionq_forte=args.ionq_forte, syc_phxz=args.google_sycamore, sqrtiswap_phxz=args.sqrtiswap_phxz or args.google_sqrtiswap, quera_gemini=args.quera_gemini, fez=args.fez, ibm_eagle=args.ibm_eagle, ibm_heron=args.ibm_heron, ibm_heron_frac=args.ibm_heron_frac, rigetti=args.rigetti, iqm=args.iqm)
 
     json_results = [] if args.json and multiple else None
+
+    # With multiple files, default to --cost rather than --show.
+    explicitly_selected_output = args.show or args.dump or args.dump2 or args.run or args.cost or args.json
+    default_show = not explicitly_selected_output and not multiple
+    # Outputs that need a Qiskit circuit rather than program text or costs.
+    circuit_wanted = args.show or args.dump2 or args.run or default_show
+
+    def import_qasm3(source_text):
+        import openqasm3
+        from qasmviz_indices import prepare_import_indices
+        program = openqasm3.parse(source_text)
+        if ':' in source_text:
+            prepare_import_indices(program)
+        return convert(program)
+
+    def emit(file_idx, filename, selected, *, costs, qasm3=None, unavailable=None, native_names=False):
+        """Write every requested output for one input.
+
+        `selected` is None when the program has no Qiskit circuit; `unavailable`
+        then says why, `qasm3` is its program text and `costs` still works.
+        """
+        source = filename or "stdin"
+        do_show = args.show or default_show
+        default_cost = do_show or (multiple and not explicitly_selected_output)
+        do_cost = (args.cost or (default_cost and (args.show or not args.run))) and not args.no_cost and not args.json
+        if selected is None:
+            blocked = [name for name, requested in (
+                ("--show", args.show), ("--dump", args.dump and qasm3 is None),
+                ("--dump2", args.dump2), ("--run", args.run)) if requested]
+            if blocked:
+                raise SystemExit(f"{source}: {', '.join(blocked)} unavailable: {unavailable}")
+            do_show = False
+
+        # Compute everything first: a failing output then leaves stdout empty.
+        diagram = dump3 = dump2 = run = None
+        if do_show:
+            diagram = str(selected.draw(fold=args.fold)).replace("|0>", "|0⟩")
+            if native_names:
+                for name in ("Phxz", "Syc", "Sqrt_iswap", "Gpi2", "Gpi", "Ms", "Zz", "Phasedx", "Zzphase", "Zzmax", "Xxphase", "Prx", "Rxx", "R(", "Tk2", "U3"):
+                    diagram = diagram.replace(name, name.lower())
+        if args.dump:
+            if qasm3 is not None:
+                dump3 = qasm3.rstrip("\n")
+            elif args.clifford_t_ext is not None:
+                from qasmviz_clifford_qasm import dumps_clifford_t
+                dump3 = dumps_clifford_t(selected)
+            else:
+                from qasmviz_clifford_qasm import dumps_with_phases
+                dump3 = dumps_with_phases(selected)
+        if args.dump2:
+            from qiskit.qasm2 import QASM2ExportError
+            try:
+                dump2 = dumps_qasm2(selected)
+            except QASM2ExportError as exc:
+                raise SystemExit(f"{source}: --dump2 unavailable: {exc.message}.") from exc
+        if args.run:
+            run = run_circuit_and_capture(selected)
+
+        if args.json:
+            # Costs are the default content; other outputs are added under their own keys.
+            result = {}
+            if args.cost or not (args.show or args.dump or args.dump2 or args.run):
+                result.update(costs())
+            if diagram is not None:
+                result["diagram"] = diagram
+            if dump3 is not None:
+                result["qasm3"] = dump3
+            if dump2 is not None:
+                result["qasm2"] = dump2
+            if run is not None:
+                clbits, values = run
+                state = {
+                    "clbits": format_clbits(clbits) or None,
+                    "statevector": [
+                        {"basis": basis, "re": val.real, "im": val.imag}
+                        for basis, val in values
+                    ],
+                }
+                if result:
+                    result["run"] = state
+                else:
+                    result = state
+            if multiple:
+                result["file"] = filename
+                json_results.append(result)
+            else:
+                import json
+                print(json.dumps(result, indent=2))
+            return
+
+        need_blank = False
+
+        def section():
+            nonlocal need_blank
+            if need_blank:
+                print()
+            need_blank = True
+
+        if multiple:
+            if file_idx > 0:
+                print()
+            print(f"### {filename}")
+            need_blank = True
+        for text in (diagram, dump3, dump2):
+            if text is not None:
+                section()
+                print(text)
+        if do_cost:
+            section()
+            print_cost_data(costs())
+        if run is not None:
+            section()
+            clbits, values = run
+            clbit_str = format_clbits(clbits)
+            if clbit_str:
+                print(f"classical bits: {clbit_str}")
+            if values:
+                max_abs = max(abs(v) for _, v in values)
+                print_pretty_state(values, max_abs=max_abs)
+            else:
+                print("0")
 
     for file_idx, (filename, qasm3_code) in enumerate(inputs):
         if not qasm3_code.strip():
@@ -2515,11 +2871,6 @@ def main() -> None:
             except QASM3ParsingError as exc:
                 raise SystemExit(f"{source}: invalid OpenQASM 3: {exc}") from exc
             if needs_source_compilation(program):
-                if any((args.dump2, args.show, args.run)):
-                    raise SystemExit(
-                        f"{source}: Clifford+T compilation preserving classical computations "
-                        "supports --dump, --cost and --json; omit --show, --run and --dump2."
-                    )
                 try:
                     compiled, compiled_program = compile_clifford_t_source_with_ast(
                         qasm3_code, program=program,
@@ -2532,17 +2883,19 @@ def main() -> None:
                     )
                 except SourceCompilationError as exc:
                     raise SystemExit(f"{source}:{exc}") from exc
-                if multiple and not args.json:
-                    if file_idx > 0:
-                        print()
-                    print(f"### {filename}")
-                if args.dump:
-                    print(compiled, end="")
-                if args.json or ((args.cost or not args.dump) and not args.no_cost):
-                    from qasmviz_dynamic_costs import collect_dynamic_costs
-                    if args.dump and not args.json:
-                        print()
-                    _print_source_costs(collect_dynamic_costs(compiled_program), filename, args.json, json_results)
+                from qasmviz_dynamic_costs import collect_dynamic_costs
+                selected = unavailable = None
+                if circuit_wanted:
+                    # The compiled text is the result. Re-importing it gives Qiskit a circuit
+                    # to draw, export and simulate, like any other dynamic circuit.
+                    from qiskit.exceptions import QiskitError
+                    from qiskit_qasm3_import.exceptions import ConversionError
+                    try:
+                        selected = import_qasm3(compiled)
+                    except (ConversionError, QiskitError) as exc:
+                        unavailable = f"Qiskit cannot import the compiled program ({exc})."
+                emit(file_idx, filename, selected, qasm3=compiled, unavailable=unavailable,
+                     costs=lambda: collect_dynamic_costs(compiled_program))
                 continue
 
         if qasm3_code.lstrip().startswith("OPENQASM 2"):
@@ -2559,23 +2912,20 @@ def main() -> None:
                 prepare_import_indices(program)
             try:
                 qc = convert(program)
-            except ConversionError:
-                cost_only = (args.json or args.cost and not args.no_cost) and not any(
-                    (args.show, args.run, args.dump, args.dump2, _targets))
-                if not cost_only:
-                    raise
+            except ConversionError as exc:
+                # Costs, and the program text itself, do not need a Qiskit circuit.
+                source = filename or "stdin"
+                if _targets:
+                    raise SystemExit(f"{source}: cannot transpile: Qiskit cannot import this program ({exc}).") from exc
                 from qasmviz_source_costs import original_costs
                 costs = original_costs(program)
                 if costs is None:
-                    raise
+                    raise SystemExit(f"{source}: Qiskit cannot import this program ({exc}).") from exc
                 if args.width is not None and costs['width'] > args.width:
-                    raise SystemExit(f"{filename or 'stdin'}: circuit has {costs['width']} qubits, "
+                    raise SystemExit(f"{source}: circuit has {costs['width']} qubits, "
                                      f"which exceeds --width {args.width}.")
-                if multiple and not args.json:
-                    if file_idx:
-                        print()
-                    print(f"### {filename}")
-                _print_source_costs(costs, filename, args.json, json_results)
+                emit(file_idx, filename, None, qasm3=qasm3_code, costs=lambda: costs,
+                     unavailable=f"Qiskit cannot import this program ({exc}).")
                 continue
 
         qc = normalize_controlled_phases(qc)
@@ -2714,94 +3064,8 @@ def main() -> None:
         selected = restore_layout(selected, basis_gates=basis, target=physical_target,
                                   initially_zero=True)
 
-        # With multiple files, default to --cost rather than --show.
-        explicitly_selected_output = args.show or args.dump or args.dump2 or args.run or args.cost or args.json
-        do_show = args.show or (not explicitly_selected_output and not multiple)
-        do_dump = args.dump
-        do_dump2 = args.dump2
-        do_run = args.run
-        default_cost = do_show or (multiple and not explicitly_selected_output)
-        do_cost = (args.cost or (default_cost and (args.show or not args.run))) and not args.no_cost and not args.json
-        do_json = args.json
-
-        need_blank = False
-
-        if multiple and not do_json:
-            if file_idx > 0:
-                print()
-            print(f"### {filename}")
-            need_blank = True
-
-        if do_show:
-            if need_blank:
-                print()
-            diagram = str(selected.draw(fold=args.fold)).replace("|0>", "|0⟩")
-            if _cirq_qasm2 is not None or _pytket_qasm2 is not None:
-                for name in ("Phxz", "Syc", "Sqrt_iswap", "Gpi2", "Gpi", "Ms", "Zz", "Phasedx", "Zzphase", "Zzmax", "Xxphase", "Prx", "Rxx", "R(", "Tk2", "U3"):
-                    diagram = diagram.replace(name, name.lower())
-            print(diagram)
-            need_blank = True
-
-        if do_dump:
-            if need_blank:
-                print()
-            if args.clifford_t_ext is not None:
-                from qasmviz_clifford_qasm import dumps_clifford_t
-                print(dumps_clifford_t(selected))
-            else:
-                from qasmviz_clifford_qasm import dumps_with_phases
-                print(dumps_with_phases(selected))
-            need_blank = True
-
-        if do_dump2:
-            if need_blank:
-                print()
-            print(dumps_qasm2(selected))
-            need_blank = True
-
-        if do_cost:
-            if need_blank:
-                print()
-            print_costs(selected, **basis_kwargs)
-            need_blank = True
-
-        if do_json and not args.run:
-            result = collect_costs(selected, **basis_kwargs)
-            if multiple:
-                result["file"] = filename
-                json_results.append(result)
-            else:
-                import json
-                print(json.dumps(result, indent=2))
-
-        if do_run:
-            if do_json:
-                clbits, values = run_circuit_and_capture(selected)
-                result = {
-                    "clbits": format_clbits(clbits) or None,
-                    "statevector": [
-                        {"basis": basis, "re": val.real, "im": val.imag}
-                        for basis, val in values
-                    ],
-                }
-                if multiple:
-                    result["file"] = filename
-                    json_results.append(result)
-                else:
-                    import json
-                    print(json.dumps(result, indent=2))
-            else:
-                if need_blank:
-                    print()
-                clbits, values = run_circuit_and_capture(selected)
-                clbit_str = format_clbits(clbits)
-                if clbit_str:
-                    print(f"classical bits: {clbit_str}")
-                if values:
-                    max_abs = max(abs(v) for _, v in values)
-                    print_pretty_state(values, max_abs=max_abs)
-                else:
-                    print("0")
+        emit(file_idx, filename, selected, costs=lambda: collect_costs(selected, **basis_kwargs),
+             native_names=_cirq_qasm2 is not None or _pytket_qasm2 is not None)
 
     if json_results is not None:
         import json
