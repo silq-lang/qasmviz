@@ -1,0 +1,415 @@
+module syntax;
+
+import std.ascii : isAlpha, isDigit, isWhite;
+import std.format : format;
+
+struct Span {
+    size_t begin, end, line, column;
+}
+
+class Diagnostic : Exception {
+    this(Span span, string message) {
+        super(format!"%s:%s: %s"(span.line, span.column, message));
+    }
+}
+
+private enum Kind { eof, word, integer, decimal, quoted, symbol }
+private struct Token {
+    Kind kind;
+    string text;
+    Span span;
+}
+
+private struct Lexer {
+    string source;
+    size_t cursor, line = 1, column = 1;
+
+    char peek(size_t offset = 0) const {
+        return offset < source.length - cursor ? source[cursor + offset] : '\0';
+    }
+
+    void advance() {
+        if (source[cursor++] == '\n') {
+            ++line;
+            column = 1;
+        } else {
+            ++column;
+        }
+    }
+
+    Span location() const { return Span(cursor, cursor, line, column); }
+
+    Token next() {
+        while (cursor < source.length) {
+            if (peek.isWhite) {
+                advance();
+            } else if (peek == '/' && peek(1) == '/') {
+                while (cursor < source.length && peek != '\n') advance();
+            } else if (peek == '/' && peek(1) == '*') {
+                auto start = location;
+                advance();
+                advance();
+                while (cursor < source.length && !(peek == '*' && peek(1) == '/')) advance();
+                if (cursor == source.length) throw new Diagnostic(start, "unterminated block comment");
+                advance();
+                advance();
+            } else {
+                break;
+            }
+        }
+
+        auto span = location;
+        if (cursor == source.length) return Token(Kind.eof, "", span);
+        auto c = peek;
+        Kind kind;
+        if (c.isAlpha || c == '_' || c >= 0x80) {
+            kind = Kind.word;
+            do advance();
+            while (peek.isAlpha || peek.isDigit || peek == '_' || peek >= 0x80);
+        } else if (c.isDigit || (c == '.' && peek(1).isDigit)) {
+            kind = Kind.integer;
+            while (peek.isDigit || peek == '_') advance();
+            if (peek == '.') {
+                kind = Kind.decimal;
+                advance();
+                while (peek.isDigit || peek == '_') advance();
+            }
+            if (peek == 'e' || peek == 'E') {
+                kind = Kind.decimal;
+                advance();
+                if (peek == '+' || peek == '-') advance();
+                if (!peek.isDigit) throw new Diagnostic(span, "expected exponent digits");
+                while (peek.isDigit || peek == '_') advance();
+            }
+        } else if (c == '"') {
+            kind = Kind.quoted;
+            advance();
+            while (cursor < source.length && peek != '"' && peek != '\n') advance();
+            if (peek != '"') throw new Diagnostic(span, "unterminated string");
+            advance();
+        } else {
+            kind = Kind.symbol;
+            switch (c) {
+                case '(', ')', '[', ']', '{', '}', ',', ';', '@', '~', '+', '-', '*',
+                     '/', '%', '=', '!', '<', '>', '&', '|', '^':
+                    advance();
+                    if (((c == '=' || c == '!' || c == '<' || c == '>' || c == '+' ||
+                          c == '-' || c == '*' || c == '/' || c == '%' || c == '&' ||
+                          c == '|' || c == '^') && peek == '=') ||
+                        ((c == '&' || c == '|' || c == '<' || c == '>' || c == '*') && peek == c) ||
+                        (c == '-' && peek == '>')) advance();
+                    break;
+                default:
+                    throw new Diagnostic(span, format!"unexpected character %s"(c));
+            }
+        }
+        span.end = cursor;
+        return Token(kind, source[span.begin .. span.end], span);
+    }
+}
+
+enum Type { bit, bool_, int_, uint_, float_, angle, qubit }
+enum ExprKind { name, integer, decimal, boolean, unary, binary, cast_, index }
+class Expr {
+    ExprKind kind;
+    Span span;
+    string text;
+    Expr left, right;
+    Type castType;
+    Expr castWidth;
+    uint height;
+
+    this(ExprKind kind, Span span, string text, Expr left = null, Expr right = null) {
+        this.kind = kind;
+        this.span = span;
+        this.text = text;
+        this.left = left;
+        this.right = right;
+        const leftHeight = left is null ? 0 : left.height;
+        const rightHeight = right is null ? 0 : right.height;
+        height = 1 + (leftHeight > rightHeight ? leftHeight : rightHeight);
+        if (height > 256) throw new Diagnostic(span, "expression exceeds 256 levels");
+    }
+}
+
+struct Reference {
+    Span span;
+    string name;
+    Expr index;
+}
+
+enum Op { include, declare, assign, measure, reset, barrier, gate, if_, block }
+class Statement {
+    Op op;
+    Span span;
+    string name;
+    Type type;
+    Expr size, value;
+    bool constant, needsBraces;
+    Reference target;
+    Reference[] wires;
+    Expr[] arguments;
+    string modifier;
+    Statement[] body, alternative;
+
+    this(Op op, Span span) {
+        this.op = op;
+        this.span = span;
+    }
+}
+
+struct Program {
+    string source;
+    Statement[] statements;
+    size_t headerEnd;
+}
+
+Program parse(string source) {
+    Parser parser;
+    parser.lexer.source = source;
+    parser.next = parser.lexer.next();
+    return parser.program();
+}
+
+private struct Parser {
+    Lexer lexer;
+    Token next, previous;
+    uint nesting;
+
+    Token take() {
+        previous = next;
+        next = lexer.next();
+        return previous;
+    }
+
+    bool accept(string text) {
+        if (next.text != text) return false;
+        take();
+        return true;
+    }
+
+    Token require(string text) {
+        if (next.text != text) throw new Diagnostic(next.span, format!"expected '%s'"(text));
+        return take();
+    }
+
+    Token identifier() {
+        if (next.kind != Kind.word) throw new Diagnostic(next.span, "expected an identifier");
+        return take();
+    }
+
+    void enter() {
+        if (++nesting > 256) throw new Diagnostic(next.span, "syntax nesting exceeds 256 levels");
+    }
+
+    Program program() {
+        Program result;
+        result.source = lexer.source;
+        if (accept("OPENQASM")) {
+            if (next.text != "3.0" && next.text != "3")
+                throw new Diagnostic(next.span, "the native frontend accepts OPENQASM 3.0");
+            take();
+            result.headerEnd = require(";").span.end;
+        }
+        while (next.kind != Kind.eof) result.statements ~= statement();
+        if (!result.statements.length) throw new Diagnostic(next.span, "expected an OpenQASM statement");
+        return result;
+    }
+
+    static bool readType(string name, out Type type) {
+        switch (name) {
+            case "bit": type = Type.bit; return true;
+            case "bool": type = Type.bool_; return true;
+            case "int": type = Type.int_; return true;
+            case "uint": type = Type.uint_; return true;
+            case "float": type = Type.float_; return true;
+            case "angle": type = Type.angle; return true;
+            case "qubit": type = Type.qubit; return true;
+            default: return false;
+        }
+    }
+
+    Expr width() {
+        if (!accept("[")) return null;
+        auto size = expression();
+        require("]");
+        return size;
+    }
+
+    Reference reference() {
+        auto name = identifier();
+        auto index = width();
+        auto span = name.span;
+        span.end = previous.span.end;
+        return Reference(span, name.text, index);
+    }
+
+    Reference[] operands() {
+        Reference[] result = [reference()];
+        while (accept(",")) result ~= reference();
+        return result;
+    }
+
+    Statement[] block() {
+        require("{");
+        Statement[] result;
+        while (!accept("}")) {
+            if (next.kind == Kind.eof) throw new Diagnostic(next.span, "expected '}'");
+            result ~= statement();
+        }
+        return result;
+    }
+
+    Statement[] branch() {
+        if (next.text == "{") return block();
+        auto single = statement();
+        single.needsBraces = true;
+        return [single];
+    }
+
+    Statement statement() {
+        enter();
+        scope(exit) --nesting;
+        auto span = next.span;
+        Statement result;
+        Type type;
+        if (accept("include")) {
+            result = new Statement(Op.include, span);
+            if (next.kind != Kind.quoted) throw new Diagnostic(next.span, "expected an include path");
+            result.name = take().text;
+        } else if (accept("if")) {
+            result = new Statement(Op.if_, span);
+            require("(");
+            result.value = expression();
+            require(")");
+            result.body = branch();
+            if (accept("else")) result.alternative = branch();
+            result.span.end = previous.span.end;
+            return result;
+        } else if (next.text == "{") {
+            result = new Statement(Op.block, span);
+            result.body = block();
+            result.span.end = previous.span.end;
+            return result;
+        } else if (next.text == "const" || readType(next.text, type)) {
+            result = new Statement(Op.declare, span);
+            result.constant = accept("const");
+            auto keyword = identifier();
+            if (!readType(keyword.text, result.type))
+                throw new Diagnostic(keyword.span, "expected a scalar or register type");
+            result.size = width();
+            auto name = identifier();
+            result.name = name.text;
+            if (accept("=")) {
+                if (accept("measure")) result.wires = [reference()];
+                else result.value = expression();
+            }
+        } else if (accept("reset")) {
+            result = new Statement(Op.reset, span);
+            result.wires = [reference()];
+        } else if (accept("barrier")) {
+            result = new Statement(Op.barrier, span);
+            if (next.text != ";") result.wires = operands();
+        } else if (accept("measure")) {
+            result = new Statement(Op.measure, span);
+            result.wires = [reference()];
+            if (accept("->")) result.target = reference();
+        } else {
+            auto head = reference();
+            if (next.text == "=" || next.text == "+=" || next.text == "-=" ||
+                next.text == "*=" || next.text == "/=" || next.text == "%=" ||
+                next.text == "&=" || next.text == "|=" || next.text == "^=") {
+                auto op = take();
+                if (op.text == "=" && accept("measure")) {
+                    result = new Statement(Op.measure, span);
+                    result.wires = [reference()];
+                } else {
+                    result = new Statement(Op.assign, span);
+                    result.name = op.text;
+                    result.value = expression();
+                }
+                result.target = head;
+            } else {
+                result = new Statement(Op.gate, span);
+                if (head.index !is null) throw new Diagnostic(head.span, "expected a gate name");
+                if (accept("@")) {
+                    result.modifier = head.name;
+                    head = reference();
+                    if (head.index !is null) throw new Diagnostic(head.span, "expected a gate name");
+                }
+                result.name = head.name;
+                if (accept("(")) {
+                    if (next.text != ")") {
+                        do result.arguments ~= expression();
+                        while (accept(","));
+                    }
+                    require(")");
+                }
+                if (next.text != ";") result.wires = operands();
+            }
+        }
+        result.span.end = require(";").span.end;
+        return result;
+    }
+
+    Expr expression(int minimum = 1) {
+        enter();
+        scope(exit) --nesting;
+        auto token = take();
+        Expr left;
+        Type type;
+        if (token.text == "(") {
+            left = expression();
+            require(")");
+        } else if (token.text == "!" || token.text == "-" || token.text == "~") {
+            left = new Expr(ExprKind.unary, token.span, token.text, expression(11));
+        } else if (token.kind == Kind.integer || token.kind == Kind.decimal) {
+            left = new Expr(token.kind == Kind.integer ? ExprKind.integer : ExprKind.decimal,
+                            token.span, token.text);
+        } else if (token.text == "true" || token.text == "false") {
+            left = new Expr(ExprKind.boolean, token.span, token.text);
+        } else if (token.kind == Kind.word && readType(token.text, type)) {
+            auto size = width();
+            require("(");
+            left = new Expr(ExprKind.cast_, token.span, token.text, expression());
+            left.castType = type;
+            left.castWidth = size;
+            if (size !is null && size.height >= left.height) left.height = size.height + 1;
+            if (left.height > 256) throw new Diagnostic(token.span, "expression exceeds 256 levels");
+            require(")");
+        } else if (token.kind == Kind.word) {
+            left = new Expr(ExprKind.name, token.span, token.text);
+            auto index = width();
+            if (index !is null) left = new Expr(ExprKind.index, token.span, token.text, left, index);
+        } else {
+            throw new Diagnostic(token.span, "expected a classical expression");
+        }
+        left.span = token.span;
+        left.span.end = previous.span.end;
+        while (true) {
+            auto power = precedence(next.text);
+            if (power < minimum) return left;
+            auto op = take();
+            auto span = left.span;
+            auto right = expression(power + 1);
+            span.end = previous.span.end;
+            left = new Expr(ExprKind.binary, span, op.text, left, right);
+        }
+    }
+
+    static int precedence(string op) {
+        switch (op) {
+            case "||": return 1;
+            case "&&": return 2;
+            case "|": return 3;
+            case "^": return 4;
+            case "&": return 5;
+            case "==", "!=": return 6;
+            case "<", "<=", ">", ">=": return 7;
+            case "<<", ">>": return 8;
+            case "+", "-": return 9;
+            case "*", "/", "%": return 10;
+            default: return 0;
+        }
+    }
+}

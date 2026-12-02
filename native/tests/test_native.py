@@ -1,0 +1,94 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+
+BINARY = str(Path(sys.argv.pop(1)).resolve())
+ROOT = Path(__file__).resolve().parents[2]
+HEADER = 'OPENQASM 3.0;\ninclude "stdgates.inc";\n'
+
+
+def cli(source, *args, check=True):
+    return subprocess.run([BINARY, *args], input=source, text=True, capture_output=True, check=check)
+
+
+class NativeTests(unittest.TestCase):
+    def test_integer_feedback_is_preserved_while_quantum_ops_are_lowered(self):
+        source = (ROOT / 'tests/conformance/classical-dataflow.qasm').read_text()
+        out = json.loads(cli(source, '--clifford-t', '--json', '--dump', '--cost').stdout)
+        for statement in ('int[64] v1;', 'm1 = measure q[0];', 'v1 = v0;', 'if (2 < v1)'):
+            self.assertIn(statement, out['qasm3'])
+        self.assertEqual(out['measurements'], {'lower': 1, 'upper': 2})
+        self.assertEqual(out['resets'], {'lower': 1, 'upper': 2})
+        self.assertEqual(set(out['gate-counts']), {'h', 's'})
+        self.assertEqual(out['t-count'], {'lower': 0, 'upper': 0})
+        self.assertEqual(json.loads(cli(out['qasm3'], '--json').stdout)['gate-count'], out['gate-count'])
+
+    def test_exact_expectations_follow_classical_state_across_nested_branches(self):
+        source = (ROOT / 'tests/conformance/classical-dataflow.qasm').read_text()
+        costs = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(costs['expected-counts']['gate-count'], {'numerator': 5, 'denominator': 2})
+        self.assertEqual(costs['expected-depths']['depth'], {'numerator': 11, 'denominator': 2})
+        self.assertIn('expected 5 + 1/2, initially zero', cli(source, '--cost').stdout)
+
+    def test_quantum_states_outside_the_exact_model_keep_the_bounds(self):
+        source = HEADER + 'qubit q; bit b; h q; t q; h q; b=measure q; if(b) t q;'
+        report = json.loads(cli(source, '--clifford-t', '--json').stdout)
+        self.assertNotIn('expected-counts', report)
+        self.assertEqual(report['t-count'], {'lower': 1, 'upper': 2})
+
+    def test_single_statement_branches_keep_the_entire_decomposition(self):
+        src = HEADER + 'qubit q; bit b; if (b) x q; else id q;'
+        lowered = cli(src, '--clifford-t', '--dump').stdout
+        self.assertIn('if (b) {\nh q;\ns q;\ns q;\nh q;\n} else {\n}', lowered)
+        self.assertEqual(json.loads(cli(lowered, '--json').stdout)['gate-count'], {'lower': 0, 'upper': 4})
+
+    def test_controlled_global_phase_keeps_its_scalar_phase(self):
+        src = HEADER + 'qubit q; negctrl @ gphase(pi/4) q;'
+        lowered = cli(src, '--clifford-t', '--dump').stdout
+        self.assertIn('gphase(pi / 4);', lowered)
+        self.assertIn('tdg q;', lowered)
+
+    def test_live_bit_selects_the_gate_angle_and_wire(self):
+        src = HEADER + 'qubit[2] q; bit b; rx(pi/4+int(b)*pi/4) q[int(b)];'
+        lowered = cli(src, '--clifford-t', '--dump').stdout
+        on, off = lowered.split('if (b) {')[1].split('else')
+        self.assertIn('s q[1];', on)
+        self.assertIn('t q[0];', off)
+        self.assertNotIn('q[0]', on)
+        self.assertNotIn('q[1]', off)
+
+    def test_runtime_controls_use_the_current_bit_and_preserve_operand_order(self):
+        source = (ROOT / 'tests/conformance/runtime-angle-and-address.qasm').read_text()
+        lowered = cli(source, '--clifford-t', '--dump').stdout
+        self.assertIn('if (direction) {\ncx q[1], q[0];\n} else {\ncx q[0], q[1];\n}', lowered)
+        self.assertIn('if (result) {\nt q[2];', lowered)
+
+    def test_raw_cost_checks_broadcasts_without_expanding_the_register(self):
+        source = HEADER + 'qubit[10000000] q; t q;'
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['t-count'], {'lower': 10000000, 'upper': 10000000})
+
+    def test_unsupported_synthesis_and_malformed_inputs_have_locations(self):
+        for body, message in [
+            ('qubit q; rz(pi/7) q;', 'approximate synthesis'),
+            ('qubit q; rz(0.7853981633974484) q;', 'approximate synthesis'),
+            ('qubit[2] q; cx q[0],q[0];', 'overlapping'),
+            ('qubit[2] q; cx q,q[1];', 'overlapping'),
+            ('qubit[2] q; x q[2];', 'out of range'),
+            ('qubit[2] q; bit b; cx q[int(b)],q[0];', 'overlapping'),
+            ('qubit q; if (b) h q;', 'undeclared'),
+            ('qubit q; bit[2] b; b=measure q;', 'same width'),
+            ('qubit q; if (true) { h q;', "expected '}'"),
+        ]:
+            with self.subTest(body=body):
+                reply = cli(HEADER + body, '--clifford-t', '--dump', check=False)
+                self.assertEqual(reply.returncode, 2)
+                self.assertRegex(reply.stderr, r'^stdin:\d+:\d+:')
+                self.assertIn(message, reply.stderr)
+                self.assertEqual(reply.stdout, '')
+
+
+if __name__ == '__main__':
+    unittest.main()
