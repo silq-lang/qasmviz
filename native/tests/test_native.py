@@ -1399,6 +1399,13 @@ if (spectator) { t q[2]; }
         self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
         self.assertNotIn('expected-depths', result)
 
+    def test_subroutine_loop_exits_cannot_escape_into_a_callers_loop(self):
+        source = HEADER + 'def f() { %s; } qubit q; for int i in [0:1] { f(); x q; }'
+        for control in ('break', 'continue'):
+            with self.subTest(control=control):
+                reply = cli(source % control, '--run', check=False)
+                self.assertIn('enclosing loop in the same subroutine', reply.stderr)
+
     def test_unbounded_classical_execution_stops_with_a_diagnostic(self):
         source = HEADER + 'qubit q; while(true){t q;}'
         out = cli(source, '--run', check=False)

@@ -551,8 +551,20 @@ private class Expander {
             names[formal.name] = true;
         }
         if (stmt.op == Op.gateDef) validateGateBody(stmt.body);
-        else if (stmt.returnsValue && !alwaysReturns(stmt.body)) {
-            throw new Diagnostic(stmt.span, "a value-returning subroutine needs a return on every path");
+        else {
+            validateLoopScope(stmt.body);
+            if (stmt.returnsValue && !alwaysReturns(stmt.body))
+                throw new Diagnostic(stmt.span, "a value-returning subroutine needs a return on every path");
+        }
+    }
+
+    static void validateLoopScope(Statement[] body, bool inLoop = false) {
+        foreach (stmt; body) {
+            if (!inLoop && (stmt.op == Op.break_ || stmt.op == Op.continue_))
+                throw new Diagnostic(stmt.span, "loop control requires an enclosing loop in the same subroutine");
+            validateLoopScope(stmt.body, inLoop || stmt.op == Op.for_ || stmt.op == Op.while_);
+            validateLoopScope(stmt.alternative, inLoop);
+            foreach (arm; stmt.cases) validateLoopScope(arm.body, inLoop);
         }
     }
 
