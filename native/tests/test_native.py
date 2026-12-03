@@ -430,6 +430,27 @@ x a[0]; m=measure a[0]; if(m){cx a[0],b; reset a[0];}"""
         self.assertEqual([entry['basis'] for entry in out['run']['statevector']], ['0'*16 + '1' + '0'*139])
         self.assertIn('FakeFez has 156 qubits', cli(HEADER + 'qubit[157] q;', '--fez', check=False).stderr)
 
+    def test_physical_labels_are_preserved_and_simulated_by_address(self):
+        source = HEADER + """bit m; x $8; m = measure $8;
+if (m) { cx $8,$2; }"""
+        report = json.loads(cli(source, '--clifford-t', '--show', '--dump', '--cost', '--run', '--json').stdout)
+        self.assertEqual(report['width'], 9)
+        self.assertIn('$8:', report['diagram'])
+        self.assertIn('cx $8, $2;', report['qasm3'])
+        self.assertEqual(report['run']['statevector'][0]['basis'], '001000001')
+        bad = cli(HEADER + 'let alias = $1;', check=False)
+        self.assertIn('physical qubit cannot be aliased', bad.stderr)
+
+        mixed = cli(HEADER + 'qubit q; x $3; cx $3,q;', '--run', '--json')
+        self.assertEqual(json.loads(mixed.stdout)['statevector'][0]['basis'], '00011')
+
+        if 'FakeFez routing: available' in cli('', '--help').stdout:
+            selected = json.loads(cli(source, '--fez', '--dump', '--run', '--cost', '--json').stdout)
+            self.assertEqual(selected['width'], 156)
+            self.assertIn('measure $8', selected['qasm3'])
+            self.assertNotIn('qubit[', selected['qasm3'])
+            self.assertEqual(selected['run']['statevector'][0]['basis'], '001000001' + '0'*147)
+
     def test_native_simulation_runs_the_measurement_based_subroutine_fixture(self):
         source = (ROOT / 'tests/circuits/mbu-subroutines.qasm').read_text()
         for flags in ([], ['--clifford-t']):

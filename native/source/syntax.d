@@ -13,7 +13,7 @@ class Diagnostic : Exception {
     }
 }
 
-private enum Kind { eof, word, integer, decimal, quoted, symbol }
+private enum Kind { eof, word, integer, decimal, quoted, symbol, physical }
 private struct Token {
     Kind kind;
     string text;
@@ -62,7 +62,12 @@ private struct Lexer {
         if (cursor == source.length) return Token(Kind.eof, "", span);
         auto c = peek;
         Kind kind;
-        if (c.isAlpha || c == '_' || c >= 0x80) {
+        if (c == '$') {
+            kind = Kind.physical;
+            advance();
+            if (!peek.isDigit) throw new Diagnostic(span, "expected a physical qubit number");
+            while (peek.isDigit) advance();
+        } else if (c.isAlpha || c == '_' || c >= 0x80) {
             kind = Kind.word;
             do advance();
             while (peek.isAlpha || peek.isDigit || peek == '_' || peek >= 0x80);
@@ -150,6 +155,8 @@ struct Reference {
     string name;
     Expr index;
 }
+
+bool isPhysical(string name) { return name.length && name[0] == '$'; }
 
 struct Formal {
     Type type;
@@ -338,8 +345,10 @@ private struct Parser {
     }
 
     Reference reference() {
-        auto name = identifier();
+        auto name = next.kind == Kind.physical ? take() : identifier();
         auto index = subscripts();
+        if (index !is null && name.kind == Kind.physical)
+            throw new Diagnostic(name.span, "a physical qubit cannot be indexed");
         auto span = name.span;
         span.end = previous.span.end;
         return Reference(span, name.text, index);
@@ -661,7 +670,7 @@ private struct Parser {
             require("(");
             left.timingBody = block();
             require(")");
-        } else if (token.kind == Kind.word) {
+        } else if (token.kind == Kind.word || token.kind == Kind.physical) {
             if (next.text == "(") {
                 left = new Expr(ExprKind.call, token.span, token.text);
                 left.arguments = arguments();

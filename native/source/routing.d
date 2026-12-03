@@ -22,7 +22,7 @@ final class FezLayout {
 
     static ulong edge(size_t a, size_t b) { return (cast(ulong) a << 32) | b; }
 
-    this(size_t logicalWidth, string ancillas) {
+    this(size_t logicalWidth, string ancillas, bool physical = false) {
         version (FakeFez) {
             auto config = parseJSON(configuration);
             auto size = cast(size_t) config["n_qubits"].integer;
@@ -36,7 +36,8 @@ final class FezLayout {
                 couplings[edge(a, b)] = true;
             }
             foreach (i; 0 .. size) {
-                auto name = i < logicalWidth ? "" : format!"%s[%s]"(ancillas, i - logicalWidth);
+                auto name = physical ? format!"$%s"(i) : i < logicalWidth ? "" :
+                    format!"%s[%s]"(ancillas, i - logicalWidth);
                 wires ~= Wire(i, name);
             }
         } else {

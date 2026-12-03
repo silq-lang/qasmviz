@@ -77,7 +77,7 @@ private class Expander {
         this.limit = limit;
         while (program.source.canFind(prefix)) prefix ~= "_";
         source = appender!string();
-        if (maxWidth) setSpareWidth(maxWidth);
+        if (maxWidth && !program.source.canFind('$')) setSpareWidth(maxWidth);
     }
 
     void setSpareWidth(size_t maxWidth) {
@@ -110,7 +110,7 @@ private class Expander {
     string ancilla(size_t index) const { return format!"%s[%s]"(ancillaName, index); }
 
     bool reserveAncillas(size_t count) {
-        if (remainingRegisters || count > spareWidth) return false;
+        if (!ancillaInsert || remainingRegisters || count > spareWidth) return false;
         if (count > usedAncillas) usedAncillas = count;
         return true;
     }
@@ -379,6 +379,8 @@ private class Expander {
             foreach (item; stmt.body) {
                 if (item.op != Op.gate && item.op != Op.barrier)
                     throw new Diagnostic(item.span, "a gate definition needs a unitary body");
+                foreach (wire; item.wires)
+                    if (wire.name.isPhysical) throw new Diagnostic(wire.span, "a gate definition cannot use a physical qubit");
             }
         } else if (stmt.returnsValue && !alwaysReturns(stmt.body)) {
             throw new Diagnostic(stmt.span, "a value-returning subroutine needs a return on every path");
@@ -776,7 +778,8 @@ private class Expander {
         bool[string] seen;
         foreach (operand; operands) {
             auto declared = names.get(operand.name, Name.init);
-            if (declared.type != Type.qubit) throw new Diagnostic(operand.span, "expected a quantum operand");
+            if (declared.type != Type.qubit && !operand.name.isPhysical)
+                throw new Diagnostic(operand.span, "expected a quantum operand");
             auto text = refText(operand, names);
             if (text in seen) throw new Diagnostic(operand.span, "overlapping gate operands");
             seen[text] = true;
@@ -848,7 +851,8 @@ private class Expander {
                 auto index = argument.kind == ExprKind.index ? argument.right : null;
                 auto operand = Reference(argument.span, argument.text, index);
                 auto vector = vectorOperand(operand, names);
-                if (actual.type != Type.qubit || !isStable(index, names) || (formal.width !is null) != vector)
+                if ((actual.type != Type.qubit && !argument.text.isPhysical) || !isStable(index, names) ||
+                    (formal.width !is null) != vector)
                     throw new Diagnostic(argument.span, "quantum argument must have the requested shape and a stable index");
                 auto selection = selected(argument.text, index, argument.span, names);
                 if (selection in actualWires) throw new Diagnostic(argument.span, "overlapping subroutine arguments");

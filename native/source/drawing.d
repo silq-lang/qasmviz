@@ -12,14 +12,16 @@ final class DrawingUnavailable : Exception {
 
 final class Drawing {
     private size_t width;
+    private size_t physicalWidth;
     private long folding;
     private string[][] rows;
     private size_t segmentLength, emitted;
     private typeof(appender!string()) text;
 
-    this(size_t width, long folding) {
+    this(size_t width, long folding, size_t physicalWidth = 0) {
         if (width > 4096) throw new DrawingUnavailable("diagram exceeds 4096 wires");
         this.width = width;
+        this.physicalWidth = physicalWidth;
         this.folding = folding;
         rows.length = max(1, width);
         text = appender!string();
@@ -73,7 +75,7 @@ final class Drawing {
     private void flush() {
         if (text.data.length) text.put("\n");
         foreach (i, ref row; rows) {
-            if (width) text.put(format!"q_%s: "(i));
+            if (width) text.put(i < physicalWidth ? format!"$%s: "(i) : format!"q_%s: "(i));
             foreach (part; row) text.put(part);
             text.put("\n");
             row.length = 0;

@@ -181,6 +181,8 @@ private class Frontend {
     CliffordBasis canonical;
     size_t emitted, variants, loopDepth, executed, readySlots, scheduleWork;
     size_t logicalWidth;
+    size_t physicalWidth;
+    Binding[string] physicalBindings;
     size_t lastQubitDeclaration;
     string fezDeclarations;
     bool cliffordT() const { return options.cliffordT; }
@@ -206,16 +208,40 @@ private class Frontend {
         this.options = options;
         if (options.cliffordT) approximation = new Approximation(options.epsilon);
         scopes.length = 1;
+        if (program.source.canFind('$')) collectPhysical(program.statements);
+    }
+
+    void collectPhysical(Statement[] statements) {
+        foreach (stmt; statements) {
+            foreach (operand; stmt.wires) {
+                auto name = operand.name;
+                if (!name.isPhysical || name in physicalBindings) continue;
+                size_t address;
+                try { address = to!size_t(name[1 .. $]); }
+                catch (Exception) { throw new Diagnostic(operand.span, "invalid physical qubit address"); }
+                if (address >= int.max) throw new Diagnostic(operand.span, "physical qubit address is out of range");
+                auto binding = new Binding;
+                binding.type = Type.qubit;
+                binding.name = format!"$%s"(address);
+                binding.first = address;
+                physicalBindings[name] = binding;
+                physicalWidth = max(physicalWidth, address + 1);
+            }
+            collectPhysical(stmt.body);
+            collectPhysical(stmt.alternative);
+            foreach (arm; stmt.cases) collectPhysical(arm.body);
+        }
     }
 
     Result run(bool optimizedSource = false) {
         if (options.hardware.isFez) prepareFez();
+        result.width = physicalWidth;
         block(program.statements, result.counts);
         foreach (name; options.inputs.keys)
             if (name !in declaredInputs) throw new Exception("--input refers to undeclared input " ~ name);
         if (options.maxWidth && result.width > options.maxWidth)
             throw new Exception(format!"circuit uses %s qubits, exceeding --width %s"(result.width, options.maxWidth));
-        if (!options.noCancelSwaps) {
+        if (!options.noCancelSwaps && !physicalWidth) {
             auto optimized = cancelSwaps();
             if (optimized.length) {
                 auto next = options;
@@ -345,6 +371,13 @@ private class Frontend {
     }
 
     void prepareFez() {
+        if (physicalWidth) {
+            foreach (stmt; program.statements)
+                if (stmt.op == Op.declare && stmt.type == Type.qubit)
+                    throw new Diagnostic(stmt.span, "--fez needs either virtual or physical qubits in a circuit");
+            options.hardware.layout = new FezLayout(physicalWidth, "", true);
+            return;
+        }
         Statement[] registers;
         foreach (stmt; program.statements) {
             if (stmt.op != Op.declare || !(stmt.type == Type.qubit || stmt.constant)) continue;
@@ -425,6 +458,7 @@ private class Frontend {
     }
 
     Binding requireBinding(Reference ref_) {
+        if (auto binding = ref_.name in physicalBindings) return *binding;
         auto binding = lookup(ref_.name);
         if (binding is null) throw new Diagnostic(ref_.span, format!"undeclared identifier '%s'"(ref_.name));
         return binding;
@@ -973,6 +1007,7 @@ private class Frontend {
         binding.array = stmt.wires.length > 1;
         bool[size_t] already;
         foreach (operand; stmt.wires) {
+            if (operand.name.isPhysical) throw new Diagnostic(operand.span, "a physical qubit cannot be aliased");
             auto size = operandSize(operand, Type.qubit);
             auto underlying = requireBinding(operand);
             binding.array |= operand.index is null ? underlying.array : slice(operand.index);
@@ -2539,7 +2574,8 @@ private class Frontend {
     }
 
     string draw() {
-        auto diagram = new Drawing(result.width, options.folding);
+        auto addressed = physicalWidth && options.hardware.isFez ? result.width : physicalWidth;
+        auto diagram = new Drawing(result.width, options.folding, addressed);
         size_t labels;
         auto statics = new Shot();
 
