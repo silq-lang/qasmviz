@@ -100,6 +100,8 @@ private class Binding {
 
 private class Shot {
     ExactVector exact;
+    Quadratic weight;
+    Rational[string] retryCosts;
     Statevector simulation;
     Clock clock;
     Flow flow;
@@ -107,9 +109,13 @@ private class Shot {
     BigInt[Binding] knownBits;
     ulong[string] counts;
 
+    this() { weight = Quadratic(1); }
+
     Shot fork() {
         auto result = new Shot();
         result.flow = flow;
+        result.weight = weight;
+        result.retryCosts = retryCosts.dup;
         result.values = values.dup;
         result.knownBits = knownBits.dup;
         result.clock = clock.copy();
@@ -1119,13 +1125,17 @@ private class Frontend {
             Rational sumWeight = Rational(0), sumRoot = Rational(0);
             Quadratic[string] sums;
             foreach (shot; paths) {
-                auto probability = shot.exact.probability();
+                auto probability = shot.exact.probability() * shot.weight;
                 sumWeight = sumWeight + probability.rational;
                 sumRoot = sumRoot + probability.root;
-                foreach (i, depth; shot.clock.peak()) {
-                    auto key = "depth:" ~ depthNames[i];
-                    sums[key] = sums.get(key, Quadratic(0)) + probability * Rational(cast(long) depth);
+                if (result.width != 1) {
+                    foreach (i, depth; shot.clock.peak()) {
+                        auto key = "depth:" ~ depthNames[i];
+                        sums[key] = sums.get(key, Quadratic(0)) + probability * Rational(cast(long) depth);
+                    }
                 }
+                foreach (name, amount; shot.retryCosts)
+                    sums[name] = sums.get(name, Quadratic(0)) + probability * amount;
                 foreach (name, amount; shot.counts) {
                     auto previous = sums.get(name, Quadratic(0));
                     if (amount > long.max) throw new AnalysisUnavailable();
@@ -1153,6 +1163,13 @@ private class Frontend {
             if (!exact) expected["reason"] = JSONValue("irrational or out-of-range expectations");
             result.expectations = expected;
 
+            if (result.width == 1) {
+                sums["depth:depth"] = sums.get("gate-count", Quadratic(0)) +
+                                      sums.get("measurements", Quadratic(0)) +
+                                      sums.get("resets", Quadratic(0));
+                sums["depth:t-depth"] = sums.get("t-count", Quadratic(0));
+                sums["depth:2q-depth"] = Quadratic(0);
+            }
             foreach (i, name; depthNames) {
                 auto interval = name in result.depthBounds;
                 if (interval !is null && !interval.unknownUpper && interval.lower == interval.upper) continue;
@@ -1240,7 +1257,55 @@ private class Frontend {
         return paths;
     }
 
+    bool singleWireRetry(Statement stmt, Shot shot) {
+        if (result.width != 1 || stmt.body.length < 2 || stmt.body[0].op != Op.reset) return false;
+        auto readout = stmt.body[$-1];
+        if (readout.op != Op.measure || readout.target.index !is null) return false;
+        auto target = destinations.get(readout, null);
+        if (target is null || target.type != Type.bit || target.size != 1) return false;
+        foreach (operation; stmt.body[1 .. $-1])
+            if (operation.op != Op.gate && operation.op != Op.barrier) return false;
+
+        bool readsOnlyGuard(Expr expression) {
+            if (expression is null) return true;
+            if (expression.kind == ExprKind.name) return reads.get(expression, null) is target;
+            if (expression.kind == ExprKind.call || expression.kind == ExprKind.index) return false;
+            return readsOnlyGuard(expression.left) && readsOnlyGuard(expression.right);
+        }
+        if (!readsOnlyGuard(stmt.value)) return false;
+        auto entry = known(stmt.value, shot);
+        if (entry is null) return false;
+        if (entry.value.isZero()) return true;
+
+        auto attempt = new Shot();
+        attempt.exact = shot.exact.independent();
+        attempt.values = shot.values.dup;
+        attempt.knownBits = shot.knownBits.dup;
+        foreach (trial; execute(stmt.body, [attempt])) {
+            auto keepGoing = known(stmt.value, trial);
+            if (keepGoing is null) throw new AnalysisUnavailable();
+            if (!keepGoing.value.isZero()) continue;
+            auto success = trial.exact.probability();
+            if (!success.root.isZero() || success.rational.isZero()) throw new AnalysisUnavailable();
+            // Each attempt begins with a reset. Repeated failures leave the
+            // same entry conditions, and the terminating state's distribution
+            // is that of a single trial conditioned on success.
+            shot.weight = shot.weight * shot.exact.probability() * (Rational(1) / success.rational);
+            shot.exact = trial.exact;
+            shot.values[target] = trial.values[target];
+            shot.knownBits[target] = trial.knownBits[target];
+            foreach (metric, amount; trial.counts) {
+                auto earlier = shot.retryCosts.get(metric, Rational(0));
+                shot.retryCosts[metric] = earlier + Rational(cast(long) amount) / success.rational;
+            }
+            return true;
+        }
+        throw new AnalysisUnavailable();
+    }
+
     Shot[] executeLoop(Statement stmt, Shot initial) {
+        if (stmt.op == Op.while_ && initial.exact !is null && singleWireRetry(stmt, initial))
+            return [initial];
         Domain space;
         if (stmt.op == Op.for_) {
             space = domain(stmt, initial);

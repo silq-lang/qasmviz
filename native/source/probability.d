@@ -25,6 +25,13 @@ struct Quadratic {
         return result;
     }
 
+    Quadratic opBinary(string op : "*")(Quadratic other) const {
+        auto result = Quadratic(0);
+        result.rational = rational * other.rational + Rational(2) * (root * other.root);
+        result.root = rational * other.root + root * other.rational;
+        return result;
+    }
+
     Quadratic opBinary(string op : "*")(Rational factor) const {
         auto result = Quadratic(0);
         result.rational = rational * factor;
@@ -119,6 +126,10 @@ final class ExactVector {
         this.budget = budget;
         this.power = power;
         this.amplitudes = amplitudes;
+    }
+
+    ExactVector independent() {
+        return new ExactVector(budget);
     }
 
     void gate(string name, size_t[] wires) {

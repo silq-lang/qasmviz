@@ -225,6 +225,16 @@ n=int(b)+1; if(n==2){t q[1];}"""
         self.assertEqual(report['depth'], 3)
         self.assertEqual(report['2q-depth'], 0)
 
+    def test_retry_has_a_finite_mean_and_preserves_the_success_state(self):
+        source = HEADER + """qubit q; bit ready=false; bit seen;
+while(!ready){reset q; h q; ready=measure q;}
+seen=measure q; if(seen){t q;}"""
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['measurements']['upper'], None)
+        self.assertEqual(report['expected-counts']['measurements'], {'numerator': 3, 'denominator': 1})
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
+        self.assertEqual(report['expected-depths']['depth'], {'numerator': 8, 'denominator': 1})
+
     def test_unsupported_synthesis_and_malformed_inputs_have_locations(self):
         for body, message in [
             ('qubit q; float a; rz(a) q;', 'finite loop domain or one scalar bit'),
