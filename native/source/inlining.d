@@ -84,6 +84,7 @@ private class Expander {
     string expr(Expr expression, Name[string] names) {
         if (expression is null) return "";
         final switch (expression.kind) {
+            case ExprKind.bits: return format!"\"%s\""(expression.text);
             case ExprKind.integer, ExprKind.decimal, ExprKind.boolean:
                 return expression.text;
             case ExprKind.name:

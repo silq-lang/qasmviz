@@ -6,6 +6,7 @@ import exact : ArithmeticLimit, Rational;
 import inlining : expandDefinitions;
 import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, signature;
 import syntax;
+import simulation : Statevector;
 import singlewire : AnalysisUnavailable, State, apply, outcomes;
 import std.algorithm : canFind, max, min, sort;
 import std.array : appender, join, replace;
@@ -29,6 +30,7 @@ struct Result {
     string qasm;
     size_t width, clbits;
     bool dynamic;
+    JSONValue run;
     Bound[string] counts;
     JSONValue[string] expectations, expectedDepths;
     Bound[string] depthBounds;
@@ -69,6 +71,7 @@ private struct Number {
     bool fractional; // Decimal division, even when its current value is integral.
     bool unsignedInt;
     size_t integerWidth;
+    double floating;
 }
 
 private struct Domain {
@@ -97,6 +100,7 @@ private class Binding {
 private class Shot {
     Rational probability = void;
     State state;
+    Statevector simulation;
     Flow flow;
     Number*[Binding] values;
     ulong[string] counts;
@@ -125,7 +129,7 @@ private struct Edit {
 }
 
 struct Options {
-    bool cliffordT;
+    bool cliffordT, simulate;
     CliffordBasis basis;
     size_t maxLoopVariants = 256;
     size_t maxInlineStatements = 10_000;
@@ -154,6 +158,8 @@ private class Frontend {
     Result result;
     Binding[Expr] reads;
     Binding[Statement] destinations;
+    Binding[size_t] operands;
+    Binding[] bitRegisters;
     TraceGate[Statement] traceGates;
     size_t forks;
 
@@ -169,6 +175,7 @@ private class Frontend {
         if (options.maxWidth && result.width > options.maxWidth)
             throw new Exception(format!"circuit uses %s qubits, exceeding --width %s"(result.width, options.maxWidth));
         if (result.width == 1) analyzeSingleWire();
+        if (options.simulate) result.run = simulate();
         auto buffer = appender!string;
         if (!program.headerEnd) buffer.put("OPENQASM 3.0;\n");
         size_t cursor;
@@ -235,6 +242,14 @@ private class Frontend {
                 auto digits = e.text.replace("_", "");
                 if (digits.length > 256) throw new Diagnostic(e.span, "constant integer exceeds 256 digits");
                 return new Number(Rational(BigInt(digits), BigInt(1)));
+            case ExprKind.bits:
+                if (!e.text.length || e.text.length > 4096) throw new Diagnostic(e.span, "invalid bit string width");
+                BigInt value = BigInt(0);
+                foreach (bit; e.text) {
+                    if (bit != '0' && bit != '1') throw new Diagnostic(e.span, "expected a bit string");
+                    value = (value << 1) + cast(int)(bit == '1');
+                }
+                return new Number(Rational(value, BigInt(1)), false, false, true, e.text.length);
             case ExprKind.boolean:
                 return new Number(Rational(e.text == "true" ? 1 : 0));
             case ExprKind.decimal:
@@ -252,12 +267,27 @@ private class Frontend {
                 return new Number(Rational(k) / Rational(4), true, true);
             case ExprKind.name:
                 auto binding = shot is null ? lookup(e.text) : reads.get(e, null);
-                if (binding !is null)
-                    return shot is null || (binding.immutableValue && !binding.iterator) ? binding.value : shot.values.get(binding, null);
+                if (binding !is null) {
+                    auto value = shot is null || (binding.immutableValue && !binding.iterator) ?
+                        binding.value : shot.values.get(binding, null);
+                    return value !is null && isFinite(value.floating) ? null : value;
+                }
                 if (e.text == "pi" || e.text == "π") return new Number(Rational(1), true, true);
                 if (e.text == "tau" || e.text == "τ") return new Number(Rational(2), true, true);
                 return null;
-            case ExprKind.index, ExprKind.call:
+            case ExprKind.index:
+                auto whole = known(e.left, shot);
+                auto at = known(e.right, shot);
+                if (whole is null || at is null || at.inPi || at.fractional || !at.value.isInteger()) return null;
+                auto binding = shot is null ? lookup(e.text) : reads.get(e.left, null);
+                if (binding is null) return null;
+                auto width = binding.array ? binding.size : binding.valueWidth;
+                if (!width || width > 4096) return null;
+                auto value = at.value.numerator;
+                if (value < 0) value += width;
+                if (value < 0 || value >= width) throw new Diagnostic(e.span, "classical index out of range");
+                return new Number(Rational(((whole.value.numerator >> value.toLong()) & 1) == 1));
+            case ExprKind.call:
                 return null;
             case ExprKind.unary:
                 auto a = known(e.left, shot);
@@ -292,42 +322,82 @@ private class Frontend {
                 if (e.text == "||" && !a.value.isZero()) return new Number(Rational(1));
                 auto b = known(e.right, shot);
                 if (b is null) return null;
-                auto sameUnit = a.inPi == b.inPi || a.value.isZero() || b.value.isZero();
-                auto pi = (a.inPi && !a.value.isZero()) || (b.inPi && !b.value.isZero());
-                auto fractional = a.fractional || b.fractional;
-                if (a.unsignedInt != b.unsignedInt &&
-                        (a.value.numerator < 0 || b.value.numerator < 0)) return null;
-                const sized = a.integerWidth || b.integerWidth;
-                bool test;
-                switch (e.text) {
-                    case "+": return sameUnit && (!sized || fractional) ? new Number(a.value + b.value, pi, fractional) : null;
-                    case "-": return sameUnit && (!sized || fractional) ? new Number(a.value - b.value, pi, fractional) : null;
-                    case "*": return (a.inPi && b.inPi) || (sized && !fractional) ? null :
-                                      new Number(a.value * b.value, pi, fractional);
-                    case "/":
-                        if (b.value.isZero()) throw new Diagnostic(e.span, "division by zero");
-                        if (b.inPi || (sized && !fractional)) return null;
-                        if (!fractional)
-                            return new Number(Rational(a.value.numerator / b.value.numerator, BigInt(1)));
-                        return new Number(a.value / b.value, pi, true);
-                    case "==": if (!sameUnit) return null; test = a.value == b.value; break;
-                    case "!=": if (!sameUnit) return null; test = a.value != b.value; break;
-                    case "<": if (!sameUnit) return null; test = a.value < b.value; break;
-                    case "<=": if (!sameUnit) return null; test = a.value <= b.value; break;
-                    case ">": if (!sameUnit) return null; test = a.value > b.value; break;
-                    case ">=": if (!sameUnit) return null; test = a.value >= b.value; break;
-                    case "&&", "||": test = !b.value.isZero(); break;
-                    default: return null;
-                }
-                return new Number(Rational(test ? 1 : 0));
+                return binary(e.span, e.text, a, b);
         }
         assert(0);
     }
 
-    double numericValue(Expr expression) {
+    static Number* binary(Span span, string operation, Number* a, Number* b) {
+    auto sameUnit = a.inPi == b.inPi || a.value.isZero() || b.value.isZero();
+    auto pi = (a.inPi && !a.value.isZero()) || (b.inPi && !b.value.isZero());
+    auto fractional = a.fractional || b.fractional;
+    if (a.unsignedInt != b.unsignedInt &&
+            (a.value.numerator < 0 || b.value.numerator < 0)) return null;
+    if (a.integerWidth || b.integerWidth) {
+        if (!a.inPi && !b.inPi && !a.fractional && !b.fractional &&
+            (operation == "+" || operation == "-" || operation == "*" || operation == "/" ||
+             operation == "%" || operation == "&" || operation == "|" || operation == "^" ||
+             operation == "<<" || operation == ">>"))
+            return integerOperation(span, operation, a, b);
+    }
+    bool test;
+    switch (operation) {
+        case "+": return sameUnit ? new Number(a.value + b.value, pi, fractional) : null;
+        case "-": return sameUnit ? new Number(a.value - b.value, pi, fractional) : null;
+        case "*": return (a.inPi && b.inPi) ? null :
+                          new Number(a.value * b.value, pi, fractional);
+        case "/":
+            if (b.value.isZero()) throw new Diagnostic(span, "division by zero");
+            if (b.inPi) return null;
+            if (!fractional)
+                return new Number(Rational(a.value.numerator / b.value.numerator, BigInt(1)));
+            return new Number(a.value / b.value, pi, true);
+        case "==": if (!sameUnit) return null; test = a.value == b.value; break;
+        case "!=": if (!sameUnit) return null; test = a.value != b.value; break;
+        case "<": if (!sameUnit) return null; test = a.value < b.value; break;
+        case "<=": if (!sameUnit) return null; test = a.value <= b.value; break;
+        case ">": if (!sameUnit) return null; test = a.value > b.value; break;
+        case ">=": if (!sameUnit) return null; test = a.value >= b.value; break;
+        case "&&", "||": test = !b.value.isZero(); break;
+        default: return null;
+    }
+    return new Number(Rational(test ? 1 : 0));
+    }
+
+    static Number* integerOperation(Span span, string operation, Number* a, Number* b) {
+        auto x = a.value.numerator, y = b.value.numerator;
+        auto width = max(a.integerWidth, b.integerWidth);
+        if (!a.integerWidth || !b.integerWidth) width = max(width, 64);
+        if (width > 4096) return null;
+        const signed = !a.unsignedInt && !b.unsignedInt;
+        BigInt value;
+        switch (operation) {
+            case "+": value = x + y; break;
+            case "-": value = x - y; break;
+            case "*": value = x * y; break;
+            case "/", "%":
+                if (y == 0) throw new Diagnostic(span, "division by zero");
+                value = operation == "/" ? x / y : x % y;
+                break;
+            case "&": value = x & y; break;
+            case "|": value = x | y; break;
+            case "^": value = x ^ y; break;
+            case "<<", ">>":
+                if (y < 0 || y >= width) return null;
+                value = operation == "<<" ? x << y.toLong() : x >> y.toLong();
+                break;
+            default: assert(0);
+        }
+        auto upper = BigInt(1) << (width - signed);
+        if (value < (signed ? -upper : BigInt(0)) || value >= upper) return null;
+        return new Number(Rational(value, BigInt(1)), false, false, !signed, width);
+    }
+
+    double numericValue(Expr expression, Shot shot = null) {
         if (expression is null) return double.nan;
-        auto proven = known(expression);
+        auto proven = known(expression, shot);
         if (proven !is null) {
+            if (isFinite(proven.floating)) return proven.floating;
             auto value = cast(real) proven.value.numerator / cast(real) proven.value.denominator;
             return cast(double)(proven.inPi ? PI * value : value);
         }
@@ -335,17 +405,23 @@ private class Frontend {
             case ExprKind.decimal:
                 return to!double(expression.text.replace("_", ""));
             case ExprKind.name:
-                auto binding = lookup(expression.text);
-                if (binding !is null) return binding.numeric;
+                auto binding = shot is null ? lookup(expression.text) : reads.get(expression, null);
+                if (binding !is null) {
+                    if (shot !is null) {
+                        auto value = shot.values.get(binding, null);
+                        if (value !is null && isFinite(value.floating)) return value.floating;
+                    }
+                    return binding.numeric;
+                }
                 if (expression.text == "euler") return 2.718281828459045;
                 return double.nan;
             case ExprKind.unary:
-                return expression.text == "-" ? -numericValue(expression.left) : double.nan;
+                return expression.text == "-" ? -numericValue(expression.left, shot) : double.nan;
             case ExprKind.cast_:
-                return expression.castType == Type.float_ ? numericValue(expression.left) : double.nan;
+                return expression.castType == Type.float_ ? numericValue(expression.left, shot) : double.nan;
             case ExprKind.binary:
-                auto a = numericValue(expression.left);
-                auto b = numericValue(expression.right);
+                auto a = numericValue(expression.left, shot);
+                auto b = numericValue(expression.right, shot);
                 switch (expression.text) {
                     case "+": return a + b;
                     case "-": return a - b;
@@ -378,6 +454,7 @@ private class Frontend {
 
     size_t operandSize(Reference operand, Type type) {
         auto binding = requireBinding(operand);
+        operands[operand.span.begin] = binding;
         if (binding.type != type) throw new Diagnostic(operand.span, "operand has the wrong register type");
         checkExpr(operand.index);
         if (operand.index !is null) {
@@ -583,7 +660,10 @@ private class Frontend {
             binding.first = result.width;
             result.width += binding.size;
         } else {
-            if (stmt.type == Type.bit) result.clbits += binding.size;
+            if (stmt.type == Type.bit) {
+                result.clbits += binding.size;
+                bitRegisters ~= binding;
+            }
             checkExpr(stmt.value);
             if (stmt.constant) {
                 if (stmt.value is null) throw new Diagnostic(stmt.span, "const declaration requires an initializer");
@@ -785,49 +865,55 @@ private class Frontend {
         }
     }
 
-    string lower(Statement stmt, size_t copies, ref Bound[string] counts, Primitive[]* trace = null) {
-        validateBroadcast(stmt, copies);
-
+    Angle[] anglesOf(Statement stmt, Shot shot = null) {
         Angle[] angles;
         foreach (arg; stmt.arguments) {
-            auto value = known(arg);
+            auto value = known(arg, shot);
             if (value !is null && (value.inPi || value.value.isZero())) {
                 angles ~= Angle(value.value);
             } else {
-                auto radians = numericValue(arg);
+                auto radians = numericValue(arg, shot);
                 if (!isFinite(radians))
                     throw new SynthesisError(arg.span, "expected a finite constant rotation angle");
                 angles ~= Angle(radians);
             }
         }
+        return angles;
+    }
+
+    Primitive[] decompose(Statement stmt, Angle[] angles, Wire[] wires) {
+        auto synthesis = Synthesis([], stmt.span, approximation);
+        auto name = stmt.name == "CX" ? "cx" : stmt.name;
+        const fixedClifford = !stmt.modifier.length && cliffordNames.canFind(name);
+        if (fixedClifford && options.basis !is null)
+            return options.basis.translate(Primitive(name, wires));
+        if (fixedClifford && nonstandardCliffords.canFind(name)) {
+            if (canonical is null) canonical = new CliffordBasis(["h", "s", "sdg", "cx"]);
+            return canonical.translate(Primitive(name, wires));
+        }
+        synthesis.lower(name, stmt.modifier, angles, wires);
+        if (options.basis is null) return synthesis.operations;
+        Primitive[] translated;
+        foreach (primitive; synthesis.operations) translated ~= options.basis.translate(primitive);
+        return translated;
+    }
+
+    string lower(Statement stmt, size_t copies, ref Bound[string] counts, Primitive[]* trace = null) {
+        validateBroadcast(stmt, copies);
+        auto angles = anglesOf(stmt);
         auto replacement = appender!string;
         foreach (i; 0 .. (cliffordT ? copies : 1)) {
             Wire[] wires;
             foreach (operand; stmt.wires) wires ~= wireAt(operand, i);
-            auto synthesis = Synthesis([], stmt.span, approximation);
-            auto name = stmt.name == "CX" ? "cx" : stmt.name;
-            const fixedClifford = !stmt.modifier.length && cliffordNames.canFind(name);
-            if (fixedClifford && options.basis !is null) {
-                synthesis.operations = options.basis.translate(Primitive(name, wires));
-            } else if (fixedClifford && nonstandardCliffords.canFind(name)) {
-                if (canonical is null) canonical = new CliffordBasis(["h", "s", "sdg", "cx"]);
-                synthesis.operations = canonical.translate(Primitive(name, wires));
-            } else {
-                synthesis.lower(name, stmt.modifier, angles, wires);
-                if (options.basis !is null) {
-                    Primitive[] translated;
-                    foreach (primitive; synthesis.operations) translated ~= options.basis.translate(primitive);
-                    synthesis.operations = translated;
-                }
-            }
-            if (trace !is null && copies == 1 && result.width == 1) *trace = synthesis.operations;
-            if (!synthesis.operations.length) return "";
+            auto operations = decompose(stmt, angles, wires);
+            if (trace !is null && copies == 1 && result.width == 1) *trace = operations;
+            if (!operations.length) return "";
             if (!cliffordT) {
-                foreach (primitive; synthesis.operations)
+                foreach (primitive; operations)
                     if (primitive.name == "t" || primitive.name == "tdg") add(counts, "t-count", copies);
                 return "";
             }
-            foreach (primitive; synthesis.operations) {
+            foreach (primitive; operations) {
                 if (++emitted > 1_000_000)
                     throw new SynthesisError(stmt.span, "compiled output exceeds one million operations");
                 if (primitive.name == "gphase") {
@@ -914,21 +1000,30 @@ private class Frontend {
                             continue;
                         }
                         if (stmt.value !is null) store(stmt, shot);
-                        else shot.values.remove(destinations[stmt]);
+                        else if (shot.simulation is null || stmt.type != Type.bit)
+                            shot.values.remove(destinations[stmt]);
+                        else shot.values[destinations[stmt]] = new Number(Rational(0));
                         break;
                     case Op.measure:
                         next ~= readout(stmt, shot);
                         continue;
                     case Op.reset:
+                        if (shot.simulation !is null) {
+                            foreach (wire; runtimeWires(stmt.wires[0], shot)) shot.simulation.reset(wire);
+                            break;
+                        }
                         checkSingleWire(stmt.wires[0], shot);
                         shot.state = State.zero;
                         ++shot.counts["resets"];
                         break;
                     case Op.assign:
-                        if (stmt.target.index !is null || stmt.name != "=") throw new AnalysisUnavailable();
                         store(stmt, shot);
                         break;
                     case Op.gate:
+                        if (shot.simulation !is null) {
+                            simulateGate(stmt, shot);
+                            break;
+                        }
                         if (stmt.name == "gphase" && !stmt.wires.length) break;
                         auto gate = stmt in traceGates;
                         if (gate is null) throw new AnalysisUnavailable();
@@ -967,10 +1062,11 @@ private class Frontend {
         Domain space;
         if (stmt.op == Op.for_) {
             space = domain(stmt, initial);
-            if (!space.known || space.length > 64) throw new AnalysisUnavailable();
+            auto limit = initial.simulation is null ? 64 : 65536;
+            if (!space.known || space.length > limit) throw new AnalysisUnavailable();
         }
         Shot[] current = [initial], done;
-        foreach (i; 0 .. (stmt.op == Op.for_ ? space.length : 64)) {
+        foreach (i; 0 .. (stmt.op == Op.for_ ? space.length : initial.simulation is null ? 64 : 65536)) {
             Shot[] enter;
             foreach (shot; current) {
                 if (stmt.op == Op.for_) {
@@ -1001,13 +1097,15 @@ private class Frontend {
     }
 
     static Number* stored(Binding destination, Number* value) {
-        if (value is null || destination.array || value.inPi || !value.value.isInteger())
+        if (value is null || value.inPi || !value.value.isInteger())
             throw new AnalysisUnavailable();
         auto raw = value.value.numerator;
         switch (destination.type) {
             case Type.bool_: return new Number(Rational(raw != 0));
             case Type.bit:
-                if (raw == 0 || raw == 1) return value;
+                if (destination.size > 4096) break;
+                if (raw >= 0 && raw < (BigInt(1) << destination.size))
+                    return new Number(value.value, false, false, true, destination.size);
                 break;
             case Type.int_, Type.uint_:
                 if (value.fractional) break;
@@ -1025,7 +1123,109 @@ private class Frontend {
 
     void store(Statement stmt, Shot shot) {
         auto target = destinations[stmt];
-        shot.values[target] = stored(target, known(stmt.value, shot));
+        auto value = known(stmt.value, shot);
+        if (target.type == Type.float_ || target.type == Type.angle) {
+            if (shot.simulation is null) throw new AnalysisUnavailable();
+            auto floating = numericValue(stmt.value, shot);
+            if (!isFinite(floating) || stmt.op == Op.assign && stmt.name != "=")
+                throw new Diagnostic(stmt.span, "unsupported floating-point assignment");
+            shot.values[target] = new Number(Rational(0), false, true, false, 0, floating);
+            return;
+        }
+        if (stmt.op == Op.assign && stmt.name != "=") {
+            auto left = shot.values.get(target, null);
+            if (left is null || value is null || stmt.target.index !is null) throw new AnalysisUnavailable();
+            value = binary(stmt.span, stmt.name[0 .. $-1], left, value);
+        }
+        if (stmt.target.index !is null) {
+            if (target.type != Type.bit || value is null || value.value.numerator < 0 ||
+                    value.value.numerator > 1 || value.inPi || !value.value.isInteger())
+                throw new AnalysisUnavailable();
+            writeBit(target, offsetOf(stmt.target, target, shot), value.value.numerator == 1, shot);
+        } else shot.values[target] = stored(target, value);
+    }
+
+    size_t offsetOf(Reference operand, Binding binding, Shot shot) {
+        auto value = known(operand.index, shot);
+        if (value is null || value.inPi || value.fractional || !value.value.isInteger())
+            throw new AnalysisUnavailable();
+        auto offset = value.value.numerator;
+        if (offset < 0) offset += binding.size;
+        if (offset < 0 || offset >= binding.size)
+            throw new Diagnostic(operand.span, "runtime index is out of range");
+        return cast(size_t) offset.toLong();
+    }
+
+    void writeBit(Binding target, size_t offset, bool value, Shot shot) {
+        if (target.size > 4096) throw new AnalysisUnavailable();
+        auto mask = BigInt(1) << offset;
+        auto existing = shot.values.get(target, null);
+        // A simulation starts classical bit storage at zero. An expectation
+        // must prove the unwritten bits before reading a whole register.
+        if (shot.simulation is null && existing is null && target.size != 1)
+            throw new AnalysisUnavailable();
+        auto raw = existing is null ? BigInt(0) : existing.value.numerator;
+        raw = value ? raw | mask : raw & ~mask;
+        shot.values[target] = new Number(Rational(raw, BigInt(1)), false, false, true, target.size);
+    }
+
+    size_t[] runtimeWires(Reference operand, Shot shot) {
+        auto address = operands[operand.span.begin];
+        if (operand.index !is null) return [address.first + offsetOf(operand, address, shot)];
+        size_t[] result;
+        foreach (wire; address.first .. address.first + address.size) result ~= wire;
+        return result;
+    }
+
+    void simulateGate(Statement stmt, Shot shot) {
+        auto angles = anglesOf(stmt, shot);
+        size_t copies = 1;
+        size_t[][] operands;
+        foreach (operand; stmt.wires) {
+            auto actual = runtimeWires(operand, shot);
+            copies = max(copies, actual.length);
+            operands ~= actual;
+        }
+        foreach (i; 0 .. copies) {
+            size_t[] indices;
+            Wire[] wires;
+            foreach (actual; operands) {
+                auto index = actual.length == 1 ? actual[0] : actual[i];
+                if (indices.canFind(index)) throw new Diagnostic(stmt.span, "overlapping runtime gate operands");
+                indices ~= index;
+                wires ~= Wire(index, "");
+            }
+            if (!cliffordT || !wires.length) {
+                double[] params;
+                foreach (angle; angles) params ~= angle.numeric();
+                shot.simulation.gate(stmt.name, indices, params, stmt.modifier);
+            } else {
+                foreach (gate; decompose(stmt, angles, wires)) {
+                    size_t[] actual;
+                    foreach (wire; gate.wires) actual ~= wire.id;
+                    shot.simulation.gate(gate.name, actual, gate.parameters);
+                }
+            }
+        }
+    }
+
+    JSONValue simulate() {
+        auto shot = new Shot();
+        shot.simulation = new Statevector(result.width);
+        executed = 0;
+        try {
+            execute(program.statements, [shot]);
+        } catch (AnalysisUnavailable) {
+            throw new Exception("--run reached an unsupported classical expression or exceeded its execution budget");
+        }
+        auto bits = appender!string();
+        foreach_reverse (binding; bitRegisters) {
+            auto value = shot.values.get(binding, null);
+            auto raw = value is null ? BigInt(0) : value.value.numerator;
+            foreach_reverse (i; 0 .. binding.size) bits.put(((raw >> i) & 1) == 1 ? '1' : '0');
+        }
+        return JSONValue(["clbits": bits.data.length ? JSONValue(bits.data) : JSONValue(null),
+                          "statevector": shot.simulation.json()]);
     }
 
     void checkSingleWire(Reference operand, Shot shot) {
@@ -1037,8 +1237,16 @@ private class Frontend {
     }
 
     Shot[] readout(Statement stmt, Shot shot) {
-        checkSingleWire(stmt.wires[0], shot);
         auto target = destinations.get(stmt, null);
+        if (shot.simulation !is null) {
+            auto at = stmt.target.index is null ? 0 : offsetOf(stmt.target, target, shot);
+            foreach (i, wire; runtimeWires(stmt.wires[0], shot)) {
+                auto measured = shot.simulation.measure(wire);
+                if (target !is null) writeBit(target, at + i, measured, shot);
+            }
+            return [shot];
+        }
+        checkSingleWire(stmt.wires[0], shot);
         if (target !is null && (target.array || stmt.target.index !is null))
             throw new AnalysisUnavailable();
         auto bits = outcomes(shot.state);

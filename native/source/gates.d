@@ -56,6 +56,7 @@ struct Primitive {
     string name;
     Wire[] wires;
     string phase;
+    double[] parameters;
 }
 
 class SynthesisError : Diagnostic {
@@ -75,10 +76,10 @@ struct Synthesis {
         if (amount.exact) {
             auto fraction = amount.turnsOfPi;
             auto reduced = Rational(fraction.numerator % (2 * fraction.denominator), fraction.denominator);
-            if (!reduced.isZero()) operations ~= Primitive("gphase", [], reduced.piText());
+            if (!reduced.isZero()) operations ~= Primitive("gphase", [], reduced.piText(), [Angle(reduced).numeric()]);
         } else {
             auto radians = remainder(amount.radians, 2 * cast(double) PI);
-            if (radians != 0) operations ~= Primitive("gphase", [], format!"%.17g"(radians));
+            if (radians != 0) operations ~= Primitive("gphase", [], format!"%.17g"(radians), [radians]);
         }
     }
 

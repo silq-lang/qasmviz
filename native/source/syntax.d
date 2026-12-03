@@ -109,7 +109,7 @@ private struct Lexer {
 }
 
 enum Type { bit, bool_, int_, uint_, float_, angle, qubit }
-enum ExprKind { name, integer, decimal, boolean, unary, binary, cast_, index, call }
+enum ExprKind { name, integer, decimal, boolean, unary, binary, cast_, index, call, bits }
 class Expr {
     ExprKind kind;
     Span span;
@@ -458,6 +458,8 @@ private struct Parser {
             require(")");
         } else if (token.text == "!" || token.text == "-" || token.text == "~") {
             left = new Expr(ExprKind.unary, token.span, token.text, expression(11));
+        } else if (token.kind == Kind.quoted) {
+            left = new Expr(ExprKind.bits, token.span, token.text[1 .. $-1]);
         } else if (token.kind == Kind.integer || token.kind == Kind.decimal) {
             left = new Expr(token.kind == Kind.integer ? ExprKind.integer : ExprKind.decimal,
                             token.span, token.text);

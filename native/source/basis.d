@@ -153,7 +153,8 @@ final class CliffordBasis {
         auto description = replacements[primitive.name];
         Primitive[] result;
         if (description.phase)
-            result ~= Primitive("gphase", null, (Rational(description.phase) / Rational(4)).piText());
+            result ~= Primitive("gphase", null, (Rational(description.phase) / Rational(4)).piText(),
+                                [description.phase * cast(double) PI / 4]);
         foreach (op; description.operations) {
             Wire[] wires;
             foreach (index; op.wires) wires ~= primitive.wires[index];

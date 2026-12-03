@@ -161,6 +161,40 @@ if (r) { s q; }"""
         self.assertEqual(reply.returncode, 2)
         self.assertIn('cannot synthesize CX', reply.stderr)
 
+    def test_run_preserves_classical_feedback_and_logical_wire_order(self):
+        src = HEADER + """qubit[3] q; bit[2] c; bit d;
+x q[0]; c[0]=measure q[0]; for int i in [0:2] { x q[1]; }
+if (c == 1) { cx q[1],q[2]; d=measure q[2]; } else { x q[0]; }
+if (d) { ccx q[1],q[2],q[0]; ry(pi) q[1]; } else { h q[0]; }"""
+        for target in ([], ['--clifford-t'], ['--clifford-t-ext=[s,sx,cz]']):
+            report = json.loads(cli(src, *target, '--run', '--json').stdout)
+            self.assertEqual(set(report), {'clbits', 'statevector'})
+            self.assertEqual(report['clbits'], '101')
+            self.assertEqual([entry['basis'] for entry in report['statevector']], ['001'])
+            self.assertAlmostEqual(abs(complex(report['statevector'][0]['re'], report['statevector'][0]['im'])), 1)
+
+    def test_run_accounts_for_measurement_projection_and_global_phase(self):
+        src = HEADER + """qubit[2] q; bit b; h q[0]; cx q[0],q[1]; b=measure q[0];
+if(b){reset q[0]; x q[1];} gphase(pi/2);"""
+        report = json.loads(cli(src, '--clifford-t', '--run', '--dump', '--cost', '--json').stdout)
+        [state] = report['run']['statevector']
+        self.assertEqual(state['basis'], '00')
+        self.assertAlmostEqual(state['re'], 0)
+        self.assertAlmostEqual(state['im'], 1)
+        self.assertEqual(report['measurements'], {'lower': 1, 'upper': 1})
+
+    def test_native_simulation_runs_the_measurement_based_subroutine_fixture(self):
+        source = (ROOT / 'tests/circuits/mbu-subroutines.qasm').read_text()
+        for flags in ([], ['--clifford-t']):
+            out = json.loads(cli(source, *flags, '--run', '--json').stdout)
+            self.assertEqual([state['basis'] for state in out['statevector']], ['11000000000'])
+
+    def test_unbounded_classical_execution_stops_with_a_diagnostic(self):
+        source = HEADER + 'qubit q; while(true){t q;}'
+        out = cli(source, '--run', check=False)
+        self.assertEqual(out.returncode, 2)
+        self.assertIn('execution budget', out.stderr)
+
     def test_unsupported_synthesis_and_malformed_inputs_have_locations(self):
         for body, message in [
             ('qubit q; float a; rz(a) q;', 'finite loop domain or one scalar bit'),

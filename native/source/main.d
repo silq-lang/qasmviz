@@ -9,7 +9,7 @@ import std.file : readText;
 import std.conv : to;
 import std.string : indexOf;
 import std.format : format;
-import std.json : JSONValue;
+import std.json : JSONType, JSONValue;
 import std.math : isFinite;
 import std.stdio : stdin, stderr, writeln, write;
 import std.typecons : Yes;
@@ -72,6 +72,7 @@ int main(string[] args) {
                         loopLimit = true;
                         break;
                     case "--dump": dump = true; break;
+                    case "--run": options.simulate = true; break;
                     case "--cost": cost = true; break;
                     case "--no-cost": noCost = true; break;
                     case "--json": json = true; break;
@@ -93,8 +94,13 @@ int main(string[] args) {
                 source = buffer.data;
             } else source = readText(path);
             auto result = analyze(parse(source), options);
+            const withCosts = !noCost && (cost || !dump && !options.simulate);
             if (json) {
-                auto obj = result.json(!noCost && (cost || !dump), dump);
+                auto obj = result.json(withCosts, dump);
+                if (options.simulate) {
+                    if (withCosts || dump) obj["run"] = result.run;
+                    else obj = result.run;
+                }
                 if (paths.length > 1) obj["file"] = JSONValue(filename);
                 results ~= obj;
                 continue;
@@ -104,7 +110,7 @@ int main(string[] args) {
                 write(result.qasm);
                 if (!result.qasm.length || result.qasm[$-1] != '\n') writeln();
             }
-            if (!noCost && (cost || !dump)) {
+            if (withCosts) {
                 writeln("width: ", result.width);
                 foreach (metric; Result.metrics) {
                     auto bound = result.counts.get(metric, Bound.init);
@@ -126,6 +132,13 @@ int main(string[] args) {
                         write(" (expected ", mixed(*mean), ", initially zero)");
                     writeln();
                 }
+            }
+            if (options.simulate) {
+                if (result.run["clbits"].type == JSONType.string)
+                    writeln("classical bits: ", result.run["clbits"].str);
+                foreach (entry; result.run["statevector"].array)
+                    writeln(format!"%.12g %+.12gi |%s⟩"(entry["re"].floating,
+                                                           entry["im"].floating, entry["basis"].str));
             }
         }
         if (json) writeln((paths.length == 1 ? results[0] : JSONValue(results)).toPrettyString());
