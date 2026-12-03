@@ -248,6 +248,8 @@ private class Binding {
     Number*[] inferred;
     double numeric;
     Wire[] wireView;
+    Reference[] runtimeWireParts;
+    size_t minimumWires;
     BitAddress[] bitView;
     size_t[] dimensions;
     size_t cells;
@@ -319,6 +321,7 @@ private class Shot {
     Flow flow;
     Number*[Binding] values;
     ArrayValue[Binding] arrays;
+    size_t[][Binding] wireAliases;
     BigInt[Binding] knownBits;
     ulong[string] counts;
     ScalarOutcomes[Binding] integerOutcomes;
@@ -333,6 +336,7 @@ private class Shot {
         result.values = values.dup;
         foreach (data; arrays) data.needsCopy = true;
         result.arrays = arrays.dup;
+        result.wireAliases = wireAliases.dup;
         result.knownBits = knownBits.dup;
         result.clock = clock.copy();
         result.counts = counts.dup;
@@ -366,7 +370,7 @@ private class Frontend {
     Options options;
     Approximation approximation;
     bool stdgates, addedGates;
-    bool opaquePulses, canTerminate, mutableExternCalls;
+    bool opaquePulses, canTerminate, mutableExternCalls, dynamicWireAliases;
     bool inferGateValues;
     ValueDomains[] branchValues;
     string calibrationLanguage;
@@ -1821,6 +1825,7 @@ private class Frontend {
     }
 
     Wire boundWire(Binding binding, size_t offset) {
+        if (binding.runtimeWireParts.length) throw new AnalysisUnavailable();
         if (binding.wireView.length) return binding.wireView[offset];
         auto text = binding.array ? format!"%s[%s]"(binding.name, offset) : binding.name;
         return Wire(binding.first + offset, text);
@@ -1938,6 +1943,16 @@ private class Frontend {
         if (binding.type != type || binding.dimensions.length)
             throw new Diagnostic(operand.span, "operand has the wrong register type");
         checkExpr(operand.index);
+        if (binding.runtimeWireParts.length) {
+            if (operand.index is null) return Bound(binding.minimumWires, binding.size);
+            if (!binding.array) throw new Diagnostic(operand.span, "scalar operand cannot be indexed");
+            if (operand.index.kind == ExprKind.set) {
+                auto count = operand.index.arguments.length;
+                if (count > binding.size) throw new Diagnostic(operand.span, "index set is larger than its register");
+                return Bound(count, count);
+            }
+            return Bound(1, slice(operand.index) ? binding.size : 1);
+        }
         if (operand.index !is null) {
             if (slice(operand.index)) {
                 if (!binding.array) throw new Diagnostic(operand.span, "cannot slice a scalar operand");
@@ -1989,17 +2004,34 @@ private class Frontend {
             throw new Diagnostic(stmt.span, "an alias must refer to qubits or bits");
         binding.immutableValue = binding.type == Type.bit;
         binding.array = stmt.wires.length > 1;
-        bool[size_t] already;
+        Bound[] sizes;
+        bool runtime;
+        ulong lower, upper;
         foreach (operand; stmt.wires) {
             if (operand.name.isPhysical) throw new Diagnostic(operand.span, "a physical qubit cannot be aliased");
-            auto size = operandWidth(operand, binding.type).upper;
+            auto size = operandWidth(operand, binding.type);
             auto underlying = requireBinding(operand);
-            if (operand.index !is null && (slice(operand.index) ?
-                operand.span.begin !in selections && operand.span.begin !in bitSelections : known(operand.index) is null))
-                throw new Diagnostic(operand.span, "alias requires a static selection");
             binding.array |= operand.index is null ? underlying.array : slice(operand.index);
-            if (binding.wireView.length + binding.bitView.length + size > 1_000_000)
-                throw new Diagnostic(stmt.span, "alias exceeds one million entries");
+            runtime |= underlying.runtimeWireParts.length != 0 ||
+                operand.index !is null && (slice(operand.index) ?
+                    operand.span.begin !in selections && operand.span.begin !in bitSelections : known(operand.index) is null);
+            lower += size.lower;
+            upper += size.upper;
+            if (upper > 1_000_000) throw new Diagnostic(stmt.span, "alias exceeds one million entries");
+            sizes ~= size;
+        }
+        if (runtime) {
+            if (binding.type != Type.qubit) throw new Diagnostic(stmt.span, "alias requires a static selection");
+            binding.runtimeWireParts = stmt.wires;
+            binding.minimumWires = cast(size_t)lower;
+            binding.size = cast(size_t)upper;
+            destinations[stmt] = binding;
+            dynamicWireAliases = result.dynamic = true;
+        }
+        bool[size_t] already;
+        if (!runtime) foreach (part, operand; stmt.wires) {
+            auto size = sizes[part].upper;
+            auto underlying = requireBinding(operand);
             if (binding.type == Type.qubit) {
                 foreach (i; 0 .. size) {
                     auto wire = wireAt(operand, i);
@@ -2017,7 +2049,7 @@ private class Frontend {
                 }
             }
         }
-        binding.size = binding.wireView.length + binding.bitView.length;
+        if (!runtime) binding.size = binding.wireView.length + binding.bitView.length;
         scopes[$-1][stmt.name] = binding;
         if (scopes.length > 1) localNames[stmt.name] = true;
     }
@@ -4239,8 +4271,10 @@ private class Frontend {
         Bound copies = Bound(1, 1);
         ulong fixedWidth = 1;
         Binding[] runtime, parameters;
+        bool dynamicAddresses;
         foreach (operand; stmt.wires) {
             auto width = operandWidth(operand, Type.qubit);
+            dynamicAddresses |= requireBinding(operand).runtimeWireParts.length != 0;
             if (width.lower == width.upper && width.lower > 1) {
                 if (fixedWidth != 1 && fixedWidth != width.lower)
                     throw new Diagnostic(stmt.span, "gate broadcast widths do not match");
@@ -4251,7 +4285,7 @@ private class Frontend {
             checkExpr(operand.index, &runtime);
         }
         if (fixedWidth != 1) copies = Bound(fixedWidth, fixedWidth);
-        const runtimeWires = runtime.length != 0;
+        const runtimeWires = dynamicAddresses || runtime.length != 0;
         foreach (mod; stmt.modifiers) checkExpr(mod.parameter, &parameters);
         foreach (arg; stmt.arguments) checkExpr(arg, &parameters);
         foreach (binding; parameters) if (!runtime.canFind(binding)) runtime ~= binding;
@@ -4321,6 +4355,9 @@ private class Frontend {
         bool vector;
         foreach (operand; stmt.wires) {
             if (!symbolicIndex(operand.index)) return false;
+            auto binding = requireBinding(operand);
+            if (binding.runtimeWireParts.length &&
+                (operand.index is null ? binding.array : operand.index.kind == ExprKind.range)) return false;
             if (auto selected = operand.span.begin in selections) vector |= selected.length > 1;
             else if (slice(operand.index)) {
                 if (operand.index.kind == ExprKind.set) vector |= operand.index.arguments.length > 1;
@@ -4369,6 +4406,7 @@ private class Frontend {
         Address[] previous;
         foreach (operand; operands_) {
             auto root = requireBinding(operand);
+            if (root.runtimeWireParts.length) return false;
             auto width = BigInt(root.size);
             Address address = Address(root, BigInt(0), BigInt(0));
             if (auto index = operand.index) {
@@ -5409,6 +5447,9 @@ private class Frontend {
         foreach (operand; stmt.wires) {
             auto offset = operand.span.begin;
             auto binding = requireBinding(operand);
+            const runtimeView = binding.runtimeWireParts.length != 0;
+            if (runtimeView && (!symbolic || (operand.index is null ? binding.array : operand.index.kind == ExprKind.range)))
+                throw new SynthesisError(operand.span, "gate on a runtime qubit alias needs scalar operands or a fixed index set");
             size_t width = operand.index is null ? binding.size : 1;
             if (slice(operand.index)) {
                 if (offset !in selections) {
@@ -5434,7 +5475,7 @@ private class Frontend {
                     temporary ~= offset;
                 }
                 width = selections[offset].length;
-            } else if (symbolic && operand.index !is null && known(operand.index) is null) {
+            } else if (runtimeView || symbolic && operand.index !is null && known(operand.index) is null) {
                 selections[offset] = [symbolicWire(program.source[offset .. operand.span.end])];
                 temporary ~= offset;
             }
@@ -5596,10 +5637,16 @@ private class Frontend {
                 try {
                     foreach (wire; runtimeWires(operand, statics)) set[wire] = true;
                 } catch (AnalysisUnavailable) {
-                    if (budgeted) spendSchedule(binding.size);
-                    if (binding.wireView.length)
+                    if (binding.runtimeWireParts.length) {
+                        if (budgeted) spendSchedule(result.width);
+                        foreach (wire; 0 .. result.width) set[wire] = true;
+                    } else if (binding.wireView.length) {
+                        if (budgeted) spendSchedule(binding.size);
                         foreach (wire; binding.wireView) set[wire.id] = true;
-                    else foreach (wire; binding.first .. binding.first + binding.size) set[wire] = true;
+                    } else {
+                        if (budgeted) spendSchedule(binding.size);
+                        foreach (wire; binding.first .. binding.first + binding.size) set[wire] = true;
+                    }
                 }
             }
             foreach (child; item.body) add(child);
@@ -6193,14 +6240,14 @@ private class Frontend {
             const retried = paths.canFind!(path => path.retryCosts.length != 0);
             if (retried && result.width > 1 && footprint == size_t.max) footprint = quantumFootprint();
             const serial = result.width == 1 || retried && footprint == 1;
-            const retryDepthUnknown = retried && !serial;
+            const depthUnavailable = !serial && (retried || dynamicWireAliases);
             Rational sumWeight = Rational(0), sumRoot = Rational(0);
             Quadratic[string] sums;
             foreach (shot; paths) {
                 auto probability = shot.exact.probability() * shot.weight;
                 sumWeight = sumWeight + probability.rational;
                 sumRoot = sumRoot + probability.root;
-                if (!serial && !retryDepthUnknown) {
+                if (!serial && !depthUnavailable) {
                     foreach (i, depth; shot.clock.peak()) {
                         auto key = "depth:" ~ depthNames[i];
                         sums[key] = sums.get(key, Quadratic(0)) + probability * Rational(cast(long) depth);
@@ -6239,7 +6286,7 @@ private class Frontend {
             if (!exact) expected["reason"] = JSONValue("irrational or out-of-range expectations");
             result.expectations = expected;
 
-            if (retryDepthUnknown) return;
+            if (depthUnavailable) return;
             if (serial) {
                 countBasedDepthBounds(true);
                 sums["depth:depth"] = sums.get("gate-count", Quadratic(0)) +
@@ -6276,7 +6323,23 @@ private class Frontend {
                 executionBudget.spend(1);
                 if (stmt.quantumCall !is null || stmt in calibratedMeasurements) throw new AnalysisUnavailable();
                 final switch (stmt.op) {
-                    case Op.include, Op.alias_, Op.nop, Op.extern_, Op.grammar, Op.defcal, Op.pragma_, Op.gateDef: break;
+                    case Op.include, Op.nop, Op.extern_, Op.grammar, Op.defcal, Op.pragma_, Op.gateDef: break;
+                    case Op.alias_:
+                        if (auto alias_ = destinations.get(stmt, null)) {
+                            size_t[] selected;
+                            bool[size_t] used;
+                            foreach (operand; alias_.runtimeWireParts) {
+                                auto wires = runtimeWires(operand, shot);
+                                executionBudget.spend(wires.length);
+                                foreach (wire; wires) {
+                                    if (wire in used) throw new Diagnostic(operand.span, "overlapping quantum alias parts");
+                                    used[wire] = true;
+                                    selected ~= wire;
+                                }
+                            }
+                            shot.wireAliases[alias_] = selected;
+                        }
+                        break;
                     case Op.barrier:
                         if (shot.exact !is null) shot.clock.apply(Layer(affected(stmt)));
                         break;
@@ -6770,6 +6833,22 @@ private class Frontend {
     size_t[] runtimeWires(Reference operand, Shot shot, bool budgeted = false) {
         auto address = operands.get(operand.span.begin, null);
         if (address is null) throw new AnalysisUnavailable();
+        if (address.runtimeWireParts.length) {
+            if (shot is null) throw new AnalysisUnavailable();
+            auto captured = shot.wireAliases.get(address, []);
+            if (!captured.length) throw new AnalysisUnavailable();
+            if (operand.index is null) {
+                if (budgeted) spendSchedule(captured.length);
+                return captured;
+            }
+            if (!slice(operand.index)) {
+                if (budgeted) spendSchedule();
+                return [captured[arrayIndex(operand.index, captured.length, shot)]];
+            }
+            size_t[] selected;
+            foreach (index; selectionOffsets(operand.index, captured.length, shot, budgeted)) selected ~= captured[index];
+            return selected;
+        }
         if (budgeted) chargeWires(operand, address);
         size_t[] result;
         if (auto view = operand.span.begin in selections) {

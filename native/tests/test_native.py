@@ -321,6 +321,30 @@ measure a -> destination;
         invalid = source.replace('a[int(pick)]', 'a[2+int(pick)]')
         self.assertIn('index out of range', cli(invalid, '--run', check=False).stderr)
 
+    def test_variable_length_qubit_aliases_capture_their_wires_at_declaration(self):
+        prefix = HEADER + """input int[64] finish; qubit[4] q; qubit tail;
+int[64] last = finish;
+let picked = q[0:last] ++ tail;
+last = 0;
+"""
+        broadcast = prefix + 'x picked;'
+        bounds = json.loads(cli(broadcast, '--cost', '--json').stdout)
+        self.assertEqual(bounds['gate-count'], {'lower': 2, 'upper': 5})
+        source = prefix + 'x picked[-1]; cx picked[{0,-1}], q[{2,1}]; x picked[-2];'
+        lowered = cli(source, '--clifford-t', '--dump').stdout
+        self.assertIn('let picked = q[0:last] ++ tail;', lowered)
+        self.assertRegex(lowered, r'picked\[\(?-2\)?\]')
+        for last, all_wires, selected in [(1, '11001', '00001'), (3, '11111', '01011')]:
+            run = ('--input=finish=' + str(last), '--run', '--json')
+            all_state = json.loads(cli(broadcast, *run).stdout)['statevector']
+            self.assertEqual([item['basis'] for item in all_state], [all_wires])
+            for circuit in (source, lowered):
+                state = json.loads(cli(circuit, *run).stdout)['statevector']
+                self.assertEqual([item['basis'] for item in state], [selected])
+        overlap = prefix.replace('++ tail', '++ q[1]') + 'x picked[0];'
+        self.assertIn('overlapping quantum alias parts',
+                      cli(overlap, '--input=finish=1', '--run', check=False).stderr)
+
     def test_sparse_simulation_keeps_high_bits_and_controlled_phases(self):
         source = HEADER + """qubit[130] q;
 x q[129]; cx q[129],q[63];
