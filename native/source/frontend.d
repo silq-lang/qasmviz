@@ -18,7 +18,7 @@ import simulation : Statevector, newStatevector;
 import schedule : Clock, Layer, LayerKind, Metric, ScheduleNode, guardWidthLimit;
 import qasm2 : Qasm2Writer, Qasm2ExportError;
 import mean_depth : expectedDepth;
-import optimize : Edit, GateSite, applyEdits, simplifyGates;
+import optimize : Edit, GateSite, applyEdits, before, simplifyGates;
 import probability : AnalysisUnavailable, ExactVector, ProofBudget, Quadratic;
 import routing : FezLayout;
 import static_costs : staticCosts;
@@ -201,8 +201,21 @@ private struct TimedEvent {
 }
 
 private struct GateOperands {
-    size_t copies = 1, maximum = 1;
+    size_t copies = 1, minimum = 1, maximum = 1;
     string loop;
+    Wire[] lane;
+}
+
+private struct WireRange {
+    string setup, first, step, last;
+
+    string reference(string name) const {
+        return format!"%s[%s:%s:%s]"(name, first, step, last);
+    }
+
+    string length() const {
+        return format!"((%s - %s) / %s + 1)"(last, first, step);
+    }
 }
 
 private enum GateScalar { invalid, integral, rational, exactAngle, floating, complex_ }
@@ -250,6 +263,8 @@ private class Binding {
     Wire[] wireView;
     Reference[] runtimeWireParts;
     size_t minimumWires;
+    size_t aliasEnd;
+    string runtimeWireExtent;
     BitAddress[] bitView;
     size_t[] dimensions;
     size_t cells;
@@ -375,6 +390,7 @@ private class Frontend {
     ValueDomains[] branchValues;
     string calibrationLanguage;
     string rangeIndexPrefix;
+    size_t wireTemporaries;
     size_t includeEnd;
     bool[string] definitionsNeeded;
     CliffordBasis canonical;
@@ -389,6 +405,7 @@ private class Frontend {
     bool targeted() const { return cliffordT || options.hardware.flag.length; }
     Binding[string][] scopes;
     Edit[] edits;
+    Edit[] wireExtentEdits;
     Edit[] rotationEdits;
     size_t rotationOperations, rotationTemporaries;
     string rotationPrefix;
@@ -478,7 +495,7 @@ private class Frontend {
         result.width = physicalWidth;
         block(program.statements, result.counts);
         if (rotationEdits.length) {
-            auto source = applyEdits(program.source, rotationEdits);
+            auto source = applyEdits(program.source, rotationEdits ~ wireExtentEdits);
             if (!stdgates) {
                 auto header = program.headerEnd;
                 source = source[0 .. header] ~ "\ninclude \"stdgates.inc\";\n" ~ source[header .. $];
@@ -539,7 +556,7 @@ private class Frontend {
             buffer.put(fezDeclarations);
             cursor = program.headerEnd;
         }
-        foreach (edit; edits) {
+        foreach (edit; (edits ~ wireExtentEdits).sort!before) {
             buffer.put(program.source[cursor .. edit.span.begin]);
             buffer.put(edit.text);
             cursor = edit.span.end;
@@ -2025,6 +2042,7 @@ private class Frontend {
             binding.runtimeWireParts = stmt.wires;
             binding.minimumWires = cast(size_t)lower;
             binding.size = cast(size_t)upper;
+            binding.aliasEnd = stmt.span.end;
             destinations[stmt] = binding;
             dynamicWireAliases = result.dynamic = true;
         }
@@ -4349,15 +4367,20 @@ private class Frontend {
         return symbolicIndex(expression.left) && symbolicIndex(expression.right);
     }
 
+    bool runtimeAliasVector(Reference operand) {
+        auto binding = requireBinding(operand);
+        return binding.runtimeWireParts.length &&
+            (operand.index is null ? binding.array : operand.index.kind == ExprKind.range);
+    }
+
     bool symbolicOperands(Statement stmt) {
+        if (stmt.wires.canFind!(operand => runtimeAliasVector(operand)))
+            return !stmt.wires.canFind!(operand => !symbolicIndex(operand.index));
         string sharedRange;
         size_t registerWidth;
         bool vector;
         foreach (operand; stmt.wires) {
             if (!symbolicIndex(operand.index)) return false;
-            auto binding = requireBinding(operand);
-            if (binding.runtimeWireParts.length &&
-                (operand.index is null ? binding.array : operand.index.kind == ExprKind.range)) return false;
             if (auto selected = operand.span.begin in selections) vector |= selected.length > 1;
             else if (slice(operand.index)) {
                 if (operand.index.kind == ExprKind.set) vector |= operand.index.arguments.length > 1;
@@ -4897,8 +4920,8 @@ private class Frontend {
         else selector = program.source[argument.span.begin .. argument.span.end];
         replacement.put(operands.loop);
         foreach (lane; 0 .. operands.copies) {
-            Wire[] wires;
-            foreach (operand; stmt.wires) wires ~= wireAt(operand, lane);
+            auto wires = operands.lane;
+            if (!wires.length) foreach (operand; stmt.wires) wires ~= wireAt(operand, lane);
             if (euler) writeEulerRotation(replacement, stmt, name, wires, values);
             else {
                 writeSelectedRotation(replacement, stmt.span, name, stmt.modifier, wires, period,
@@ -5401,26 +5424,107 @@ private class Frontend {
         }
     }
 
-    string rangeLoop(Reference operand, size_t width, string index) {
+    string wireTemporary() {
+        if (!rangeIndexPrefix.length) {
+            rangeIndexPrefix = "__qasmviz_lane_";
+            while (program.source.canFind(rangeIndexPrefix)) rangeIndexPrefix ~= "_";
+        }
+        return format!"%s%s"(rangeIndexPrefix, wireTemporaries++);
+    }
+
+    WireRange captureWireRange(Reference operand, string width, string stem) {
         auto parts = operand.index.arguments;
-        auto first = index ~ "_first", step = index ~ "_step", last = index ~ "_last";
+        auto first = stem ~ "_first", step = stem ~ "_step", last = stem ~ "_last";
         string text(Expr item) { return program.source[item.span.begin .. item.span.end]; }
         auto opening = appender!string();
-        opening.put("{\nint " ~ step ~ " = " ~ (parts[1] is null ? "1" : "int(" ~ text(parts[1]) ~ ")") ~ ";\n");
-        void endpoint(string name, Expr expression, size_t forward, size_t backward) {
+        opening.put("int " ~ step ~ " = " ~ (parts[1] is null ? "1" : "int(" ~ text(parts[1]) ~ ")") ~ ";\n");
+        void endpoint(string name, Expr expression, string forward, string backward) {
             if (expression is null) {
                 opening.put(format!"int %s = %s;\nif (%s < 0) { %s = %s; }\n"(name, forward, step, name, backward));
             } else {
                 opening.put(format!"int %s = int(%s);\nif (%s < 0) { %s += %s; }\n"(name, text(expression), name, name, width));
             }
         }
-        endpoint(first, parts[0], 0, width - 1);
-        endpoint(last, parts[2], width - 1, 0);
-        opening.put(format!"for int %s in [%s:%s:%s] {\n"(index, first, step, last));
-        return opening.data;
+        endpoint(first, parts[0], "0", width ~ " - 1");
+        endpoint(last, parts[2], width ~ " - 1", "0");
+        return WireRange(opening.data, first, step, last);
+    }
+
+    string wireExtent(Binding binding) {
+        if (!binding.runtimeWireParts.length || binding.minimumWires == binding.size)
+            return format!"%s"(binding.size);
+        if (binding.runtimeWireExtent.length) return binding.runtimeWireExtent;
+        auto setup = appender!string;
+        string[] lengths;
+        foreach (part; binding.runtimeWireParts) {
+            if (part.index is null) lengths ~= wireExtent(operands[part.span.begin]);
+            else if (!slice(part.index)) lengths ~= "1";
+            else if (part.index.kind == ExprKind.set) lengths ~= format!"%s"(part.index.arguments.length);
+            else if (auto fixed = part.span.begin in selections) lengths ~= format!"%s"(fixed.length);
+            else {
+                if (!symbolicIndex(part.index))
+                    throw new SynthesisError(part.span, "runtime alias length requires side-effect-free endpoints");
+                auto range = captureWireRange(part, wireExtent(operands[part.span.begin]), wireTemporary());
+                setup.put(range.setup);
+                lengths ~= range.length;
+            }
+        }
+        auto extent = wireTemporary();
+        setup.put(format!"int %s = %s;\n"(extent, lengths.join(" + ")));
+        auto end = binding.aliasEnd;
+        wireExtentEdits ~= Edit(Span(end, end), "\n" ~ setup.data);
+        return binding.runtimeWireExtent = extent;
+    }
+
+    GateOperands planAliasBroadcast(Statement stmt) {
+        GateOperands plan;
+        auto setup = appender!string;
+        auto laneSetup = appender!string;
+        auto lane = wireTemporary(), copies = wireTemporary();
+        setup.put(format!"{\nint %s = 1;\n"(copies));
+        bool[string] used;
+        foreach (i, operand; stmt.wires) {
+            auto original = program.source[operand.span.begin .. operand.span.end];
+            if (original in used) throw new Diagnostic(stmt.span, "overlapping gate operands");
+            used[original] = true;
+            auto binding = requireBinding(operand);
+            auto width = operandWidth(operand, Type.qubit);
+            plan.minimum = max(plan.minimum, cast(size_t)width.lower);
+            plan.maximum = max(plan.maximum, cast(size_t)width.upper);
+            if (width.upper == 1 && (operand.index is null ? !binding.array : !slice(operand.index))) {
+                plan.lane ~= Wire(size_t.max - i, original);
+                continue;
+            }
+            auto view = operand.name;
+            string extent;
+            if (operand.index is null) extent = wireExtent(binding);
+            else {
+                view = wireTemporary();
+                if (width.lower == width.upper) extent = format!"%s"(width.upper);
+                else {
+                    auto range = captureWireRange(operand, wireExtent(binding), view);
+                    setup.put(range.setup);
+                    original = range.reference(operand.name);
+                    extent = range.length;
+                }
+                setup.put(format!"let %s = %s;\n"(view, original));
+            }
+            string index;
+            if (width.lower != width.upper) {
+                index = wireTemporary();
+                laneSetup.put(format!"int %s = %s;\nif (%s == 1) { %s = 0; }\n"(index, lane, extent, index));
+            } else index = width.upper == 1 ? "0" : lane;
+            if (width.upper > 1) setup.put(format!"if (%s > %s) { %s = %s; }\n"(extent, copies, copies, extent));
+            plan.lane ~= Wire(size_t.max - i, view ~ "[" ~ index ~ "]");
+        }
+        setup.put(format!"for int %s in [0:%s - 1] {\n"(lane, copies));
+        setup.put(laneSetup.data);
+        plan.loop = setup.data;
+        return plan;
     }
 
     GateOperands planGateOperands(Statement stmt, bool symbolic, ref size_t[] temporary) {
+        if (symbolic && stmt.wires.canFind!(operand => runtimeAliasVector(operand))) return planAliasBroadcast(stmt);
         size_t[string] symbols;
         GateOperands plan;
         string lane;
@@ -5461,12 +5565,10 @@ private class Frontend {
                         if (operand.index.kind == ExprKind.set) selections[offset] = symbolicSet(operand, binding);
                         else {
                             if (!plan.loop.length) {
-                                if (!rangeIndexPrefix.length) {
-                                    rangeIndexPrefix = "__qasmviz_lane_";
-                                    while (program.source.canFind(rangeIndexPrefix)) rangeIndexPrefix ~= "_";
-                                }
-                                lane = format!"%s%s"(rangeIndexPrefix, offset);
-                                plan.loop = rangeLoop(operand, binding.size, lane);
+                                lane = wireTemporary();
+                                auto range = captureWireRange(operand, format!"%s"(binding.size), lane);
+                                plan.loop = "{\n" ~ range.setup ~
+                                    format!"for int %s in [%s:%s:%s] {\n"(lane, range.first, range.step, range.last);
                                 plan.maximum = binding.size;
                             }
                             selections[offset] = [symbolicWire(operand.name ~ "[" ~ lane ~ "]")];
@@ -5518,8 +5620,8 @@ private class Frontend {
             if (nonstandardCliffords.canFind(name) || namedTargetGates.canFind(name)) definitionsNeeded[name] = true;
         }
         foreach (i; 0 .. operands.copies) {
-            Wire[] wires;
-            foreach (operand; stmt.wires) wires ~= wireAt(operand, i);
+            auto wires = operands.lane;
+            if (!wires.length) foreach (operand; stmt.wires) wires ~= wireAt(operand, i);
             if (recipe.length) {
                 visitParametric(recipe, wires, stmt.span, &emit);
                 continue;
@@ -5534,6 +5636,7 @@ private class Frontend {
         }
         if (!operands.loop.length) return replacement.data;
         foreach (ref bound; counts) {
+            bound.lower = bound.lower > ulong.max / operands.minimum ? ulong.max : bound.lower * operands.minimum;
             if (bound.upper > ulong.max / operands.maximum) bound.unknownUpper = true;
             else bound.upper *= operands.maximum;
         }

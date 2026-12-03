@@ -13,8 +13,12 @@ struct Edit {
     string text;
 }
 
+bool before(Edit a, Edit b) {
+    return a.span.begin < b.span.begin || a.span.begin == b.span.begin && a.span.end < b.span.end;
+}
+
 string applyEdits(string source, Edit[] edits) {
-    edits.sort!((a, b) => a.span.begin < b.span.begin);
+    edits.sort!before;
     auto output = appender!string();
     size_t cursor;
     foreach (edit; edits) {

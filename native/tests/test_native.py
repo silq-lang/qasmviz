@@ -345,6 +345,43 @@ last = 0;
         self.assertIn('overlapping quantum alias parts',
                       cli(overlap, '--input=finish=1', '--run', check=False).stderr)
 
+    def test_targeted_broadcasts_pair_variable_length_aliases_and_ranges(self):
+        source = HEADER + """input int[64] last; qubit[4] q; qubit tail; qubit[5] target;
+int[64] stop = last;
+let picked = q[0:stop] ++ tail; stop = 0;
+x picked;
+cx picked, target[last+1:-1:0];
+"""
+        result = json.loads(cli(source, '--clifford-t', '--dump', '--cost', '--json').stdout)
+        self.assertIn('for int __qasmviz_lane_', result['qasm3'])
+        self.assertEqual(result['cx-count'], {'lower': 2, 'upper': 5})
+        for last in (0, 2, 3):
+            run = ('--input=last=' + str(last), '--run', '--json')
+            raw = json.loads(cli(source, *run).stdout)
+            actual = json.loads(cli(result['qasm3'], *run).stdout)
+            self.assertEqual(raw['clbits'], actual['clbits'])
+            for a, b in zip(raw['statevector'], actual['statevector'], strict=True):
+                self.assertEqual(a['basis'], b['basis'])
+                self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']))
+
+    def test_continuous_controlled_euler_broadcast_preserves_lane_order(self):
+        if 'Approximate synthesis: available' not in cli('', '--help').stdout:
+            self.skipTest('GridSynth submodule build is disabled')
+        source = HEADER + """input int[64] last; input float[64] theta; qubit[3] q; qubit tail; qubit target;
+let picked = q[0:last] ++ tail; h picked;
+ctrl @ U(theta,pi/2,0) picked,target;
+"""
+        lowered = cli(source, '--clifford-t', '--eps=1e-5', '--max-loop-variants=1', '--dump').stdout
+        self.assertIn('for int __qasmviz_lane_', lowered)
+        run = ('--input=last=2', '--input=theta=0.37', '--run', '--json')
+        def amplitudes(circuit):
+            return {entry['basis']: complex(entry['re'], entry['im'])
+                    for entry in json.loads(cli(circuit, *run).stdout)['statevector']}
+
+        raw, actual = amplitudes(source), amplitudes(lowered)
+        for basis in raw.keys() | actual.keys():
+            self.assertAlmostEqual(raw.get(basis, 0), actual.get(basis, 0), delta=4e-5)
+
     def test_sparse_simulation_keeps_high_bits_and_controlled_phases(self):
         source = HEADER + """qubit[130] q;
 x q[129]; cx q[129],q[63];
