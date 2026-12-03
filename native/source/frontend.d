@@ -144,6 +144,13 @@ private struct GateArguments {
     Matrix matrix;
 }
 
+private struct TimedBlock {
+    Rational duration;
+    TimingUnit unit;
+    bool global;
+    bool[size_t] wires;
+}
+
 private class Binding {
     Type type;
     size_t size = 1, first, valueWidth, readySlot, exportIndex;
@@ -1669,8 +1676,22 @@ private class Frontend {
     Number* probeDuration(Expr expression) {
         auto bytes = expression.span.end - expression.span.begin;
         auto budget = new ProofBudget(proportionalWork(bytes, 256, 16));
+        try {
+            auto timing = timedBlock(expression.timingBody, budget);
+            return duration(timing.duration, timing.unit);
+        } catch (AnalysisUnavailable) {
+            return null;
+        } catch (SynthesisError) {
+            return null;
+        } catch (ArithmeticLimit) {
+            return null;
+        }
+    }
+
+    TimedBlock timedBlock(Statement[] statements, ProofBudget budget) {
         auto floor = Rational(0), peak = floor;
         TimingUnit unit;
+        bool global_ = false;
         Rational[size_t] clocks;
 
         void addWires(Reference operand, ref bool[size_t] set) {
@@ -1713,6 +1734,7 @@ private class Frontend {
 
         void schedule(Statement[] body) {
             foreach (stmt; body) {
+                budget.spend(1);
                 if (stmt.op == Op.block) {
                     schedule(stmt.body);
                     continue;
@@ -1721,20 +1743,31 @@ private class Frontend {
                 if (stmt.op != Op.barrier && ![Op.delay, Op.gate, Op.box].canFind(stmt.op))
                     throw new AnalysisUnavailable();
                 auto amount = Rational(0);
-                if (stmt.op != Op.barrier) {
-                    checkTiming(stmt.size);
-                    auto knownTime = known(stmt.size);
-                    if (knownTime is null) throw new AnalysisUnavailable();
-                    amount = knownTime.value;
-                    if (!amount.isZero()) {
-                        if (unit && knownTime.timing != unit) throw new AnalysisUnavailable();
-                        unit = knownTime.timing;
-                    }
-                }
+                TimingUnit localUnit;
                 bool global;
                 bool[size_t] wires;
-                footprint(stmt, wires, global);
+                if (stmt.op == Op.box && stmt.size is null) {
+                    auto inner = timedBlock(stmt.body, budget);
+                    amount = inner.duration;
+                    localUnit = inner.unit;
+                    global = inner.global;
+                    wires = inner.wires;
+                } else {
+                    if (stmt.op != Op.barrier) {
+                        checkTiming(stmt.size);
+                        auto knownTime = known(stmt.size);
+                        if (knownTime is null) throw new AnalysisUnavailable();
+                        amount = knownTime.value;
+                        localUnit = knownTime.timing;
+                    }
+                    footprint(stmt, wires, global);
+                }
+                if (!amount.isZero()) {
+                    if (unit && localUnit != unit) throw new AnalysisUnavailable();
+                    unit = localUnit;
+                }
                 if (global) {
+                    global_ = true;
                     floor = peak + amount;
                     peak = floor;
                 } else {
@@ -1747,16 +1780,13 @@ private class Frontend {
             }
         }
 
-        try {
-            schedule(expression.timingBody);
-            return duration(peak, unit ? unit : TimingUnit.ns);
-        } catch (AnalysisUnavailable) {
-            return null;
-        } catch (SynthesisError) {
-            return null;
-        } catch (ArithmeticLimit) {
-            return null;
+        schedule(statements);
+        TimedBlock result = TimedBlock(peak, unit ? unit : TimingUnit.ns, global_);
+        if (!global_) {
+            budget.spend(clocks.length);
+            foreach (wire, _; clocks) result.wires[wire] = true;
         }
+        return result;
     }
 
     static bool integerType(Type type) { return type == Type.int_ || type == Type.uint_; }

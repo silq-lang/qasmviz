@@ -93,6 +93,21 @@ unresolved = durationof({ delay[3ns] q[0]; delay[1dt] q[1]; });
         self.assertEqual(result['gate-count'], {'lower': 0, 'upper': 0})
         self.assertEqual(result['run']['statevector'][0]['basis'], '000')
 
+    def test_durationof_resolves_unconstrained_boxes_with_known_contents(self):
+        source = HEADER + """qubit[3] q;
+output duration elapsed; output duration unknown;
+elapsed = durationof({
+    delay[6ns] q[2];
+    box { delay[3ns] q[0]; box { delay[5ns] q[1]; } }
+    delay[2ns] q[0];
+});
+unknown = durationof({ box { delay[4ns] q[0]; h q[0]; } });
+"""
+        result = json.loads(cli(source, '--run', '--json').stdout)
+        self.assertEqual(result['outputs']['elapsed'], {'unit': 'ns', 'value': {'numerator': 7, 'denominator': 1}})
+        self.assertIsNone(result['outputs']['unknown'])
+        self.assertEqual(result['statevector'][0]['basis'], '000')
+
     def test_width_budget_enables_exact_multi_control_with_clean_ancillas(self):
         source = HEADER + """qubit[5] q; bit b;
 x q[0]; x q[1]; x q[2]; b = measure q[0];
