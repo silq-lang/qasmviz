@@ -1090,6 +1090,30 @@ calibrated_x $0;
         self.assertIn('requires its pulse backend', cli(source, '--clifford-t', '--dump', check=False).stderr)
         self.assertIn('unterminated calibration', cli(HEADER + 'cal { play(signal);', check=False).stderr)
 
+    def test_calibration_results_survive_initialization_assignment_and_inlining(self):
+        source = HEADER + """defcalgrammar "openpulse";
+defcal acquire(angle amplitude) $0 -> bit { return capture_v2(drive, amplitude); }
+bit first = acquire(pi/4) $0;
+bit second;
+acquire(pi/8) $0 -> second;
+def sample(angle amplitude) -> bit { return acquire(amplitude) $0; }
+second = sample(pi/16);
+if (first || second) { t $0; }
+"""
+        report = json.loads(cli(source, '--dump', '--show', '--cost', '--json').stdout)
+        self.assertIn('bit first = acquire', report['qasm3'])
+        self.assertIn('second = acquire', report['qasm3'])
+        self.assertIn('return capture_v2(drive, amplitude);', report['qasm3'])
+        self.assertIn('acquire', report['diagram'])
+        self.assertEqual(report['measurements'], {'lower': 3, 'upper': 3})
+        self.assertEqual(report['t-count'], {'lower': 0, 'upper': None})
+        self.assertNotIn('expected-counts', report)
+        for flags in (('--run',), ('--clifford-t', '--dump')):
+            self.assertIn('requires its pulse backend', cli(source, *flags, check=False).stderr)
+        self.assertIn('cannot represent calibrations', cli(source, '--dump2', check=False).stderr)
+        without_result = source.replace('$0 -> bit {', '$0 {', 1)
+        self.assertIn('undefined value-returning calibration', cli(without_result, check=False).stderr)
+
     def test_subroutines_borrow_register_views_and_return_measurement_registers(self):
         source = HEADER + """const int pairSize = 2;
 def readPair(qubit[pairSize] wires) -> bit[2] {

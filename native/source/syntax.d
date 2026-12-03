@@ -235,6 +235,7 @@ class Statement {
     Type type;
     Direction direction;
     Expr size, value, first, step, last, collection;
+    Expr quantumCall;
     Expr[] loopValues;
     Expr[] dimensions;
     bool constant, needsBraces;
@@ -445,6 +446,18 @@ private struct Parser {
         return result;
     }
 
+    void valueOrQuantumCall(Statement stmt) {
+        auto value = expression();
+        if (next.kind != Kind.word && next.kind != Kind.physical) {
+            stmt.value = value;
+            return;
+        }
+        if ((value.kind != ExprKind.name && value.kind != ExprKind.call) || isPhysical(value.text))
+            throw new Diagnostic(value.span, "expected a calibration call with quantum operands");
+        stmt.quantumCall = value;
+        stmt.wires = operands();
+    }
+
     Statement[] block() {
         require("{");
         Statement[] result;
@@ -509,6 +522,7 @@ private struct Parser {
                 while (next.text != "{") {
                     if (next.kind == Kind.eof || next.text == ";")
                         throw new Diagnostic(next.span, "expected a calibration block");
+                    if (next.text == "->") result.returnsValue = true;
                     take();
                 }
             }
@@ -565,7 +579,7 @@ private struct Parser {
         } else if (accept("return")) {
             result = new Statement(Op.return_, span);
             if (accept("measure")) result.wires = [reference()];
-            else if (next.text != ";") result.value = expression();
+            else if (next.text != ";") valueOrQuantumCall(result);
         } else if (accept("let")) {
             result = new Statement(Op.alias_, span);
             result.name = identifier().text;
@@ -680,7 +694,7 @@ private struct Parser {
                 if (result.direction != Direction.local)
                     throw new Diagnostic(span, "input and output declarations cannot have an initializer");
                 if (accept("measure")) result.wires = [reference()];
-                else result.value = expression();
+                else valueOrQuantumCall(result);
             }
         } else if (accept("reset")) {
             result = new Statement(Op.reset, span);
@@ -721,7 +735,7 @@ private struct Parser {
                 } else {
                     result = new Statement(Op.assign, span);
                     result.name = op.text;
-                    result.value = expression();
+                    valueOrQuantumCall(result);
                 }
                 result.target = head;
             } else {
@@ -760,6 +774,16 @@ private struct Parser {
                 if (next.text != ";") result.wires = operands();
                 else if (hasArguments && result.size is null && !result.modifier.length && !result.modifiers.length && result.name != "gphase")
                     result.op = Op.call;
+                if (accept("->")) {
+                    if (result.op != Op.gate || result.size !is null || result.modifier.length ||
+                        result.modifiers.length || !result.wires.length || result.name == "gphase")
+                        throw new Diagnostic(span, "expected a calibration call before '->'");
+                    result.quantumCall = new Expr(hasArguments ? ExprKind.call : ExprKind.name, head.span, result.name);
+                    result.quantumCall.arguments = result.arguments;
+                    result.op = Op.assign;
+                    result.name = "=";
+                    result.target = reference();
+                }
             }
         }
         result.span.end = require(";").span.end;

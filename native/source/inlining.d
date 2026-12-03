@@ -161,6 +161,14 @@ private class Expander {
         return sizedTypeName(type, expr(width, names));
     }
 
+    string calibrationCall(Statement stmt, Name[string] names) {
+        auto call = stmt.quantumCall;
+        auto args = expressionList(call.arguments, names, true);
+        auto operands = wires(stmt.wires, names);
+        return call.text ~ (call.kind == ExprKind.call ? "(" ~ args.join(", ") ~ ")" : "") ~
+               " " ~ operands.join(", ");
+    }
+
     Name visibleName(string name, Span span, Name[string] names) {
         if (auto binding = name in names) return *binding;
         if (callStack.length && !name.isPhysical &&
@@ -336,7 +344,8 @@ private class Expander {
                     }
                     auto declaration = qualifier ~ type ~ " " ~ binding;
                     if (stmt.value !is null) declaration ~= " = " ~ value(stmt.value, names);
-                    if (stmt.wires.length) declaration ~= " = measure " ~ refText(stmt.wires[0], names);
+                    if (stmt.quantumCall !is null) declaration ~= " = " ~ calibrationCall(stmt, names);
+                    else if (stmt.wires.length) declaration ~= " = measure " ~ refText(stmt.wires[0], names);
                     annotate(stmt);
                     line(declaration ~ ";");
                     if (top && stmt.type == Type.qubit && remainingRegisters && --remainingRegisters == 0)
@@ -393,7 +402,7 @@ private class Expander {
                 case Op.assign:
                     if (names.get(stmt.target.name, Name.init).readonlyArray)
                         throw new Diagnostic(stmt.target.span, "cannot write a readonly array");
-                    auto replacement = value(stmt.value, names);
+                    auto replacement = stmt.quantumCall is null ? value(stmt.value, names) : calibrationCall(stmt, names);
                     line(format!"%s %s %s;"(refText(stmt.target, names), stmt.name, replacement));
                     break;
                 case Op.measure:
@@ -434,7 +443,9 @@ private class Expander {
                         auto text = value(stmt.value, names);
                         line(frame.destination ~ " = " ~ text ~ ";");
                     }
-                    if (stmt.wires.length) line(frame.destination ~ " = measure " ~ refText(stmt.wires[0], names) ~ ";");
+                    if (stmt.quantumCall !is null)
+                        line(frame.destination ~ " = " ~ calibrationCall(stmt, names) ~ ";");
+                    else if (stmt.wires.length) line(frame.destination ~ " = measure " ~ refText(stmt.wires[0], names) ~ ";");
                     if (frame.finished.length) {
                         line(frame.finished ~ " = true;");
                         line("break;");

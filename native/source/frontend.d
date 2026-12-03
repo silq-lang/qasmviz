@@ -270,6 +270,7 @@ private class Frontend {
     Induction[Statement] inductions;
     Statement[string] externs;
     bool[string] calibrated;
+    bool[string] calibratedReadouts;
     bool[string] localNames;
 
 
@@ -1512,6 +1513,20 @@ private class Frontend {
         if (hasTarget) validateBitTargets(target, requireBinding(target));
     }
 
+    void checkCalibrationResult(Statement stmt, ref Bound[string] counts) {
+        auto call = stmt.quantumCall;
+        if (call.text !in calibratedReadouts)
+            throw new Diagnostic(call.span, "undefined value-returning calibration " ~ call.text);
+        if (targeted || options.simulate)
+            throw new Diagnostic(call.span, "calibration " ~ call.text ~ " requires its pulse backend");
+        foreach (operand; stmt.wires) operandSize(operand, Type.qubit);
+        foreach (argument; call.arguments) checkExpr(argument);
+        opaquePulses = result.dynamic = true;
+        add(counts, "measurements", 1);
+        add(counts, "t-count", 0);
+        counts["t-count"].unknownUpper = true;
+    }
+
     void validateBitTargets(Reference operand, Binding binding) {
         if (!binding.bitView.length) return;
         size_t[] offsets;
@@ -1890,6 +1905,7 @@ private class Frontend {
             case Op.defcal:
                 if (scopes.length != 1) throw new Diagnostic(stmt.span, "calibration definitions require global scope");
                 calibrated[stmt.name] = true;
+                if (stmt.returnsValue) calibratedReadouts[stmt.name] = true;
                 break;
             case Op.cal:
                 if (targeted || options.simulate)
@@ -1927,6 +1943,7 @@ private class Frontend {
                     throw new Diagnostic(stmt.span, "assignment requires a mutable classical variable");
                 ++target.writes;
                 checkExpr(stmt.target.index);
+                if (stmt.quantumCall !is null) checkCalibrationResult(stmt, counts);
                 Binding[] inputs;
                 checkExpr(stmt.value, inferGateValues && trackValue(target) ? &inputs : null);
                 if (target.bitView.length && !slice(stmt.target.index))
@@ -1936,6 +1953,8 @@ private class Frontend {
                         validateArrayAddress(stmt.target, target);
                     else {
                         if (stmt.name != "=") throw new Diagnostic(stmt.span, "array assignment requires '='");
+                        if (stmt.quantumCall !is null)
+                            throw new Diagnostic(stmt.span, "a calibration result requires a scalar or bit target");
                         try {
                             auto shape = stmt.target.index is null ? target.dimensions :
                                 arraySection(stmt.target.index, target, null, true).shape;
@@ -1958,7 +1977,10 @@ private class Frontend {
                         staticOffset(stmt.target.index, target.valueWidth);
                     else index(stmt.target, target);
                 }
-                if (inferGateValues) inferAssignment(stmt, target, inputs);
+                if (inferGateValues) {
+                    if (stmt.quantumCall is null) inferAssignment(stmt, target, inputs);
+                    else forgetValues(target);
+                }
                 result.dynamic = true;
                 break;
             case Op.measure:
@@ -2374,6 +2396,11 @@ private class Frontend {
             throw new Diagnostic(stmt.span, "duplicate declaration of " ~ stmt.name);
         if (stmt.direction != Direction.local && (scopes.length != 1 || stmt.type == Type.qubit))
             throw new Diagnostic(stmt.span, "input and output require global classical declarations");
+        if (stmt.quantumCall !is null) {
+            if (stmt.constant || stmt.dimensions.length || stmt.type == Type.qubit)
+                throw new Diagnostic(stmt.span, "a calibration result requires a mutable scalar or bit target");
+            checkCalibrationResult(stmt, counts);
+        }
         if (stmt.direction == Direction.input) {
             declaredInputs[stmt.name] = true;
             if (auto literal = stmt.name in options.inputs) bindInput(stmt, *literal);
@@ -2471,7 +2498,7 @@ private class Frontend {
         scopes[$-1][stmt.name] = binding;
         if (scopes.length > 1) localNames[stmt.name] = true;
         destinations[stmt] = binding;
-        if (stmt.wires.length) {
+        if (stmt.wires.length && stmt.quantumCall is null) {
             checkMeasurement(stmt.wires[0], Reference(stmt.span, stmt.name), true);
             add(counts, "measurements", operandSize(stmt.wires[0], Type.qubit));
         }
@@ -3156,6 +3183,7 @@ private class Frontend {
         foreach (stmt; statements) {
             if (statics.flow == Flow.end_) break;
             spendSchedule();
+            if (stmt.quantumCall !is null) throw new AnalysisUnavailable();
             ScheduleNode node;
             switch (stmt.op) {
                 case Op.include, Op.alias_, Op.nop, Op.extern_, Op.grammar, Op.defcal, Op.pragma_: break;
@@ -3502,6 +3530,7 @@ private class Frontend {
                     continue;
                 }
                 if (++executed > 65536) throw new AnalysisUnavailable();
+                if (stmt.quantumCall !is null) throw new AnalysisUnavailable();
                 final switch (stmt.op) {
                     case Op.include, Op.alias_, Op.nop, Op.extern_, Op.grammar, Op.defcal, Op.pragma_: break;
                     case Op.barrier:
@@ -4118,6 +4147,10 @@ private class Frontend {
 
         void block(Statement[] statements) {
             foreach (stmt; statements) {
+                if (stmt.quantumCall !is null) {
+                    diagram.note(text(stmt.span), affected(stmt));
+                    continue;
+                }
                 switch (stmt.op) {
                     case Op.if_:
                         auto label = format!"%s"(labels++);
@@ -4347,6 +4380,7 @@ private class Frontend {
         foreach (stmt; statements) {
             if (statics.flow == Flow.end_) return;
             if (stmt.annotations.length) throw new Qasm2ExportError("OpenQASM 2 cannot represent annotations");
+            if (stmt.quantumCall !is null) throw new Qasm2ExportError("OpenQASM 2 cannot represent calibrations");
             writer.step();
             final switch (stmt.op) {
                 case Op.include, Op.alias_, Op.nop:
