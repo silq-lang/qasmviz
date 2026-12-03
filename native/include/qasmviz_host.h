@@ -32,8 +32,9 @@ int qasmviz_host_call_v1(const char *name, const char *arguments,
 
 /*
  * Optional ideal simulation model for a pulse-only gate or readout. context
- * is a JSON object containing kind (gate or readout), grammar, the selected defcal source in definition,
- * qubits in operand order, arguments encoded as above, and duration or null.
+ * is a JSON object containing kind (gate or readout), grammar, the selected
+ * defcal source in definition, qubits in operand order, arguments encoded
+ * as above, and duration or null.
  *
  * Return a JSON object with unitary set to null for identity or to a square
  * matrix of complex values. The first quantum operand is the low bit of
@@ -43,6 +44,8 @@ int qasmviz_host_call_v1(const char *name, const char *arguments,
  * An inline cal block uses name "cal" and kind "inline". Its context has
  * the source in definition and visible scalar values in captures. The
  * model may supply qubits for its unitary and updates keyed by capture name.
+ * A compile-time timing probe uses kind "duration". This query has no
+ * execution effects and returns an object with duration or null.
  * The status and reply buffer follow the extern convention.
  */
 int qasmviz_pulse_call_v1(const char *name, const char *context,

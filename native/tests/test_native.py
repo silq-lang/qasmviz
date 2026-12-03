@@ -2801,6 +2801,38 @@ cal { waveform_flip(q); }
             forbidden = cli(source + 'cal { try_write_input(); }', *run, check=False)
             self.assertIn('pulse model cannot write capture offset', forbidden.stderr)
 
+    def test_durationof_queries_host_pulse_models_for_calibrated_timing(self):
+        if not which('cc'):
+            self.skipTest('C compiler required for a test pulse library')
+        plugin = r'''
+#include "qasmviz_host.h"
+#include <string.h>
+int qasmviz_pulse_call_v1(const char *name, const char *context, const char **reply, size_t *size) {
+    static const char pulse[] = "{\"duration\":{\"unit\":\"ns\",\"value\":{\"numerator\":5,\"denominator\":2}}}";
+    static const char readout[] = "{\"duration\":{\"unit\":\"ns\",\"value\":{\"numerator\":4,\"denominator\":1}}}";
+    static const char unknown[] = "{\"duration\":null}";
+    if (!strstr(context, "\"kind\":\"duration\"") && !strstr(context, "\"kind\": \"duration\"")) return 1;
+    *reply = !strcmp(name, "lag") ? pulse : !strcmp(name, "read_lat") ? readout : unknown;
+    *size = strlen(*reply);
+    return 0;
+}
+'''
+        source = HEADER + """defcalgrammar "openpulse";
+defcal lag(angle theta) $0 { play(theta); }
+defcal read_lat $1 -> bit { return capture(); }
+defcal unresolved $0 {}
+output duration elapsed; output duration missing;
+elapsed = durationof({ lag(pi/4) $0; delay[2ns] $0; bit value = read_lat $1; });
+missing = durationof({ unresolved $0; });
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            host = host_option(directory, plugin)
+            report = json.loads(cli(source, host, '--run', '--json').stdout)
+            self.assertEqual(report['outputs'], {
+                'elapsed': {'unit': 'ns', 'value': {'numerator': 9, 'denominator': 2}},
+                'missing': None,
+            })
+
     def test_builtin_measure_preserves_calibrated_result_types_and_wire_addresses(self):
         calibrations = HEADER + """defcalgrammar "openpulse";
 defcal measure $3 -> complex[float[32]] { return capture_v2(drive); }

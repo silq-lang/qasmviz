@@ -2783,12 +2783,36 @@ private class Frontend {
         }
 
         void calibratedSchedule(Statement stmt) {
+            if (stmt.modifiers.length) throw new AnalysisUnavailable();
+            auto call = stmt.quantumCall;
+            auto name = call !is null ? call.text : stmt.op == Op.measure ? "measure" :
+                stmt.op == Op.reset ? "reset" : canonicalName(stmt.name);
+            auto expressions = call !is null ? call.arguments : stmt.arguments;
+            if (!stmt.modifier.length) {
+                auto calibrationName = stmt.op == Op.gate ? stmt.name : name;
+                if (calibrationName in calibrated) {
+                    foreach (expr; expressions) checkExpr(expr);
+                    auto matches = matchingCalibrations(calibrationName, expressions, stmt.wires,
+                                                        stmt.op == Op.measure || call !is null, true);
+                    if (matches.length) {
+                        if (!hasPulseModel() || matches.length != 1) throw new AnalysisUnavailable();
+                        auto calibration = matches[0];
+                        eachGateLane(stmt, (lane) {
+                            size_t[] ids;
+                            bool[size_t] touched;
+                            foreach (wire; lane) {
+                                ids ~= wire & ~physicalTag;
+                                touched[wire] = true;
+                            }
+                            auto value = pulseDuration(calibrationName, calibration, expressions, ids, stmt.span);
+                            place(value.value, value.timing, touched);
+                        });
+                        return;
+                    }
+                }
+            }
             auto layout = options.hardware.layout;
-            if (layout is null || stmt.modifiers.length ||
-                stmt.op == Op.measure && (anyMeasureCalibration !is null || physicalMeasureCalibrations.length))
-                throw new AnalysisUnavailable();
-            auto name = stmt.op == Op.measure ? "measure" : stmt.op == Op.reset ? "reset" : canonicalName(stmt.name);
-            if (name in calibrated) throw new AnalysisUnavailable();
+            if (layout is null || call !is null) throw new AnalysisUnavailable();
             if (stmt.op != Op.gate) {
                 eachAddress(stmt.wires[0], (wire) {
                     auto id = wire & ~physicalTag;
@@ -2802,7 +2826,7 @@ private class Frontend {
             Signature spec;
             if (!signature(name, spec) || stmt.wires.length != spec.wires + (stmt.modifier.length ? 1 : 0) ||
                 stmt.arguments.length != spec.arguments) throw new AnalysisUnavailable();
-            foreach (argument; stmt.arguments) checkExpr(argument);
+            foreach (argument; expressions) checkExpr(argument);
             GateArguments arguments;
             bool haveArguments;
             eachGateLane(stmt, (lane) {
@@ -2848,6 +2872,11 @@ private class Frontend {
             scope(exit) if (openScope) scopes.length -= 1;
             foreach (stmt; body) {
                 budget.spend(1);
+                if (stmt.quantumCall !is null) {
+                    if (!useCalibrations) throw new AnalysisUnavailable();
+                    calibratedSchedule(stmt);
+                    continue;
+                }
                 if (stmt.op == Op.declare || stmt.op == Op.alias_) {
                     if (stmt.name in scopes[$-1]) throw new Diagnostic(stmt.span, "duplicate declaration of " ~ stmt.name);
                     Binding binding;
@@ -7229,6 +7258,7 @@ private class Frontend {
             if (parameter.access == ArrayAccess.mutable_)
                 throw new Diagnostic(argument.span, "pulse simulation requires a readonly array parameter");
             if (parameter.access == ArrayAccess.readonly_) {
+                if (shot is null) throw new AnalysisUnavailable();
                 values ~= externArrayInput(argument, externArray(argument, parameter, shot), shot);
                 continue;
             }
@@ -7296,16 +7326,28 @@ private class Frontend {
     }
 
     JSONValue requestPulse(string name, CalibrationSignature* calibration, JSONValue arguments,
-                           size_t[] indices, Number* requestedDuration) {
+                           size_t[] indices, Number* requestedDuration, bool durationQuery = false) {
         auto span = calibration.definition.span;
         return options.host.callPulse(name, JSONValue([
-            "kind": JSONValue(calibration.result is null ? "gate" : "readout"),
+            "kind": JSONValue(durationQuery ? "duration" : calibration.result is null ? "gate" : "readout"),
             "grammar": pulseGrammar(),
             "definition": JSONValue(program.source[span.begin .. span.end]),
             "arguments": arguments,
             "qubits": JSONValue(indices),
             "duration": scalarOutput(Type.duration, requestedDuration),
         ]));
+    }
+
+    Number* pulseDuration(string name, CalibrationSignature* calibration, Expr[] arguments,
+                          size_t[] indices, Span span) {
+        Number* value;
+        try {
+            auto data = pulseArguments(arguments, calibration, null);
+            auto reply = requestPulse(name, calibration, data, indices, null, true);
+            value = externResult(scalarType(Type.duration, null, span), reply["duration"], span);
+        } catch (Exception) { throw new AnalysisUnavailable(); }
+        if (value.value < Rational(0)) throw new Diagnostic(span, "pulse model duration must be nonnegative");
+        return value;
     }
 
     void simulatePulseBlock(Statement stmt, Shot shot) {
