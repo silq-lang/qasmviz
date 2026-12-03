@@ -1023,16 +1023,16 @@ private class Frontend {
                           width == 32 ? 32 : 64);
     }
 
-    Binding externType(Type type, Expr declaration, Span span, bool arrayElement = false) {
+    Binding scalarType(Type type, Expr declaration, Span span, bool arrayElement = false) {
         auto binding = new Binding;
         binding.type = type;
         if (declaration is null) return binding;
         checkExpr(declaration);
-        auto width = integer(declaration, "extern width must be a constant integer");
+        auto width = integer(declaration, "type width must be a constant integer");
         if (width <= 0 || width > 4096 || type == Type.bool_ || type == Type.duration || type == Type.stretch)
-            throw new Diagnostic(span, "invalid extern type width");
+            throw new Diagnostic(span, "invalid type width");
         if ((type == Type.float_ || type == Type.complex_) && width != 32 && width != 64)
-            throw new Diagnostic(span, "extern floating-point width must be 32 or 64");
+            throw new Diagnostic(span, "floating-point width must be 32 or 64");
         if (type == Type.bit && !arrayElement) {
             binding.array = true;
             binding.size = cast(size_t)width;
@@ -1041,7 +1041,7 @@ private class Frontend {
     }
 
     ExternalParameter externParameter(Formal formal, Span span) {
-        auto type = externType(formal.type, formal.width, span, formal.access != ArrayAccess.none);
+        auto type = scalarType(formal.type, formal.width, span, formal.access != ArrayAccess.none);
         ExternalParameter result = ExternalParameter(type, formal.access);
         if (formal.access == ArrayAccess.none) return result;
         if (formal.rank is null) {
@@ -2249,9 +2249,43 @@ private class Frontend {
             });
         }
 
-        void schedule(Statement[] body) {
+        void schedule(Statement[] body, bool openScope = true) {
+            if (openScope) scopes.length += 1;
+            scope(exit) if (openScope) scopes.length -= 1;
             foreach (stmt; body) {
                 budget.spend(1);
+                if (stmt.op == Op.declare || stmt.op == Op.alias_) {
+                    if (stmt.name in scopes[$-1]) throw new Diagnostic(stmt.span, "duplicate declaration of " ~ stmt.name);
+                    Binding binding;
+                    if (stmt.op == Op.declare) {
+                        if (!stmt.constant || stmt.direction != Direction.local || stmt.type == Type.qubit ||
+                            stmt.dimensions.length || stmt.wires.length || stmt.quantumCall !is null)
+                            throw new AnalysisUnavailable();
+                        binding = scalarType(stmt.type, stmt.size, stmt.span);
+                        checkExpr(stmt.value);
+                        binding.value = scalarValue(known(stmt.value), binding);
+                        binding.immutableValue = true;
+                    } else {
+                        binding = new Binding;
+                        binding.type = Type.qubit;
+                        binding.array = stmt.wires.length > 1;
+                        bool[size_t] used;
+                        foreach (operand; stmt.wires) {
+                            if (operand.name.isPhysical) throw new Diagnostic(operand.span, "a physical qubit cannot be aliased");
+                            auto source = requireBinding(operand);
+                            if (source.type != Type.qubit) throw new AnalysisUnavailable();
+                            binding.array |= operand.index is null ? source.array : slice(operand.index);
+                            eachAddress(operand, (wire) {
+                                if (wire in used) throw new Diagnostic(operand.span, "overlapping quantum alias parts");
+                                used[wire] = true;
+                                binding.wireView ~= Wire(wire, "");
+                            });
+                        }
+                        binding.size = binding.wireView.length;
+                    }
+                    scopes[$-1][stmt.name] = binding;
+                    continue;
+                }
                 if (stmt.op == Op.block) {
                     schedule(stmt.body);
                     continue;
@@ -2262,13 +2296,13 @@ private class Frontend {
                     auto values = domain(stmt, null, max(1, budget.remaining));
                     if (!values.known || !values.complete || values.length > budget.remaining)
                         throw new AnalysisUnavailable();
-                    scopes.length += 1;
-                    scope(exit) scopes.length -= 1;
-                    scopes[$-1][stmt.name] = iterator;
                     foreach (i; 0 .. values.length) {
                         budget.spend(1);
+                        scopes.length += 1;
+                        scope(exit) scopes.length -= 1;
+                        scopes[$-1][stmt.name] = iterator;
                         iterator.value = iteratorValue(iterator, values.at(i), stmt.span);
-                        schedule(stmt.body);
+                        schedule(stmt.body, false);
                     }
                     continue;
                 }
@@ -2715,7 +2749,7 @@ private class Frontend {
                     foreign.parameters ~= externParameter(argument, stmt.span);
                     foreign.writesArrays |= argument.access == ArrayAccess.mutable_;
                 }
-                if (stmt.returnsValue) foreign.result = externType(stmt.type, stmt.size, stmt.span);
+                if (stmt.returnsValue) foreign.result = scalarType(stmt.type, stmt.size, stmt.span);
                 externs[stmt.name] = foreign;
                 break;
             case Op.expression_:

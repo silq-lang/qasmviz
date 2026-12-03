@@ -135,6 +135,27 @@ elapsed = durationof({ delay[5ns] q[0]; gphase(pi/4); x[3ns] q; delay[4ns] q[1];
         result = json.loads(cli(source, '--run', '--json').stdout)
         self.assertEqual(result['outputs']['elapsed'], {'unit': 'ns', 'value': {'numerator': 8, 'denominator': 1}})
 
+    def test_durationof_resolves_local_constants_and_inlined_broadcast_aliases(self):
+        source = HEADER + """gate tick w { delay[2ns] w; x[3ns] w; }
+qubit[3] q;
+const duration wait = 30ns;
+output duration elapsed; output duration outside;
+elapsed = durationof({
+    const duration wait = 5ns;
+    let selected = q[{2,0}];
+    delay[wait] selected;
+    tick selected;
+    for int i in [0:2] { const duration tail = 2ns; delay[tail] q[i]; }
+});
+outside = wait;
+"""
+        result = json.loads(cli(source, '--cost', '--run', '--json').stdout)
+        self.assertEqual(result['run']['outputs'], {
+            'elapsed': {'unit': 'ns', 'value': {'numerator': 12, 'denominator': 1}},
+            'outside': {'unit': 'ns', 'value': {'numerator': 30, 'denominator': 1}},
+        })
+        self.assertEqual(result['gate-count'], {'lower': 0, 'upper': 0})
+
     def test_fixed_box_rejects_an_explicit_schedule_that_cannot_fit(self):
         body = 'delay[6ns] q[0]; delay[7ns] q[1]; barrier q; delay[2ns] q[0];'
         for bound, succeeds in [('9ns', True), ('8ns', False), ('8dt', True), ('0dt', False)]:
