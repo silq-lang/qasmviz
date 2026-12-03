@@ -20,7 +20,8 @@ import optimize : Edit, GateSite, applyEdits, simplifyGates;
 import probability : AnalysisUnavailable, ExactVector, ProofBudget, Quadratic;
 import routing : FezLayout;
 import static_costs : staticCosts;
-import unitary : euler, eulerGate, transformEigenphases, unitary;
+import unitary : Complex64, Matrix, cis, euler, eulerGate, transformEigenphases, unitary, withPhase;
+import std.complex : arg;
 import std.algorithm : canFind, max, min, sort;
 import std.array : appender, join, replace;
 import std.bigint : BigInt;
@@ -125,6 +126,11 @@ private struct Domain {
 }
 
 private enum Flow { normal = 1, break_ = 2, continue_ = 4, end_ = 8 }
+
+private struct PoweredDefinition {
+    Statement[] body;
+    Binding[] parameters;
+}
 
 private class Binding {
     Type type;
@@ -273,6 +279,7 @@ private class Frontend {
     Statement[string] externs;
     bool[string] calibrated;
     bool[string] calibratedReadouts;
+    PoweredDefinition[string] poweredDefinitions;
     bool[string] localNames;
 
 
@@ -431,6 +438,7 @@ private class Frontend {
         auto statics = new Shot();
 
         void remap(Statement stmt) {
+            if (stmt.op == Op.gateDef) return;
             if (stmt.op != Op.alias_) {
                 foreach (operand; stmt.wires) {
                     auto original = scalarWire(operand, statics);
@@ -2052,7 +2060,10 @@ private class Frontend {
                 return nested(stmt.body, counts);
             case Op.for_, Op.while_:
                 return loop(stmt, counts);
-            case Op.gateDef, Op.subroutine, Op.return_:
+            case Op.gateDef:
+                declarePoweredGate(stmt);
+                break;
+            case Op.subroutine, Op.return_:
                 throw new Diagnostic(stmt.span, "unresolved user-defined operation");
             case Op.break_, Op.continue_:
                 if (!loopDepth) throw new Diagnostic(stmt.span, "loop control requires an enclosing loop");
@@ -2709,27 +2720,82 @@ private class Frontend {
 
     bool recognizedGate(string name) {
         Signature spec;
-        return signature(name, spec);
+        return signature(name, spec) || name in poweredDefinitions;
     }
 
-    void gate(Statement stmt, ref Bound[string] counts) {
-        checkTiming(stmt.size);
-        Signature spec;
-        auto standard = signature(stmt.name, spec);
+    void normalizeGateModifiers(Statement stmt) {
         if (stmt.modifiers.length) {
             auto first = stmt.modifiers[0];
             if (!stmt.modifier.length && first.parameter is null && (first.name == "ctrl" || first.name == "negctrl")) {
                 stmt.modifier = first.name;
                 stmt.modifiers = stmt.modifiers[1 .. $];
             }
-            if (!eulerGate(stmt.name) || stmt.modifiers.canFind!(mod => mod.name != "pow" && mod.name != "inv"))
+            if (!(eulerGate(stmt.name) || stmt.name in poweredDefinitions) ||
+                stmt.modifiers.canFind!(mod => mod.name != "pow" && mod.name != "inv"))
                 throw new Diagnostic(stmt.span, "unresolved gate modifier");
         }
+    }
+
+    void declarePoweredGate(Statement stmt) {
+        if (scopes.length != 1 || lookup(stmt.name) !is null || stmt.name in externs ||
+            stmt.name in poweredDefinitions || !stmt.formals.length || stmt.formals[$-1].type != Type.qubit)
+            throw new Diagnostic(stmt.span, "powered gate requires a unique global single-qubit definition");
+        scopes.length += 1;
+        scope(exit) scopes.length -= 1;
+        Binding[] parameters;
+        foreach (formal; stmt.formals[0 .. $-1]) {
+            if (formal.type != Type.angle || formal.name in scopes[$-1])
+                throw new Diagnostic(stmt.span, "invalid parameter in a powered gate");
+            auto binding = new Binding;
+            binding.type = Type.angle;
+            binding.name = formal.name;
+            scopes[$-1][formal.name] = binding;
+            parameters ~= binding;
+        }
+        auto wire = stmt.formals[$-1].name;
+        void validate(Statement[] body) {
+            foreach (item; body) {
+                if (item.op == Op.block) {
+                    validate(item.body);
+                    continue;
+                }
+                if ([Op.barrier, Op.nop, Op.delay, Op.pragma_].canFind(item.op)) continue;
+                if (item.op != Op.gate)
+                    throw new Diagnostic(item.span, "real powers of custom gates need a straight-line unitary");
+                normalizeGateModifiers(item);
+                Signature spec;
+                if (auto other = item.name in poweredDefinitions) spec = Signature(1, other.parameters.length);
+                else if (!signature(item.name, spec) || (!stdgates && item.name != "U" && item.name != "gphase"))
+                    throw new Diagnostic(item.span, "undefined gate in powered definition " ~ item.name);
+                auto width = spec.wires + (item.modifier.length ? 1 : 0);
+                if (width > 1 || item.wires.length != width || item.arguments.length != spec.arguments ||
+                    width && (item.wires[0].name != wire || item.wires[0].index !is null))
+                    throw new Diagnostic(item.span, "a powered gate must act on its single formal qubit");
+                foreach (argument; item.arguments) checkExpr(argument);
+                foreach (modifier; item.modifiers) checkExpr(modifier.parameter);
+            }
+        }
+        validate(stmt.body);
+        poweredDefinitions[stmt.name] = PoweredDefinition(stmt.body, parameters);
+        if (targeted) {
+            auto original = stmt.span;
+            if (stmt.annotations.length) original.begin = stmt.annotations[0].begin;
+            edits ~= Edit(original, "");
+        }
+    }
+
+    void gate(Statement stmt, ref Bound[string] counts) {
+        checkTiming(stmt.size);
+        Signature spec;
+        auto standard = signature(stmt.name, spec);
+        auto custom = stmt.name in poweredDefinitions;
+        if (custom !is null) spec = Signature(1, custom.parameters.length);
+        normalizeGateModifiers(stmt);
         auto pulseOnly = (!standard || stmt.size !is null) && (stmt.name in calibrated) !is null;
         if (pulseOnly && (targeted || options.simulate))
             throw new Diagnostic(stmt.span, "gate " ~ stmt.name ~ " requires its pulse backend");
-        if ((!standard && !pulseOnly) || lookup(stmt.name) !is null ||
-            (!pulseOnly && !stdgates && stmt.name != "U" && stmt.name != "gphase"))
+        if ((!standard && !pulseOnly && custom is null) || lookup(stmt.name) !is null ||
+            (custom is null && !pulseOnly && !stdgates && stmt.name != "U" && stmt.name != "gphase"))
             throw new Diagnostic(stmt.span, format!"unsupported or undefined gate '%s'"(stmt.name));
         if (pulseOnly) {
             spec = Signature(stmt.wires.length, stmt.arguments.length);
@@ -2974,14 +3040,57 @@ private class Frontend {
                 auto radians = numericValue(arg, shot);
                 if (!isFinite(radians))
                     throw new SynthesisError(arg.span, "expected a finite constant rotation angle");
-                double step = cast(double) PI / 4;
-                auto turns = round(radians / step);
-                if (abs(turns) <= 1_000_000 && radians == turns * step)
-                    angles ~= Angle(Rational(cast(long) turns) / Rational(4));
-                else angles ~= Angle(radians);
+                angles ~= angleFromRadians(radians);
             }
         }
         return stmt.modifiers.length ? poweredEuler(stmt, angles, shot) : angles;
+    }
+
+    static Angle angleFromRadians(double radians) {
+        double step = cast(double)PI / 4;
+        auto turns = round(radians / step);
+        if (abs(turns) <= 1_000_000 && radians == turns * step)
+            return Angle(Rational(cast(long)turns) / Rational(4));
+        return Angle(radians);
+    }
+
+    Matrix gateMatrix(PoweredDefinition definition, Angle[] arguments) {
+        auto shot = new Shot();
+        foreach (i, binding; definition.parameters) {
+            auto angle = arguments[i];
+            shot.values[binding] = angle.exact ? new Number(angle.turnsOfPi, true, true) : floatingNumber(angle.numeric());
+        }
+        auto matrix = Matrix.identity(2);
+        void apply(Statement[] body) {
+            foreach (item; body) {
+                if (item.op == Op.block) {
+                    apply(item.body);
+                    continue;
+                }
+                if (item.op != Op.gate) continue;
+                auto angles = anglesOf(item, shot);
+                double[] parameters;
+                foreach (angle; angles) {
+                    auto radians = angle.numeric();
+                    if (!isFinite(radians)) throw new SynthesisError(item.span, "powered gate needs finite angles");
+                    parameters ~= radians;
+                }
+                Matrix operation;
+                if (item.modifiers.length) {
+                    operation = withPhase(unitary("u3", parameters[0 .. 3]), parameters[3]);
+                } else if (item.name == "gphase") {
+                    operation = Matrix.identity(2);
+                    auto phase = cis(parameters[0]);
+                    if (item.modifier != "ctrl") operation.at(0, 0) = phase;
+                    if (item.modifier != "negctrl") operation.at(1, 1) = phase;
+                } else if (auto other = item.name in poweredDefinitions) {
+                    operation = gateMatrix(*other, angles);
+                } else operation = unitary(item.name, parameters);
+                matrix = operation * matrix;
+            }
+        }
+        apply(definition.body);
+        return matrix;
     }
 
     Angle[] poweredEuler(Statement stmt, Angle[] angles, Shot shot) {
@@ -3026,19 +3135,29 @@ private class Frontend {
         }
 
         auto zero = Angle(Rational(0));
-        if (stmt.name != "u2" && angles[0].exact && angles[0].turnsOfPi.isInteger() &&
+        if (eulerGate(stmt.name) && stmt.name != "u2" && angles[0].exact && angles[0].turnsOfPi.isInteger() &&
             angles[0].turnsOfPi.numerator % 2 == 0) {
             auto base = stmt.name == "U" ? zero : angles[0].half();
             auto a = transform(base), b = transform(base.add(angles[1]).add(angles[2]));
             return [zero, zero, b.add(a.negated()), a];
         }
-        double[] original;
-        foreach (angle; angles) original ~= angle.numeric();
-        auto matrix = transformEigenphases(unitary(stmt.name, original), (phase) => transform(Angle(phase)).numeric());
-        auto result = euler(matrix);
+        Matrix base;
+        if (auto custom = stmt.name in poweredDefinitions) {
+            base = gateMatrix(*custom, angles);
+            if (base.at(0, 1) == Complex64(0, 0) && base.at(1, 0) == Complex64(0, 0)) {
+                auto a = transform(angleFromRadians(arg(base.at(0, 0))));
+                auto b = transform(angleFromRadians(arg(base.at(1, 1))));
+                return [zero, zero, b.add(a.negated()), a];
+            }
+        } else {
+            double[] original;
+            foreach (angle; angles) original ~= angle.numeric();
+            base = unitary(stmt.name, original);
+        }
+        auto result = euler(transformEigenphases(base, (phase) => transform(Angle(phase)).numeric()));
         Angle[] output;
         foreach (value; [result.theta, result.phi, result.lambda, result.phase])
-            output ~= value ? Angle(value) : zero;
+            output ~= angleFromRadians(value);
         return output;
     }
 
@@ -3416,7 +3535,7 @@ private class Frontend {
             if (stmt.quantumCall !is null) throw new AnalysisUnavailable();
             ScheduleNode node;
             switch (stmt.op) {
-                case Op.include, Op.alias_, Op.nop, Op.extern_, Op.grammar, Op.defcal, Op.pragma_, Op.expression_: break;
+                case Op.include, Op.alias_, Op.nop, Op.extern_, Op.grammar, Op.defcal, Op.pragma_, Op.expression_, Op.gateDef: break;
                 case Op.end_:
                     if (arm) throw new AnalysisUnavailable();
                     statics.flow = Flow.end_;
@@ -3764,7 +3883,7 @@ private class Frontend {
                 if (++executed > 65536) throw new AnalysisUnavailable();
                 if (stmt.quantumCall !is null) throw new AnalysisUnavailable();
                 final switch (stmt.op) {
-                    case Op.include, Op.alias_, Op.nop, Op.extern_, Op.grammar, Op.defcal, Op.pragma_: break;
+                    case Op.include, Op.alias_, Op.nop, Op.extern_, Op.grammar, Op.defcal, Op.pragma_, Op.gateDef: break;
                     case Op.barrier:
                         if (shot.exact !is null) shot.clock.apply(Layer(affected(stmt)));
                         break;
@@ -3834,7 +3953,7 @@ private class Frontend {
                     case Op.expression_:
                         known(stmt.value, shot);
                         break;
-                    case Op.gateDef, Op.subroutine, Op.return_, Op.cal:
+                    case Op.subroutine, Op.return_, Op.cal:
                         throw new AnalysisUnavailable();
                     case Op.break_:
                         shot.flow = Flow.break_;
@@ -4633,7 +4752,7 @@ private class Frontend {
             if (stmt.quantumCall !is null) throw new Qasm2ExportError("OpenQASM 2 cannot represent calibrations");
             writer.step();
             final switch (stmt.op) {
-                case Op.include, Op.alias_, Op.nop:
+                case Op.include, Op.alias_, Op.nop, Op.gateDef:
                     break;
                 case Op.pragma_:
                     throw new Qasm2ExportError("OpenQASM 2 cannot represent pragmas");
@@ -4751,7 +4870,7 @@ private class Frontend {
                     throw new Qasm2ExportError("OpenQASM 2 cannot express dynamic loops or loop exits");
                 case Op.assign:
                     throw new Qasm2ExportError("OpenQASM 2 cannot express classical assignments");
-                case Op.gateDef, Op.subroutine, Op.return_:
+                case Op.subroutine, Op.return_:
                     throw new Qasm2ExportError("unresolved source definition");
             }
         }

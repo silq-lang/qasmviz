@@ -164,6 +164,31 @@ class OracleTests(unittest.TestCase):
             compiled = subprocess.check_output([BINARY, '--clifford-t', '--dump'], input=source, text=True)
             np.testing.assert_allclose(Operator(parse(compiled)).data, np.diag([1, phase, 1, phase]), atol=1e-12)
 
+    def test_user_defined_gate_roots_retain_relative_phase_in_export(self):
+        import json
+        from qiskit import QuantumCircuit, qasm2
+        from qiskit.circuit.library import UnitaryGate
+
+        reference = QuantumCircuit(1)
+        reference.h(0)
+        reference.p(0.77, 0)
+        reference.h(0)
+        reference.global_phase = 0.14
+        expected = Operator(UnitaryGate(Operator(reference).data).control(ctrl_state=0)).data
+        source = ('OPENQASM 3.0; include "stdgates.inc"; const float before = 0.2; '
+                  'gate own(theta) wire { h wire; p(theta) wire; h wire; gphase(before); } '
+                  'qubit[2] q; negctrl @ pow(0.7) @ own(1.1) q[0],q[1];')
+        report = json.loads(subprocess.check_output([BINARY, '--cz-rx', '--dump', '--dump2', '--json'],
+                                                    input=source, text=True))
+        source3 = report['qasm3'].replace('const float before = 0.2;', '')
+        np.testing.assert_allclose(Operator(parse(source3)).data, expected, atol=1e-12, rtol=0)
+        np.testing.assert_allclose(Operator(qasm2.loads(report['qasm2'], strict=True)).data,
+                                   expected, atol=1e-12, rtol=0)
+        if 'Approximate synthesis: available' in subprocess.check_output([BINARY, '--help'], text=True):
+            approx = subprocess.check_output([BINARY, '--clifford-t', '--eps=1e-5', '--dump'], input=source, text=True)
+            matrix = Operator(parse(approx.replace('const float before = 0.2;', ''))).data
+            self.assertLessEqual(np.linalg.norm(matrix - expected, 2), 1e-4)
+
     def test_controlled_and_powered_register_gates_broadcast_per_lane(self):
         from qiskit import QuantumCircuit
 

@@ -191,6 +191,12 @@ Matrix controlled(Matrix base, bool open = false) {
     return m;
 }
 
+Matrix withPhase(Matrix matrix, double phase) {
+    auto scalar = cis(phase);
+    foreach (ref entry; matrix.data[0 .. matrix.size * matrix.size]) entry *= scalar;
+    return matrix;
+}
+
 bool eulerGate(string name) { return name == "U" || name == "u2" || name == "u3"; }
 
 /// Euler angles in the u3 convention, with an explicit scalar phase.

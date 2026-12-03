@@ -5,7 +5,7 @@ import array_views : ArrayAxis, ArraySection, IndexSpan;
 import classical : integerLiteral, integerPower;
 import gates : Signature, canonicalName, signature;
 import unitary : eulerGate;
-import std.algorithm : canFind, max, min, reverse;
+import std.algorithm : canFind, max, min, reverse, sort;
 import std.array : appender, join;
 import std.bigint : BigInt;
 import std.format : format;
@@ -87,6 +87,12 @@ private enum Eigenbasis { diagonal, x, y, h, xx, yy, zz, bell }
 private struct Definition {
     Statement node;
     Name[string] globals;
+    size_t position;
+}
+
+private struct RetainedGate {
+    size_t position, order;
+    string text;
 }
 
 private struct ReturnFrame {
@@ -102,6 +108,8 @@ private class Expander {
     size_t nextName, limit, generated;
     size_t spareWidth, usedAncillas, ancillaInsert, remainingRegisters;
     Definition[string] definitions;
+    bool[Statement] retained;
+    RetainedGate[] retainedGates;
     string[] callStack;
     typeof(appender!string()) source;
 
@@ -136,8 +144,18 @@ private class Expander {
         if (legacyU) line("include \"stdgates.inc\";");
         block(program.statements, null, ReturnFrame.init, true);
         auto result = source.data;
-        if (!usedAncillas) return result;
-        return result[0 .. ancillaInsert] ~ format!"qubit[%s] %s;\n"(usedAncillas, ancillaName) ~ result[ancillaInsert .. $];
+        if (usedAncillas)
+            retainedGates ~= RetainedGate(ancillaInsert, 0, format!"qubit[%s] %s;\n"(usedAncillas, ancillaName));
+        if (!retainedGates.length) return result;
+        auto combined = appender!string();
+        size_t cursor;
+        foreach (gate; retainedGates.sort!((a, b) => a.position == b.position ? a.order < b.order : a.position < b.position)) {
+            combined.put(result[cursor .. gate.position]);
+            combined.put(gate.text);
+            cursor = gate.position;
+        }
+        combined.put(result[cursor .. $]);
+        return combined.data;
     }
 
     string ancillaName() const { return prefix ~ "scratch"; }
@@ -328,7 +346,7 @@ private class Expander {
                     Name[string] constants;
                     foreach (name, declaration; names)
                         if (declaration.constantDeclaration) constants[name] = declaration;
-                    definitions[stmt.name] = Definition(stmt, constants);
+                    definitions[stmt.name] = Definition(stmt, constants, source.data.length);
                     break;
                 case Op.extern_:
                     if (!top || stmt.name in definitions || stmt.name in names)
@@ -999,11 +1017,14 @@ private class Expander {
         }
         void invoke(Reference[] actual, Control[] selected, Name[string] scope_) {
             if (variablePower && !repeatedPower) {
-                if (definition !is null) throw new Diagnostic(stmt.span, "real powers need a gate with a supported eigenspectrum");
                 countExpansion(stmt.span, 1);
                 auto name = canonicalName(gateName);
                 auto exponents_ = parameters[0 .. exponents.length];
-                if (eulerGate(name))
+                if (definition !is null) {
+                    retainPoweredGate(*definition, stmt.span, arguments.length, actual.length);
+                    writeEulerPower(stmt.name, arguments, wires(actual, scope_), selected,
+                                    modifiers, exponents_, inheritedInverse, stmt.span);
+                } else if (eulerGate(name))
                     writeEulerPower(name, arguments, wires(actual, scope_), selected,
                                     modifiers, exponents_, inheritedInverse, stmt.span);
                 else poweredGate(name, arguments, wires(actual, scope_), selected, modifiers,
@@ -1208,6 +1229,34 @@ private class Expander {
             else if (modifier.name == "pow") prefix ~= "pow(" ~ exponents[exponent++] ~ ")";
         }
         writeGate(name, args, wires, prefix.join(" @ "));
+    }
+
+    void retainPoweredGate(Definition definition, Span span, size_t parameters, size_t wires) {
+        auto gate = definition.node;
+        if (gate.op != Op.gateDef || wires != 1 || gate.formals.length != parameters + 1 ||
+            gate.formals[$-1].type != Type.qubit ||
+            gate.formals[0 .. $-1].canFind!(formal => formal.type != Type.angle))
+            throw new Diagnostic(span, "real powers of custom gates require a single-qubit unitary");
+        if (gate in retained) return;
+        auto previous = source;
+        source = appender!string();
+        scope(exit) source = previous;
+        auto names = definition.globals.dup;
+        string[] arguments;
+        foreach (formal; gate.formals) {
+            names[formal.name] = Name(formal.name, formal.type);
+            if (formal.type == Type.angle) arguments ~= formal.name;
+        }
+        annotate(gate);
+        auto declaration = "gate " ~ gate.name;
+        if (arguments.length) declaration ~= "(" ~ arguments.join(", ") ~ ")";
+        line(declaration ~ " " ~ gate.formals[$-1].name ~ " {");
+        enter(span, gate.name);
+        scope(exit) callStack.length -= 1;
+        emitGateBody(gate.body, names, [], false);
+        line("}");
+        retained[gate] = true;
+        retainedGates ~= RetainedGate(definition.position, gate.span.begin + 1, source.data);
     }
 
     void writeGate(string name, string[] args, string[] operands, string modifier = "", string duration = "") {

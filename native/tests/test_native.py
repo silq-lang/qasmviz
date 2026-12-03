@@ -957,6 +957,20 @@ h q[1]; pow(k) @ U(0,0,pi) q[1];
             self.assertAlmostEqual(state['11'], 1j * 2 ** -0.5)
             self.assertEqual('pow(' in result['qasm3'], not flags)
 
+    def test_real_powers_of_user_defined_phase_gates_follow_feedback(self):
+        source = HEADER + """gate own(theta) wire { p(theta) wire; }
+qubit[2] q; x q[0]; bit m = measure q[0]; h q[1];
+pow(0.5) @ own(pi*int(m)) q[1];
+"""
+        for flags in ([], ['--clifford-t']):
+            result = json.loads(cli(source, *flags, '--run', '--dump', '--json').stdout)
+            state = {v['basis']: complex(v['re'], v['im']) for v in result['run']['statevector']}
+            self.assertAlmostEqual(state['10'], 2 ** -0.5)
+            self.assertAlmostEqual(state['11'], 1j * 2 ** -0.5)
+            self.assertEqual('gate own' in result['qasm3'], not flags)
+            replay = json.loads(cli(result['qasm3'], '--run', '--json').stdout)
+            self.assertEqual(replay, result['run'])
+
     def test_runtime_integer_powers_repeat_user_gates_and_preserve_phase(self):
         source = HEADER + """gate step c,a { cx c,a; s a; }
 qubit[2] q; x q[0]; bit b = measure q[0]; int n = 1 - 2*int(b);
