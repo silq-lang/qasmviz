@@ -38,7 +38,7 @@ class OracleTests(unittest.TestCase):
         run_case(case, [BINARY])
         from qiskit import QuantumCircuit
         for eps in (1e-5, 1e-10):
-            for gate, angle in [('rz', -0.715), ('rx', np.pi/7), ('ry', np.pi/16), ('p', 0.31337)]:
+            for gate, angle in [('rz', -0.715), ('rz', 1e-14), ('rx', np.pi/7), ('ry', np.pi/16), ('p', 0.31337)]:
                 with self.subTest(eps=eps, gate=gate):
                     source = ('OPENQASM 3.0; include "stdgates.inc"; qubit q; '
                               f'const float[64] theta = {angle}; {gate}(theta) q;')

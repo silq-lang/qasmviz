@@ -117,6 +117,7 @@ struct Synthesis {
         int omega;
         foreach_reverse (letter; word) {
             switch (letter) {
+                case 'I': break;
                 case 'H': emit("h", wire); break;
                 case 'S': emit("s", wire); break;
                 case 'T': emit("t", wire); break;
