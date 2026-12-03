@@ -92,6 +92,7 @@ private ExactMatrix exactMatrix(string name) {
 final class ProofBudget {
     size_t remaining, forks;
     private ExactMatrix[string] matrices;
+    private size_t[size_t] qubitIndices;
 
     this(size_t work) { remaining = work; }
 
@@ -104,6 +105,14 @@ final class ProofBudget {
         if (++forks > 48) throw new AnalysisUnavailable();
     }
 
+    size_t qubitIndex(size_t wire) {
+        if (auto index = wire in qubitIndices) return *index;
+        if (qubitIndices.length == ExactVector.maxQubits) throw new AnalysisUnavailable();
+        auto index = qubitIndices.length;
+        qubitIndices[wire] = index;
+        return index;
+    }
+
     private const(ExactMatrix)* forGate(string name) {
         auto prior = name in matrices;
         if (prior !is null) return prior;
@@ -113,6 +122,7 @@ final class ProofBudget {
 }
 
 final class ExactVector {
+    enum maxQubits = 8;
     private Ring[ulong] amplitudes;
     private uint power;
     private ProofBudget budget;
@@ -137,16 +147,19 @@ final class ExactVector {
         auto matrix = budget.forGate(name);
         budget.spend(amplitudes.length * (1 + matrix.size));
         ulong[] flips = [0];
+        size_t[] indices;
         foreach (wire; wires) {
+            auto index = budget.qubitIndex(wire);
+            indices ~= index;
             auto length = flips.length;
-            foreach (i; 0 .. length) flips ~= flips[i] | (1UL << wire);
+            foreach (i; 0 .. length) flips ~= flips[i] | (1UL << index);
         }
         if (flips.length != matrix.size) throw new AnalysisUnavailable();
         auto change = flips[$-1];
         Ring[ulong] next;
         foreach (word, amplitude; amplitudes) {
             size_t column;
-            foreach (i, wire; wires) column |= cast(size_t)(((word >> wire) & 1) << i);
+            foreach (i, index; indices) column |= cast(size_t)(((word >> index) & 1) << i);
             foreach (row, toggle; flips) {
                 auto coefficient = matrix.entries[row * matrix.size + column];
                 if (coefficient.zero) continue;
@@ -169,7 +182,8 @@ final class ExactVector {
     ExactVector[2] measure(size_t wire) {
         budget.spend(amplitudes.length);
         Ring[ulong][2] images;
-        foreach (word, amplitude; amplitudes) images[(word & (1UL << wire)) != 0][word] = amplitude;
+        auto mask = 1UL << budget.qubitIndex(wire);
+        foreach (word, amplitude; amplitudes) images[(word & mask) != 0][word] = amplitude;
         if (images[0].length && images[1].length) budget.fork();
         ExactVector[2] result;
         foreach (bit, image; images)

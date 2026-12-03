@@ -1393,11 +1393,16 @@ while (!success) { reset q[0]; h q[0]; success = measure q[0]; }
 bit spectator = measure q[1];
 if (spectator) { t q[2]; }
 """
-        result = json.loads(cli(source, '--json').stdout)
-        self.assertEqual(result['expected-counts']['resets'], {'numerator': 2, 'denominator': 1})
-        self.assertEqual(result['expected-counts']['measurements'], {'numerator': 3, 'denominator': 1})
-        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
-        self.assertNotIn('expected-depths', result)
+        sparse_source = source.replace('qubit[3]', 'qubit[100003]')
+        for i in range(3):
+            sparse_source = sparse_source.replace(f'q[{i}]', f'q[{100000+i}]')
+        for width, circuit in ((3, source), (100003, sparse_source)):
+            result = json.loads(cli(circuit, '--json').stdout)
+            self.assertEqual(result['width'], width)
+            self.assertEqual(result['expected-counts']['resets'], {'numerator': 2, 'denominator': 1})
+            self.assertEqual(result['expected-counts']['measurements'], {'numerator': 3, 'denominator': 1})
+            self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
+            self.assertNotIn('expected-depths', result)
 
     def test_subroutine_loop_exits_cannot_escape_into_a_callers_loop(self):
         source = HEADER + 'def f() { %s; } qubit q; for int i in [0:1] { f(); x q; }'
@@ -1592,7 +1597,10 @@ if (n == 16) { s q[2]; }
         self.assertEqual(result['expected-depths']['depth'], {'numerator': 3, 'denominator': 1})
         two_sources = source.replace('int[64] n = int(b) + 2;',
                                      'h q[3]; bit c=measure q[3]; int[64] n = int(b) + int(c) + 2;')
-        self.assertNotIn('expected-counts', json.loads(cli(two_sources, '--json').stdout))
+        exact = json.loads(cli(two_sources, '--json').stdout)
+        self.assertEqual(exact['expected-counts']['t-count'], {'numerator': 3, 'denominator': 4})
+        large_footprint = two_sources.replace('h q[3];', 'h q[3]; h q[8:15];')
+        self.assertNotIn('expected-counts', json.loads(cli(large_footprint, '--json').stdout))
 
     def test_many_independent_feedback_paths_keep_the_full_exact_fraction(self):
         source = HEADER + 'qubit[160] q; bit[80] m; h q[0:79]; m = measure q[0:79];\n'

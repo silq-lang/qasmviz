@@ -380,7 +380,9 @@ private class Frontend {
         if (options.hardware.layout !is null) result.width = options.hardware.layout.width;
         if (result.width == 1 || canTerminate) countBasedDepthBounds();
         analyzeDepth();
-        if (result.dynamic && result.width <= 8 && !options.hardware.flag.length && !opaquePulses) analyzeExpectations();
+        if (result.dynamic && !options.hardware.flag.length && !opaquePulses &&
+            (result.width <= ExactVector.maxQubits || !result.expectations.length && smallQuantumFootprint()))
+            analyzeExpectations();
         if (options.simulate) result.run = simulate();
         auto buffer = appender!string;
         if (!program.headerEnd) buffer.put(program.minorOne ? "OPENQASM 3.1;\n" : "OPENQASM 3.0;\n");
@@ -4029,6 +4031,37 @@ private class Frontend {
         report["status"] = JSONValue(streamed.partial ? "partial" : "exact");
         if (streamed.partial) report["reason"] = JSONValue("some measurement probabilities or synthesis costs are unknown");
         result.expectations = report;
+    }
+
+    bool smallQuantumFootprint() {
+        auto statics = new Shot();
+        bool[size_t] used;
+        bool inspect(Statement[] statements) {
+            foreach (stmt; statements) {
+                if (stmt.op == Op.gateDef || stmt.op == Op.defcal || stmt.op == Op.alias_ || stmt.op == Op.nop) continue;
+                if (stmt.op == Op.end_ || !stmt.wires.length && (stmt.op == Op.barrier || stmt.op == Op.delay))
+                    return false;
+                foreach (operand; stmt.wires) {
+                    auto binding = operands.get(operand.span.begin, null);
+                    if (binding is null) return false;
+                    if (auto selection = operand.span.begin in selections) {
+                        if (selection.length > ExactVector.maxQubits) return false;
+                    } else if (slice(operand.index) || operand.index is null && binding.size > ExactVector.maxQubits)
+                        return false;
+                    foreach (wire; runtimeWires(operand, statics)) {
+                        used[wire] = true;
+                        if (used.length > ExactVector.maxQubits) return false;
+                    }
+                }
+                if (!inspect(stmt.body) || !inspect(stmt.alternative)) return false;
+                foreach (arm; stmt.cases) if (!inspect(arm.body)) return false;
+            }
+            return true;
+        }
+        try { return inspect(program.statements); }
+        catch (AnalysisUnavailable) { return false; }
+        catch (ArithmeticLimit) { return false; }
+        catch (Diagnostic) { return false; }
     }
 
     void analyzeExpectations() {
