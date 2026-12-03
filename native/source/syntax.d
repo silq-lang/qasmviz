@@ -784,7 +784,18 @@ private struct Parser {
                 while (head.name == "inv" || head.name == "pow" || head.name == "ctrl" || head.name == "negctrl") {
                     if (head.index !is null) throw new Diagnostic(head.span, "gate modifiers do not take a duration");
                     Expr parameter;
-                    if (head.name != "inv" && accept("(")) {
+                    if (head.name == "pow" && next.text == "(") {
+                        auto args = arguments();
+                        if (next.text != "@" && !result.modifiers.length) {
+                            auto span_ = head.span;
+                            span_.end = previous.span.end;
+                            auto call = new Expr(ExprKind.call, span_, head.name);
+                            call.arguments = args;
+                            return expressionStatement(span, expressionTail(call, 1));
+                        }
+                        if (args.length != 1) throw new Diagnostic(head.span, "pow modifier requires one exponent");
+                        parameter = args[0];
+                    } else if (head.name != "inv" && accept("(")) {
                         parameter = expression();
                         require(")");
                     } else if (head.name == "pow") {

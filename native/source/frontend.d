@@ -794,6 +794,12 @@ private class Frontend {
                     return null;
                 }
                 if (e.text == "sizeof") return arraySize(e, shot);
+                if (e.text == "mod" || e.text == "pow") {
+                    if (e.arguments.length != 2) return null;
+                    auto first = known(e.arguments[0], shot), second = known(e.arguments[1], shot);
+                    return first is null || second is null ? null :
+                        binary(e.span, e.text == "mod" ? "%" : "**", first, second);
+                }
                 auto complex = complexBuiltin(e, shot);
                 if (complex !is null) return complex;
                 auto bitwise = bitBuiltin(e, shot);
@@ -1258,15 +1264,14 @@ private class Frontend {
         switch (name) {
             case "arccos", "arcsin", "arctan", "ceiling", "cos", "exp", "floor", "imag", "log",
                  "popcount", "real", "sin", "sqrt", "tan", "sizeof": return 1;
-            case "mod", "rotl", "rotr": return 2;
+            case "mod", "pow", "rotl", "rotr": return 2;
             default: return 0;
         }
     }
 
     double mathematical(Expr expression, Shot shot) {
         import std.math : acos, asin, atan, ceil, cos, exp, floor, log, sin, sqrt, tan;
-        auto count = expression.text == "mod" ? 2 : 1;
-        if (expression.arguments.length != count) return double.nan;
+        if (expression.arguments.length != 1) return double.nan;
         auto x = numericValue(expression.arguments[0], shot);
         switch (expression.text) {
             case "arccos": return acos(x);
@@ -1277,7 +1282,6 @@ private class Frontend {
             case "exp": return exp(x);
             case "floor": return floor(x);
             case "log": return log(x);
-            case "mod": return x % numericValue(expression.arguments[1], shot);
             case "sin": return sin(x);
             case "sqrt": return sqrt(x);
             case "tan": return tan(x);

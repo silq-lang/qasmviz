@@ -858,6 +858,13 @@ private class Expander {
             case ExprKind.integer: return new BigInt(integerLiteral(value.text, value.span));
             case ExprKind.name: return names.get(value.text, Name.init).constantInteger;
             case ExprKind.call:
+                if (value.arguments.length == 2 && (value.text == "pow" || value.text == "mod") &&
+                    visibleDefinition(value.text, value.span) is null) {
+                    auto lhs = integerConstant(value.arguments[0], names), rhs = integerConstant(value.arguments[1], names);
+                    if (lhs is null || rhs is null) return null;
+                    if (value.text == "mod") return *rhs == 0 ? null : new BigInt(*lhs % *rhs);
+                    return *rhs < 0 ? null : new BigInt(integerPower(*lhs, *rhs));
+                }
                 if (value.text != "sizeof" || !value.arguments.length || value.arguments.length > 2 ||
                     value.arguments[0].kind != ExprKind.name) return null;
                 auto actual = names.get(value.arguments[0].text, Name.init);

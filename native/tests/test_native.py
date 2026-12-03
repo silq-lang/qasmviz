@@ -402,6 +402,28 @@ if (wide == 512 && precedence == -4 && mod(13, 5) == 3) {
         bad = cli(HEADER + 'qubit[0b102] q;', check=False)
         self.assertIn('invalid digit in base 2', bad.stderr)
 
+    def test_classical_pow_and_mod_keep_integer_float_and_complex_results(self):
+        source = HEADER + """qubit q; x q;
+output int remainder_value; output int power_value;
+output float float_remainder; output complex complex_power;
+remainder_value = mod(-7,3);
+power_value = pow(3,4);
+float_remainder = mod(5.5,2.0);
+complex_power = pow(1im,2.0);
+pow(2,3) + 1;
+p(pow(2,1)*pi/4) q;
+"""
+        result = json.loads(cli(source, '--clifford-t', '--run', '--json').stdout)
+        self.assertEqual(result['outputs']['remainder_value'], -1)
+        self.assertEqual(result['outputs']['power_value'], 81)
+        self.assertAlmostEqual(result['outputs']['float_remainder'], 1.5)
+        self.assertAlmostEqual(result['outputs']['complex_power']['re'], -1)
+        self.assertAlmostEqual(result['outputs']['complex_power']['im'], 0)
+        self.assertAlmostEqual(result['statevector'][0]['im'], 1)
+        broadcast = HEADER + 'gate flip w { x w; } qubit[pow(2,3)] q; flip q;'
+        result = json.loads(cli(broadcast, '--run', '--json').stdout)
+        self.assertEqual(result['statevector'][0]['basis'], '11111111')
+
     def test_floating_point_feedback_respects_storage_precision_and_expected_cost(self):
         source = HEADER + """qubit[2] q; bit b;
 float[32] small = 16777216.0;
