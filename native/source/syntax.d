@@ -215,7 +215,7 @@ struct Formal {
     Expr rank;
 }
 
-enum Op { include, declare, assign, measure, reset, barrier, gate, if_, block, for_, while_, break_, continue_, end_, gateDef, subroutine, call, return_, alias_, switch_, delay, box, nop, extern_, cal, defcal, grammar, pragma_ }
+enum Op { include, declare, assign, measure, reset, barrier, gate, if_, block, for_, while_, break_, continue_, end_, gateDef, subroutine, expression_, return_, alias_, switch_, delay, box, nop, extern_, cal, defcal, grammar, pragma_ }
 struct SwitchArm {
     Expr[] labels;
     Statement[] body;
@@ -464,6 +464,13 @@ private struct Parser {
         stmt.wires = operands();
     }
 
+    Statement expressionStatement(Span span, Expr value) {
+        auto stmt = new Statement(Op.expression_, span);
+        stmt.value = value;
+        stmt.span.end = require(";").span.end;
+        return stmt;
+    }
+
     Statement[] block() {
         require("{");
         Statement[] result;
@@ -687,6 +694,8 @@ private struct Parser {
             if (!readType(keyword.text, result.type))
                 throw new Diagnostic(keyword.span, "expected a scalar or register type");
             result.size = width(result.type);
+            if (!array && !result.constant && result.direction == Direction.local && next.text == "(")
+                return expressionStatement(span, expressionTail(castExpression(keyword, result.type, result.size), 1));
             if (array) {
                 require(",");
                 do result.dimensions ~= expression();
@@ -728,6 +737,9 @@ private struct Parser {
             result.wires = [reference()];
             if (accept("->")) result.target = reference();
         } else {
+            if ((next.kind != Kind.word && next.kind != Kind.physical) ||
+                next.text == "true" || next.text == "false" || next.text == "durationof")
+                return expressionStatement(span, expression());
             auto head = reference();
             if (next.text == "=" || next.text == "+=" || next.text == "-=" ||
                 next.text == "*=" || next.text == "/=" || next.text == "%=" ||
@@ -768,19 +780,30 @@ private struct Parser {
                 result.name = head.name;
                 const hasArguments = next.text == "(";
                 result.size = head.index;
+                auto callSpan = head.span;
                 if (hasArguments) {
                     if (result.size !is null) throw new Diagnostic(result.size.span, "gate duration follows its arguments");
                     result.arguments = arguments();
-                    result.size = width();
+                    callSpan.end = previous.span.end;
+                    result.size = subscripts();
+                }
+                if (!result.modifier.length && !result.modifiers.length && result.name != "gphase" &&
+                    next.kind != Kind.word && next.kind != Kind.physical) {
+                    auto left = new Expr(hasArguments ? ExprKind.call : ExprKind.name, callSpan, result.name);
+                    left.arguments = result.arguments;
+                    if (result.size !is null) {
+                        auto index = callSpan;
+                        index.end = previous.span.end;
+                        left = new Expr(ExprKind.index, index, hasArguments ? "" : result.name, left, result.size);
+                    }
+                    return expressionStatement(span, expressionTail(left, 1));
                 }
                 if (result.size !is null && (result.size.kind == ExprKind.subscripts ||
                     result.size.kind == ExprKind.range || result.size.kind == ExprKind.set))
                     throw new Diagnostic(result.size.span, "gate duration must be a single expression");
                 if (next.text != ";") result.wires = operands();
-                else if (hasArguments && result.size is null && !result.modifier.length && !result.modifiers.length && result.name != "gphase")
-                    result.op = Op.call;
                 if (accept("->")) {
-                    if (result.op != Op.gate || result.size !is null || result.modifier.length ||
+                    if (result.size !is null || result.modifier.length ||
                         result.modifiers.length || !result.wires.length || result.name == "gphase")
                         throw new Diagnostic(span, "expected a calibration call before '->'");
                     result.quantumCall = new Expr(hasArguments ? ExprKind.call : ExprKind.name, head.span, result.name);
@@ -804,6 +827,17 @@ private struct Parser {
         }
         require(")");
         return result;
+    }
+
+    Expr castExpression(Token token, Type type, Expr size) {
+        require("(");
+        auto cast_ = new Expr(ExprKind.cast_, token.span, token.text, expression());
+        cast_.castType = type;
+        cast_.castWidth = size;
+        if (size !is null && size.height >= cast_.height) cast_.height = size.height + 1;
+        if (cast_.height > 256) throw new Diagnostic(token.span, "expression exceeds 256 levels");
+        cast_.span.end = require(")").span.end;
+        return cast_;
     }
 
     Expr expression(int minimum = 1) {
@@ -836,14 +870,7 @@ private struct Parser {
         } else if (token.text == "true" || token.text == "false") {
             left = new Expr(ExprKind.boolean, token.span, token.text);
         } else if (token.kind == Kind.word && readType(token.text, type)) {
-            auto size = width(type);
-            require("(");
-            left = new Expr(ExprKind.cast_, token.span, token.text, expression());
-            left.castType = type;
-            left.castWidth = size;
-            if (size !is null && size.height >= left.height) left.height = size.height + 1;
-            if (left.height > 256) throw new Diagnostic(token.span, "expression exceeds 256 levels");
-            require(")");
+            left = castExpression(token, type, width(type));
         } else if (token.text == "durationof") {
             left = new Expr(ExprKind.durationOf, token.span, token.text);
             require("(");
@@ -861,12 +888,18 @@ private struct Parser {
         } else {
             throw new Diagnostic(token.span, "expected a classical expression");
         }
-        if (next.text == "[") {
-            auto index = subscripts();
-            left = new Expr(ExprKind.index, token.span, left.kind == ExprKind.name ? left.text : "", left, index);
-        }
         left.span = token.span;
         left.span.end = previous.span.end;
+        return expressionTail(left, minimum);
+    }
+
+    Expr expressionTail(Expr left, int minimum) {
+        if (next.text == "[") {
+            auto index = subscripts();
+            auto span = left.span;
+            span.end = previous.span.end;
+            left = new Expr(ExprKind.index, span, left.kind == ExprKind.name ? left.text : "", left, index);
+        }
         while (true) {
             auto power = precedence(next.text);
             if (power < minimum) return left;

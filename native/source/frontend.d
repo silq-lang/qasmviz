@@ -590,6 +590,13 @@ private class Frontend {
             if (auto foreign = expression.text in externs) {
                 if (expression.arguments.length != foreign.formals.length || !foreign.returnsValue)
                     throw new Diagnostic(expression.span, "extern expression requires its declared arguments and a return value");
+                result.dynamic = true;
+            } else {
+                auto arity = functionArity(expression.text);
+                if (arity == 0) throw new Diagnostic(expression.span, "unknown classical function " ~ expression.text);
+                auto count = expression.arguments.length;
+                if (expression.text == "sizeof" ? count < 1 || count > 2 : count != arity)
+                    throw new Diagnostic(expression.span, "incorrect argument count for " ~ expression.text);
             }
         }
         foreach (i, arg; expression.arguments)
@@ -1138,6 +1145,15 @@ private class Frontend {
         }
     }
 
+    static size_t functionArity(string name) {
+        switch (name) {
+            case "arccos", "arcsin", "arctan", "ceiling", "cos", "exp", "floor", "imag", "log",
+                 "popcount", "real", "sin", "sqrt", "tan", "sizeof": return 1;
+            case "mod", "rotl", "rotr": return 2;
+            default: return 0;
+        }
+    }
+
     double mathematical(Expr expression, Shot shot) {
         import std.math : acos, asin, atan, ceil, cos, exp, floor, log, sin, sqrt, tan;
         auto count = expression.text == "mod" ? 2 : 1;
@@ -1582,7 +1598,7 @@ private class Frontend {
 
         void footprint(Statement stmt, ref bool[size_t] set, ref bool global) {
             budget.spend(1);
-            if ([Op.alias_, Op.declare, Op.call, Op.for_, Op.while_, Op.if_, Op.switch_, Op.cal].canFind(stmt.op))
+            if ([Op.alias_, Op.declare, Op.expression_, Op.for_, Op.while_, Op.if_, Op.switch_, Op.cal].canFind(stmt.op))
                 throw new AnalysisUnavailable();
             if ((stmt.op == Op.barrier || stmt.op == Op.delay) && !stmt.wires.length) global = true;
             foreach (operand; stmt.wires) addWires(operand, set);
@@ -1928,12 +1944,15 @@ private class Frontend {
                 checkExpr(stmt.size);
                 externs[stmt.name] = stmt;
                 break;
-            case Op.call:
-                auto foreign = externs.get(stmt.name, null);
-                if (foreign is null || foreign.formals.length != stmt.arguments.length)
-                    throw new Diagnostic(stmt.span, "unresolved call or invalid extern arguments");
-                foreach (argument; stmt.arguments) checkExpr(argument);
-                result.dynamic = true;
+            case Op.expression_:
+                auto expression = stmt.value;
+                auto foreign = expression.kind == ExprKind.call ? externs.get(expression.text, null) : null;
+                if (foreign !is null && !foreign.returnsValue) {
+                    if (foreign.formals.length != expression.arguments.length)
+                        throw new Diagnostic(stmt.span, "incorrect argument count for " ~ expression.text);
+                    foreach (argument; expression.arguments) checkExpr(argument);
+                    result.dynamic = true;
+                } else checkExpr(expression);
                 break;
             case Op.declare: declare(stmt, counts); break;
             case Op.alias_: aliasDeclaration(stmt); break;
@@ -3187,7 +3206,7 @@ private class Frontend {
             if (stmt.quantumCall !is null) throw new AnalysisUnavailable();
             ScheduleNode node;
             switch (stmt.op) {
-                case Op.include, Op.alias_, Op.nop, Op.extern_, Op.grammar, Op.defcal, Op.pragma_: break;
+                case Op.include, Op.alias_, Op.nop, Op.extern_, Op.grammar, Op.defcal, Op.pragma_, Op.expression_: break;
                 case Op.end_:
                     if (arm) throw new AnalysisUnavailable();
                     statics.flow = Flow.end_;
@@ -3598,10 +3617,9 @@ private class Frontend {
                     case Op.for_, Op.while_:
                         next ~= executeLoop(stmt, shot);
                         continue;
-                    case Op.call:
-                        if (shot.simulation !is null)
-                            throw new Diagnostic(stmt.span, "extern " ~ stmt.name ~ " requires a host implementation");
-                        throw new AnalysisUnavailable();
+                    case Op.expression_:
+                        known(stmt.value, shot);
+                        break;
                     case Op.gateDef, Op.subroutine, Op.return_, Op.cal:
                         throw new AnalysisUnavailable();
                     case Op.break_:
@@ -4392,8 +4410,12 @@ private class Frontend {
                     if (guard.length) throw new Qasm2ExportError("OpenQASM 2 cannot express conditional program termination");
                     statics.flow = Flow.end_;
                     return;
-                case Op.extern_, Op.call:
+                case Op.extern_:
                     throw new Qasm2ExportError("OpenQASM 2 cannot represent extern declarations or calls");
+                case Op.expression_:
+                    if (known(stmt.value, statics) is null)
+                        throw new Qasm2ExportError("OpenQASM 2 cannot express runtime classical expressions");
+                    break;
                 case Op.grammar, Op.cal, Op.defcal:
                     throw new Qasm2ExportError("OpenQASM 2 cannot represent calibrations");
                 case Op.delay, Op.box:

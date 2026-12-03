@@ -302,7 +302,7 @@ private class Expander {
             spend(stmt.span);
             bool group;
             if (stmt.annotations.length) {
-                group = [Op.assign, Op.gate, Op.call, Op.return_, Op.if_, Op.switch_, Op.for_, Op.while_].canFind(stmt.op);
+                group = [Op.assign, Op.gate, Op.expression_, Op.return_, Op.if_, Op.switch_, Op.for_, Op.while_].canFind(stmt.op);
                 if (![Op.declare, Op.subroutine, Op.gateDef].canFind(stmt.op)) annotate(stmt);
                 if (group) line("{");
             }
@@ -424,16 +424,16 @@ private class Expander {
                     line("}");
                     break;
                 case Op.gate: emitGate(stmt, names); break;
-                case Op.call:
-                    auto definition = visibleDefinition(stmt.name, stmt.span);
-                    if (definition !is null && definition.node.op == Op.extern_) {
-                        auto arguments = expressionList(stmt.arguments, names, true);
-                        line(stmt.name ~ "(" ~ arguments.join(", ") ~ ");");
-                        break;
+                case Op.expression_:
+                    auto call = stmt.value;
+                    if (call.kind == ExprKind.call) {
+                        auto definition = visibleDefinition(call.text, call.span);
+                        if (definition !is null && definition.node.op == Op.subroutine) {
+                            expandSubroutine(call.span, *definition, call.arguments, names);
+                            break;
+                        }
                     }
-                    if (definition is null || definition.node.op != Op.subroutine)
-                        throw new Diagnostic(stmt.span, "unknown subroutine " ~ stmt.name);
-                    expandSubroutine(stmt.span, *definition, stmt.arguments, names);
+                    line(value(call, names) ~ ";");
                     break;
                 case Op.return_:
                     if (!frame.active) throw new Diagnostic(stmt.span, "return requires a subroutine");

@@ -1152,6 +1152,24 @@ h q[1];
         targeted = json.loads(cli(plain, '--clifford-t', '--run', '--json').stdout)
         self.assertEqual([entry['basis'] for entry in targeted['statevector']], ['10'])
 
+    def test_discarded_expressions_keep_side_effects_and_short_circuit(self):
+        source = HEADER + """def toggle(qubit wire) -> bit { x wire; return measure wire; }
+qubit[2] q;
+int(toggle(q[0])) + 1;
+false && bool(toggle(q[1]));
+cos(pi);
+(sin(pi/2) + 1.0);
+"""
+        result = json.loads(cli(source, '--clifford-t', '--dump', '--run', '--json').stdout)
+        self.assertEqual([entry['basis'] for entry in result['run']['statevector']], ['10'])
+        self.assertIn('cos(pi);', result['qasm3'])
+        self.assertEqual(json.loads(cli(result['qasm3'], '--run', '--json').stdout), result['run'])
+        host = HEADER + 'extern sample() -> int; 1+sample();'
+        self.assertIn('requires a host implementation', cli(host, '--run', check=False).stderr)
+        void_call = HEADER + 'extern notify(int); notify(2);'
+        self.assertIn('requires a host implementation', cli(void_call, '--run', check=False).stderr)
+        self.assertIn('unknown classical function', cli(HEADER + 'undefined();', check=False).stderr)
+
     def test_subroutines_borrow_register_views_and_return_measurement_registers(self):
         source = HEADER + """const int pairSize = 2;
 def readPair(qubit[pairSize] wires) -> bit[2] {
