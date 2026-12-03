@@ -713,6 +713,29 @@ unresolved = durationof({ for int i in [0:1000000000] { delay[1ns] q[0]; } });
             'unresolved': None,
         })
 
+    def test_timing_selects_known_switch_arms_including_stretch_scopes(self):
+        source = HEADER + """qubit[2] q; output duration elapsed; output duration empty;
+elapsed = durationof({
+    for int i in [0:2] {
+        switch (i) {
+            case 0, 1 { delay[(i+1)*1ns] q[0]; }
+            default {
+                stretch wait;
+                delay[wait-1ns] q[0]; delay[7ns-wait] q[1];
+            }
+        }
+    }
+});
+empty = durationof({ switch (2) { case 1 { delay[1s] q[0]; } } });
+"""
+        result = json.loads(cli(source, '--run', '--json').stdout)
+        self.assertEqual(result['outputs'], {
+            'elapsed': {'unit': 'ns', 'value': {'numerator': 9, 'denominator': 2}},
+            'empty': {'unit': 'ns', 'value': {'numerator': 0, 'denominator': 1}},
+        })
+        duplicate = cli(source.replace('case 0, 1', 'case 0, 0'), '--run', check=False)
+        self.assertIn('duplicate switch case value', duplicate.stderr)
+
     def test_fez_durationof_reads_calibrated_gate_reset_and_measurement_lengths(self):
         if 'FakeFez routing: available' not in cli('', '--help').stdout:
             self.skipTest('FakeFez submodule build is disabled')

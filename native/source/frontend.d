@@ -2445,14 +2445,31 @@ private class Frontend {
         }
     }
 
+    Statement[] timingBranch(Statement stmt, ProofBudget budget) {
+        if (stmt.op == Op.switch_) {
+            budget.spend(stmt.cases.length);
+            foreach (arm; stmt.cases) budget.spend(arm.labels.length);
+            auto labels = checkedSwitchLabels(stmt);
+            auto selector = known(stmt.value);
+            if (selector is null) throw new AnalysisUnavailable();
+            auto chosen = labels.get(selector.value.numerator, stmt.cases.length);
+            return chosen < stmt.cases.length ? stmt.cases[chosen].body : stmt.alternative;
+        }
+        checkExpr(stmt.value);
+        auto guard = known(stmt.value);
+        if (guard is null || stmt.op == Op.while_ && !guard.zero) throw new AnalysisUnavailable();
+        return stmt.op == Op.while_ ? null : guard.zero ? stmt.alternative : stmt.body;
+    }
+
     StretchPlan planLocalStretches(Statement[] body, ProofBudget budget) {
         StretchPlan plan;
         bool hasStretch(Statement[] statements) {
             foreach (stmt; statements) {
                 budget.spend(1);
                 if (freeStretch(stmt)) return true;
-                if ([Op.block, Op.if_, Op.while_, Op.for_, Op.box].canFind(stmt.op) &&
+                if ([Op.block, Op.if_, Op.while_, Op.for_, Op.box, Op.switch_].canFind(stmt.op) &&
                     (hasStretch(stmt.body) || hasStretch(stmt.alternative))) return true;
+                foreach (arm; stmt.cases) if (hasStretch(arm.body)) return true;
             }
             return false;
         }
@@ -2559,11 +2576,8 @@ private class Frontend {
                     eachTimingIteration(stmt, budget, () { dependent |= collect(stmt.body, false); });
                     continue;
                 }
-                if (stmt.op == Op.if_ || stmt.op == Op.while_) {
-                    checkExpr(stmt.value);
-                    auto guard = known(stmt.value);
-                    if (guard is null || stmt.op == Op.while_ && !guard.zero) throw new AnalysisUnavailable();
-                    if (stmt.op == Op.if_) dependent |= collect(guard.zero ? stmt.alternative : stmt.body);
+                if ([Op.if_, Op.while_, Op.switch_].canFind(stmt.op)) {
+                    dependent |= collect(timingBranch(stmt, budget));
                     continue;
                 }
                 if (stmt.op == Op.declare) {
@@ -2995,12 +3009,8 @@ private class Frontend {
                     eachTimingIteration(stmt, budget, () => schedule(stmt.body, false));
                     continue;
                 }
-                if (stmt.op == Op.if_ || stmt.op == Op.while_) {
-                    checkExpr(stmt.value);
-                    auto guard = known(stmt.value);
-                    if (guard is null || stmt.op == Op.while_ && !guard.zero)
-                        throw new AnalysisUnavailable();
-                    if (stmt.op == Op.if_) schedule(guard.zero ? stmt.alternative : stmt.body);
+                if ([Op.if_, Op.while_, Op.switch_].canFind(stmt.op)) {
+                    schedule(timingBranch(stmt, budget));
                     continue;
                 }
                 if (stmt.op == Op.nop || stmt.op == Op.pragma_) continue;
@@ -3352,8 +3362,7 @@ private class Frontend {
         setInferred(target, values);
     }
 
-    uint switchBounds(Statement stmt, ref Bound[string] counts) {
-        result.dynamic = true;
+    size_t[BigInt] checkedSwitchLabels(Statement stmt) {
         checkExpr(stmt.value);
         if (!integerExpression(stmt.value)) throw new Diagnostic(stmt.value.span, "switch selector must be an integer");
         size_t[BigInt] labels;
@@ -3368,6 +3377,12 @@ private class Frontend {
                 labels[key] = i;
             }
         }
+        return labels;
+    }
+
+    uint switchBounds(Statement stmt, ref Bound[string] counts) {
+        result.dynamic = true;
+        auto labels = checkedSwitchLabels(stmt);
         switchLabels[stmt] = labels;
         if (!stmt.cases.length) return nested(stmt.alternative, counts);
         Bound[string] selected;
