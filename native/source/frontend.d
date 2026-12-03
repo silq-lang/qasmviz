@@ -185,6 +185,17 @@ private struct GateOperands {
 
 private enum GateScalar { invalid, integral, rational, exactAngle, floating, complex_ }
 
+private struct PiAngleTerm {
+    Expr coefficient;
+    Rational scale;
+}
+
+private struct DyadicAngle {
+    PiAngleTerm[] terms;
+    Rational offset;
+    size_t width;
+}
+
 private struct IntegerComparison {
     Binding variable;
     Number* limit;
@@ -4101,7 +4112,6 @@ private class Frontend {
             domains = plan(runtime);
             if (!domains.length) return "";
         } catch (SynthesisError exc) {
-            if (cliffordT && captureAngleRotation(stmt)) return "";
             if (auto recipe = parametricRecipe(stmt)) {
                 bool indirect = stmt.wires.canFind!(wire => wire.index !is null &&
                     wire.span.begin !in selections && known(wire.index) is null);
@@ -4111,12 +4121,18 @@ private class Frontend {
                     return output;
                 }
             }
-            if (!targeted || !canKeepAddresses())
+            if (!targeted || !canKeepAddresses()) {
+                if (cliffordT && captureAngleRotation(stmt)) return "";
                 throw exc;
+            }
             // The portable gate identities also hold on a runtime-selected
             // wire. Only values that change the operation need specialization.
             symbolic = true;
-            domains = plan(parameters);
+            try { domains = plan(parameters); }
+            catch (SynthesisError parameterError) {
+                if (cliffordT && captureAngleRotation(stmt)) return "";
+                throw parameterError;
+            }
             if (!domains.length && parameters.length) return "";
         }
 
@@ -4325,6 +4341,73 @@ private class Frontend {
         if (stmt.modifier == "negctrl") flipControl();
     }
 
+    DyadicAngle dyadicAngle(Expr argument, int period) {
+        auto result = DyadicAngle(null, Rational(0));
+        bool constantReal(Number* value) {
+            return value !is null && value.finite && !value.timing && !value.complexValue && !value.floatWidth;
+        }
+        bool gather(Expr expr, Rational weight) {
+            if (auto value = known(expr)) {
+                if (!constantReal(value) || !value.inPi && !value.zero) return false;
+                result.offset = result.offset + value.value * weight;
+                return true;
+            }
+            if (expr.kind == ExprKind.unary && expr.text == "-") return gather(expr.left, -weight);
+            if (expr.kind != ExprKind.binary) return false;
+            if (expr.text == "+" || expr.text == "-")
+                return gather(expr.left, weight) && gather(expr.right, expr.text == "+" ? weight : -weight);
+            if (expr.text != "*" && expr.text != "/") return false;
+            auto right = known(expr.right);
+            if (expr.text == "/")
+                return constantReal(right) && !right.inPi && !right.zero &&
+                       gather(expr.left, weight / right.value);
+            auto left = known(expr.left);
+            foreach (i, coefficient; [expr.left, expr.right]) {
+                auto factor = i ? left : right;
+                if (!constantReal(factor)) continue;
+                if (!factor.inPi) return gather(coefficient, weight * factor.value);
+                if (gateScalar(coefficient) != GateScalar.integral) continue;
+                result.terms ~= PiAngleTerm(coefficient, weight * factor.value);
+                return true;
+            }
+            return false;
+        }
+
+        try {
+            if (!gather(argument, Rational(1)) || !result.terms.length) return DyadicAngle.init;
+            auto denominator = result.offset.denominator;
+            if ((denominator & (denominator - 1)) != 0) return DyadicAngle.init;
+            foreach (term; result.terms) {
+                auto factor = term.scale.denominator;
+                if ((factor & (factor - 1)) != 0) return DyadicAngle.init;
+                denominator = max(denominator, factor);
+            }
+            result.width = period == 2 ? 1 : 2;
+            for (; denominator > 1; denominator >>= 1) ++result.width;
+            return result.width <= 4096 ? result : DyadicAngle.init;
+        } catch (ArithmeticLimit) {
+            return DyadicAngle.init;
+        }
+    }
+
+    string writeDyadicSelector(ref typeof(appender!string()) source, DyadicAngle angle, int period) {
+        auto denominator = BigInt(1) << (angle.width - (period == 2 ? 1 : 2));
+        auto type = format!"uint[%s]"(angle.width);
+        auto selector = rotationTemporary() ~ "bits";
+        string encoded(Rational value) {
+            auto coefficient = value.numerator * (denominator / value.denominator);
+            return format!"%s(%s)"(type, bitPattern(coefficient, angle.width));
+        }
+        string[] terms = [encoded(angle.offset)];
+        foreach (term; angle.terms) {
+            auto span = term.coefficient.span;
+            auto value = program.source[span.begin .. span.end];
+            terms ~= format!"%s(int(%s)) * %s"(type, value, encoded(term.scale));
+        }
+        source.put(format!"%s %s = %s;\n"(type, selector, terms.join(" + ")));
+        return selector;
+    }
+
     bool captureAngleRotation(Statement stmt) {
         auto name = canonicalName(stmt.name);
         const euler = ["U", "u2", "u3", "cu", "cu3"].canFind(name) &&
@@ -4337,7 +4420,9 @@ private class Frontend {
         auto argument = stmt.arguments[0];
         auto input = argument.kind == ExprKind.name ? reads.get(argument, null) : null;
         const fixed = !euler && input !is null && input.type == Type.angle && input.valueWidth && input.valueWidth <= 4096;
-        if (!fixed) {
+        auto period = fixed || ["p", "u1", "cp", "cu1", "gphase"].canFind(name) ? 2 : 4;
+        auto dyadic = axial && !fixed ? dyadicAngle(argument, period) : DyadicAngle.init;
+        if (!fixed && !dyadic.width) {
             bool continuous;
             foreach (value; stmt.arguments) {
                 auto scalar = gateScalar(value);
@@ -4357,16 +4442,16 @@ private class Frontend {
             foreach (wire; stmt.wires) addresses ~= program.source[wire.span.begin .. wire.span.end];
             replacement.put("box[" ~ size ~ "] {\nbarrier " ~ addresses.join(", ") ~ ";\n");
         } else replacement.put("{\n");
+        auto selector = fixed ? input.name : program.source[argument.span.begin .. argument.span.end];
+        if (dyadic.width) selector = writeDyadicSelector(replacement, dyadic, period);
         replacement.put(operands.loop);
         foreach (lane; 0 .. operands.copies) {
             Wire[] wires;
             foreach (operand; stmt.wires) wires ~= wireAt(operand, lane);
             if (euler) writeEulerRotation(replacement, stmt, name, wires);
             else {
-                auto period = fixed || ["p", "u1", "cp", "cu1", "gphase"].canFind(name) ? 2 : 4;
-                auto selector = fixed ? input.name : program.source[argument.span.begin .. argument.span.end];
                 writeSelectedRotation(replacement, stmt.span, name, stmt.modifier, wires, period,
-                                      options.epsilon, selector, fixed ? input.valueWidth : 0);
+                                      options.epsilon, selector, fixed ? input.valueWidth : dyadic.width);
             }
         }
         if (operands.loop.length) replacement.put("}\n}\n");
@@ -4425,6 +4510,7 @@ private class Frontend {
             if (name == "popcount") return first == GateScalar.integral ? first : GateScalar.invalid;
             auto second = gateScalar(expression.arguments[1]);
             if (second == GateScalar.invalid) return second;
+            if (name == "pow") return gatePower(first, second, expression.arguments[1]);
             return max(first, second);
         }
         if (expression.kind == ExprKind.unary) {
@@ -4437,11 +4523,18 @@ private class Frontend {
         if (expression.kind != ExprKind.binary) return GateScalar.invalid;
         auto left = gateScalar(expression.left), right = gateScalar(expression.right);
         if (left == GateScalar.invalid || right == GateScalar.invalid) return GateScalar.invalid;
-        if (["+", "-", "*", "/", "%", "**"].canFind(expression.text)) return max(left, right);
+        if (expression.text == "**") return gatePower(left, right, expression.right);
+        if (["+", "-", "*", "/", "%"].canFind(expression.text)) return max(left, right);
         if (["==", "!=", "<", "<=", ">", ">=", "&&", "||"].canFind(expression.text)) return GateScalar.integral;
         if (["&", "|", "^", "<<", ">>"].canFind(expression.text) && left == GateScalar.integral && right == left)
             return left;
         return GateScalar.invalid;
+    }
+
+    GateScalar gatePower(GateScalar base, GateScalar exponent, Expr power) {
+        if (max(base, exponent) != GateScalar.integral) return max(base, exponent);
+        auto value = known(power);
+        return exactInteger(value) && value.value.numerator >= 0 ? GateScalar.integral : GateScalar.rational;
     }
 
     ParametricGate[] parametricRecipe(Statement stmt) {

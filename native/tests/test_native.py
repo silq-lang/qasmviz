@@ -67,8 +67,23 @@ rz(pi/2+cycles*pi/4) q[0];
             for a, b in zip(raw, lowered, strict=True):
                 self.assertEqual(a['basis'], b['basis'])
                 self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']))
-        invalid = source.replace('cycles*pi/4)', 'cycles*cycles*pi/4)')
-        self.assertIn('finite classical domain', cli(invalid, '--clifford-t', '--dump', check=False).stderr)
+    def test_dyadic_runtime_angles_keep_exact_low_bits_of_wide_integer_expressions(self):
+        source = HEADER + """input int[128] a; input int[128] b; qubit q; h q;
+rz(2*pi - (a*a - b)*pi/4) q;
+p(a*pi/2 + b*b*pi/4) q;
+"""
+        lowered = cli(source, '--clifford-t', '--max-loop-variants=1', '--dump').stdout
+        self.assertIn('uint[4](int((a*a - b)))', lowered)
+        self.assertIn('if (__qasmviz_rotation_', lowered)
+        for a, b in [(3, 2), (-6, 9), (2**61 + 13, -2**70 + 11)]:
+            run = ('--run', '--json')
+            raw = json.loads(cli(source, '--input=a=' + str(a % 16), '--input=b=' + str(b % 16),
+                                 *run).stdout)['statevector']
+            actual = json.loads(cli(lowered, '--input=a=' + str(a), '--input=b=' + str(b),
+                                    *run).stdout)['statevector']
+            for expected, state in zip(raw, actual, strict=True):
+                self.assertEqual(expected['basis'], state['basis'])
+                self.assertAlmostEqual(complex(expected['re'], expected['im']), complex(state['re'], state['im']))
 
     def test_nonbinary_angle_period_specializes_negative_and_positive_residues(self):
         if 'Approximate synthesis: available' not in cli('', '--help').stdout:
@@ -1014,9 +1029,10 @@ for int j in {0,2,0} { t q[j]; }
         self.assertIn('t q[2];', report['qasm3'])
         self.assertEqual(report['measurements'], {'lower': 3, 'upper': 3})
         self.assertEqual(report['t-count'], {'lower': 3, 'upper': 6})
-        invalid = cli(source, '--clifford-t', '--max-loop-variants=2', check=False)
-        self.assertEqual(invalid.returncode, 2)
-        self.assertIn('--max-loop-variants', invalid.stderr)
+        compact = json.loads(cli(source, '--clifford-t', '--max-loop-variants=2', '--dump', '--cost', '--json').stdout)
+        self.assertIn('if (__qasmviz_rotation_', compact['qasm3'])
+        self.assertEqual(compact['measurements'], report['measurements'])
+        self.assertEqual(compact['t-count'], report['t-count'])
 
     def test_large_fixed_loops_aggregate_and_while_bounds_remain_unbounded(self):
         source = HEADER + 'qubit q; bit b; for int i in [0:999999999999]{t q;} while(b){x q;}'
@@ -1597,7 +1613,10 @@ t q[2*int(a) + int(b)];
         self.assertIn('t q[2*int(a) + int(b)];', symbolic)
         varying_angle = source.replace('t q[2*int(a) + int(b)]', 'p((2*int(a)+int(b))*pi/4) q[2]')
         self.assertEqual(cli(varying_angle, '--clifford-t', '--max-loop-variants=4', '--dump').returncode, 0)
-        failed = cli(varying_angle, '--clifford-t', '--max-loop-variants=3', '--dump', check=False)
+        compact = cli(varying_angle, '--clifford-t', '--max-loop-variants=3', '--dump').stdout
+        self.assertIn('if (__qasmviz_rotation_', compact)
+        nondyadic = varying_angle.replace('pi/4', 'pi/3')
+        failed = cli(nondyadic, '--clifford-t', '--max-loop-variants=3', '--dump', check=False)
         self.assertIn('--max-loop-variants', failed.stderr)
 
     def test_portable_gate_broadcasts_keep_symbolic_index_set_order(self):
@@ -1676,18 +1695,22 @@ p(turns*pi/4) q[address];
 
     def test_runtime_domain_proof_discards_stale_values_and_unknown_paths(self):
         input_path = HEADER + """input int[64] unknown;
-qubit[4] q; bit m; m = measure q[0]; int n = 1;
+qubit[4] q; bit m; x q[0]; m = measure q[0]; int n = 1;
 if (m) { n = unknown; }
-p(n*n*pi/4) q[0];
+h q[0]; p(n*n*pi/4) q[0];
 """
-        loop_path = HEADER + """qubit[4] q; int n = 1;
+        loop_path = HEADER + """qubit[4] q; int n = 1; h q[0];
 for int k in [0:1] { p(n*n*pi/4) q[0]; n += 1; }
 """
-        for source in (input_path, loop_path):
+        for source, inputs in ((input_path, ('--input=unknown=7',)), (loop_path, ())):
             with self.subTest(source=source):
-                outcome = cli(source, '--clifford-t', '--dump', check=False)
-                self.assertEqual(outcome.returncode, 2)
-                self.assertIn('finite classical domain', outcome.stderr)
+                lowered = cli(source, '--clifford-t', '--dump').stdout
+                self.assertIn('uint[3](int(n*n))', lowered)
+                raw = json.loads(cli(source, *inputs, '--run', '--json').stdout)['statevector']
+                actual = json.loads(cli(lowered, *inputs, '--run', '--json').stdout)['statevector']
+                for a, b in zip(raw, actual, strict=True):
+                    self.assertEqual(a['basis'], b['basis'])
+                    self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']))
         alias = HEADER + """qubit[2] q; bit m = false; let view=m;
 view = true; x q[int(m)];
 """
