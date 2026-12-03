@@ -23,6 +23,7 @@ private bool needsExpansion(Statement[] statements, bool legacyU) {
                 index.arguments.canFind!(item => item !is null && item.kind != ExprKind.integer)) return true;
         }
         if (stmt.op == Op.subroutine || stmt.op == Op.gateDef || stmt.modifiers.length ||
+            stmt.modifier.length && stmt.wires.length > 2 ||
             (legacyU && stmt.op == Op.gate && stmt.name == "U") ||
             needsExpansion(stmt.body, legacyU) || needsExpansion(stmt.alternative, legacyU)) return true;
         foreach (arm; stmt.cases) if (needsExpansion(arm.body, legacyU)) return true;
@@ -1202,11 +1203,17 @@ private class Expander {
             if (stmt.wires.length) line("barrier " ~ wires(stmt.wires, names).join(", ") ~ ";");
         }
         scope(exit) if (duration.length) line("}");
-        if (definition is null && (stmt.modifiers.length || controls.length > 1 || inverse)) {
+        if (definition is null && (modifiers.length || controls.length || inverse)) {
             Signature spec;
             if (!signature(gateName, spec) || spec.wires != operands.length || spec.arguments != arguments.length)
                 throw new Diagnostic(stmt.span, "invalid modified gate signature for " ~ gateName);
         }
+        const vectorControl = controls.canFind!(control => control.vector);
+        const vectorTarget = operands.canFind!(operand => vectorOperand(operand, names));
+        const controlledMulti = definition is null && controls.length == 1 && operands.length > 1;
+        const symbolicBroadcast = controlledMulti &&
+            (controls[0].vector && !controls[0].width ||
+             operands.canFind!(operand => vectorOperand(operand, names) && !selectedExtent(operand, names)));
         void invoke(Reference[] actual, Control[] selected, Name[string] scope_) {
             if (variablePower && !repeatedPower) {
                 auto name = canonicalName(gateName);
@@ -1240,12 +1247,11 @@ private class Expander {
                 inlineGate(stmt, *definition, scope_, actual, arguments, selected, inverse, repetitions);
             } else foreach (_; 0 .. repetitions) {
                 if (stmt.modifiers.length) countExpansion(stmt.span, 1);
-                builtinGate(gateName, arguments, wires(actual, scope_), selected, inverse, stmt.span);
+                builtinGate(gateName, arguments, wires(actual, scope_), selected, inverse, stmt.span, symbolicBroadcast);
             }
         }
-        auto vectorControl = controls.canFind!(control => control.vector);
-        auto vectorTarget = operands.canFind!(operand => vectorOperand(operand, names));
-        if ((vectorControl || vectorTarget) && (variablePower || controls.length > 1 || repetitions != 1 || definition !is null && vectorControl))
+        if ((vectorControl || vectorTarget) && (variablePower || controls.length > 1 || repetitions != 1 ||
+            definition !is null && vectorControl || controlledMulti && !symbolicBroadcast))
             broadcast(stmt.span, operands, controls, names, &invoke);
         else invoke(operands, controls, names);
     }
@@ -1531,7 +1537,8 @@ private class Expander {
         line(prefix ~ name ~ params ~ timing ~ suffix ~ ";");
     }
 
-    void builtinGate(string name, string[] args, string[] operands, Control[] controls, bool inverse, Span span) {
+    void builtinGate(string name, string[] args, string[] operands, Control[] controls,
+                     bool inverse, Span span, bool symbolicBroadcast = false) {
         name = canonicalName(name);
         if (inverse) {
             string negate(string value) { return "-(" ~ value ~ ")"; }
@@ -1564,7 +1571,7 @@ private class Expander {
         }
         if (!controls.length) {
             writeGate(name, args, operands);
-        } else if (controls.length == 1) {
+        } else if (controls.length == 1 && (operands.length <= 1 || symbolicBroadcast)) {
             auto control = controls[0];
             writeGate(name, args, [control.wire] ~ operands, control.negative ? "negctrl" : "ctrl");
         } else {
@@ -1573,7 +1580,10 @@ private class Expander {
                 if (positive.canFind(control.wire) || operands.canFind(control.wire))
                     throw new Diagnostic(span, "overlapping control and target operands");
                 positive ~= control.wire;
-                if (control.negative) writeGate("x", [], [control.wire]);
+                if (control.negative) {
+                    countExpansion(span, 2);
+                    writeGate("x", [], [control.wire]);
+                }
             }
             positiveControls(name, args, operands, positive, span);
             foreach_reverse (control; controls) if (control.negative) writeGate("x", [], [control.wire]);
@@ -1623,6 +1633,12 @@ private class Expander {
     }
 
     void positiveControls(string name, string[] args, string[] operands, string[] controls, Span span) {
+        // The backends have primitives for a single control on a single
+        // target. Reduce larger controlled gates through those primitives.
+        if (controls.length == 1 && operands.length <= 1 && name != "id") {
+            writeGate(name, args, controls ~ operands, "ctrl");
+            return;
+        }
         switch (name) {
             case "id": return;
             case "x", "y", "z":
@@ -1717,6 +1733,10 @@ private class Expander {
                 positiveControls("x", [], operands[0 .. 1], controls, span);
                 return;
             default:
+                if (controls.length == 1) {
+                    writeGate(name, args, controls ~ operands, "ctrl");
+                    return;
+                }
                 if (reserveAncillas(controls.length - 1)) {
                     conjunction(controls, span, (wire) => writeGate(name, args, [wire] ~ operands, "ctrl"));
                     return;

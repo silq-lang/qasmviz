@@ -213,6 +213,43 @@ class OracleTests(unittest.TestCase):
                     np.testing.assert_allclose(matrix[:8, :8], expected, atol=1e-12, rtol=0)
                     np.testing.assert_allclose(matrix[8:, :8], 0, atol=1e-12, rtol=0)
 
+    def test_single_added_control_on_multiqubit_gates_rebases_and_exports(self):
+        import json
+        from qiskit import qasm2
+        from qiskit.circuit.library import (
+            CCXGate, CHGate, CPhaseGate, CRXGate, CSwapGate, CUGate, DCXGate, ECRGate, RYYGate, iSwapGate,
+        )
+
+        gates = [('ccx', CCXGate()), ('ch', CHGate()), ('cp(0.7)', CPhaseGate(0.7)),
+                 ('crx(0.3)', CRXGate(0.3)), ('cswap', CSwapGate()),
+                 ('cu(0.6,0.4,-0.1,0.2)', CUGate(0.6, 0.4, -0.1, 0.2)),
+                 ('dcx', DCXGate()), ('ecr', ECRGate()), ('iswap', iSwapGate()), ('ryy(0.9)', RYYGate(0.9))]
+        for index, (instruction, gate) in enumerate(gates):
+            with self.subTest(instruction=instruction):
+                open_control = index % 2 == 0
+                width = gate.num_qubits + 1
+                wires = ','.join(f'q[{i}]' for i in range(width))
+                modifier = 'negctrl' if open_control else 'ctrl'
+                source = (f'include "stdgates.inc"; qubit[{width}] q; '
+                          f'{modifier} @ {instruction} {wires};')
+                expected = Operator(gate.control(ctrl_state=int(not open_control), annotated=False)).data
+                for flags in ([], ['--cx-rx']):
+                    report = json.loads(subprocess.check_output([BINARY, *flags, '--dump', '--dump2', '--json'],
+                                                                input=source, text=True))
+                    np.testing.assert_allclose(Operator(parse(report['qasm3'])).data, expected, atol=1e-12, rtol=0)
+                    np.testing.assert_allclose(Operator(qasm2.loads(report['qasm2'], strict=True)).data,
+                                               expected, atol=1e-12, rtol=0)
+
+    def test_controlled_multiqubit_broadcast_preserves_lane_order_with_shared_wires(self):
+        from qiskit import QuantumCircuit
+
+        expected = QuantumCircuit(5)
+        for target in (4, 3, 2):
+            expected.cswap(0, 1, target)
+        source = 'include "stdgates.inc"; qubit[5] q; ctrl @ swap q[0],q[1],q[4:-1:2];'
+        compiled = subprocess.check_output([BINARY, '--cx-u', '--dump'], input=source, text=True)
+        np.testing.assert_allclose(Operator(parse(compiled)).data, Operator(expected).data, atol=1e-12, rtol=0)
+
     def test_fractional_custom_gate_powers_compose_bounded_loops_in_order(self):
         from qiskit import QuantumCircuit
 
