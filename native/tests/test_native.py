@@ -418,6 +418,30 @@ qubit q; int v = select(1); if (v == 7) { x q; }"""
         self.assertEqual(result.returncode, 2)
         self.assertIn('--max-inline-statements', result.stderr)
 
+    def test_nested_value_calls_run_in_order_and_short_circuit(self):
+        source = HEADER + """def advance(qubit p) -> bit { x p; return measure p; }
+def equal(int a, int b) -> bool { return a == b; }
+qubit[4] q; output int n;
+if (false && advance(q[1])) { x q[2]; }
+if (true || advance(q[1])) { n = 1; }
+if (equal(2*int(advance(q[0])), 2*int(!advance(q[0])))) { n += 3; t q[3]; }
+"""
+        result = json.loads(cli(source, '--clifford-t', '--dump', '--run', '--cost', '--json').stdout)
+        self.assertEqual(result['run']['outputs']['n'], 4)
+        self.assertEqual(result['run']['statevector'][0]['basis'], '0000')
+        self.assertEqual(result['expected-counts']['measurements'], {'numerator': 2, 'denominator': 1})
+        self.assertEqual(json.loads(cli(result['qasm3'], '--run', '--json').stdout), result['run'])
+
+    def test_short_circuit_preserves_conditional_measurement_cost(self):
+        source = HEADER + """def read(qubit p) -> bit { return measure p; }
+qubit[2] q; h q[0]; x q[1];
+if (read(q[0]) == true && read(q[1]) == true) { t q[0]; }
+"""
+        result = json.loads(cli(source, '--clifford-t', '--json').stdout)
+        self.assertEqual(result['measurements'], {'lower': 1, 'upper': 2})
+        self.assertEqual(result['expected-counts']['measurements'], {'numerator': 3, 'denominator': 2})
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
+
     def test_an_early_return_exits_nested_loops_and_keeps_lexical_bindings(self):
         source = HEADER + """qubit q; const int initial = 1;
 def f(qubit p, int n) -> bit {

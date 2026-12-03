@@ -136,8 +136,9 @@ private class Expander {
         return typeName(type) ~ bracket;
     }
 
-    string expr(Expr expression, Name[string] names) {
+    string expr(Expr expression, Name[string] names, bool runtime = false) {
         if (expression is null) return "";
+        string operand(Expr item) { return expr(item, names, runtime); }
         final switch (expression.kind) {
             case ExprKind.bits: return format!"\"%s\""(expression.text);
             case ExprKind.integer, ExprKind.decimal, ExprKind.boolean:
@@ -145,25 +146,35 @@ private class Expander {
             case ExprKind.name:
                 return names.get(expression.text, Name(expression.text)).text;
             case ExprKind.index:
-                return selected(expression.text, expression.right, expression.span, names);
+                return selected(expression.text, expression.right, expression.span, names, runtime);
             case ExprKind.unary:
-                return "(" ~ expression.text ~ expr(expression.left, names) ~ ")";
+                return "(" ~ expression.text ~ operand(expression.left) ~ ")";
             case ExprKind.binary:
-                auto left = expr(expression.left, names);
-                auto right = expr(expression.right, names);
+                auto left = operand(expression.left);
+                if (runtime && (expression.text == "&&" || expression.text == "||") && hasCall(expression.right)) {
+                    auto result = fresh();
+                    line("bool " ~ result ~ " = bool(" ~ left ~ ");");
+                    line("if (" ~ (expression.text == "&&" ? result : "!" ~ result) ~ ") {");
+                    auto right = operand(expression.right);
+                    line(result ~ " = bool(" ~ right ~ ");");
+                    line("}");
+                    return result;
+                }
+                auto right = operand(expression.right);
                 return format!"(%s %s %s)"(left, expression.text, right);
             case ExprKind.cast_:
-                return typeText(expression.castType, expression.castWidth, names) ~ "(" ~ expr(expression.left, names) ~ ")";
+                return typeText(expression.castType, expression.castWidth, names) ~ "(" ~ operand(expression.left) ~ ")";
             case ExprKind.set, ExprKind.aggregate, ExprKind.subscripts:
                 string[] set;
-                foreach (item; expression.arguments) set ~= expr(item, names);
+                foreach (item; expression.arguments) set ~= operand(item);
                 auto list = set.join(", ");
                 return expression.kind == ExprKind.subscripts ? list : "{" ~ list ~ "}";
             case ExprKind.range:
                 auto items = expression.arguments;
-                auto step = items[1] is null ? "" : expr(items[1], names) ~ ":";
-                return expr(items[0], names) ~ ":" ~ step ~ expr(items[2], names);
-            case ExprKind.timing: return expr(expression.left, names) ~ expression.text;
+                auto first = operand(items[0]);
+                auto step = items[1] is null ? "" : operand(items[1]) ~ ":";
+                return first ~ ":" ~ step ~ operand(items[2]);
+            case ExprKind.timing: return operand(expression.left) ~ expression.text;
             case ExprKind.durationOf:
                 auto previous = source;
                 source = appender!string();
@@ -171,21 +182,26 @@ private class Expander {
                 block(expression.timingBody, names, ReturnFrame.init);
                 return "durationof({\n" ~ source.data ~ "})";
             case ExprKind.call:
-                if (auto definition = expression.text in definitions)
-                    if (definition.node.op != Op.extern_)
-                        throw new Diagnostic(expression.span, "subroutine calls must be whole expressions, casts or negations");
+                if (auto definition = expression.text in definitions) {
+                    if (definition.node.op != Op.extern_) {
+                        if (!runtime) throw new Diagnostic(expression.span, "subroutine call requires a runtime expression");
+                        if (definition.node.op != Op.subroutine || !definition.node.returnsValue)
+                            throw new Diagnostic(expression.span, "expression requires a value-returning subroutine");
+                        return expandSubroutine(expression.span, *definition, expression.arguments, names);
+                    }
+                }
                 string[] args;
-                foreach (argument; expression.arguments) args ~= expr(argument, names);
+                foreach (argument; expression.arguments) args ~= operand(argument);
                 return expression.text ~ "(" ~ args.join(", ") ~ ")";
         }
     }
 
-    string selected(string name, Expr index, Span span, Name[string] names) {
+    string selected(string name, Expr index, Span span, Name[string] names, bool runtime = false) {
         auto actual = names.get(name, Name(name));
         if (index is null) return actual.text;
         if (actual.boundElement)
             throw new Diagnostic(span, "cannot index a scalar qubit parameter");
-        return actual.text ~ "[" ~ expr(index, names) ~ "]";
+        return actual.text ~ "[" ~ expr(index, names, runtime) ~ "]";
     }
 
     string refText(Reference operand, Name[string] names) {
@@ -431,7 +447,9 @@ private class Expander {
 
     bool hasCall(Expr e) {
         if (e is null) return false;
-        if (e.kind == ExprKind.call && e.text in definitions) return true;
+        if (e.kind == ExprKind.call)
+            if (auto definition = e.text in definitions)
+                if (definition.node.op != Op.extern_) return true;
         if (hasCall(e.left) || hasCall(e.right)) return true;
         foreach (argument; e.arguments)
             if (hasCall(argument)) return true;
@@ -439,19 +457,7 @@ private class Expander {
     }
 
     string value(Expr e, Name[string] names) {
-        if (e.kind == ExprKind.call) {
-            if (auto definition = e.text in definitions) {
-                if (definition.node.op == Op.extern_) return expr(e, names);
-                if (definition.node.op != Op.subroutine || !definition.node.returnsValue)
-                    throw new Diagnostic(e.span, "expression requires a value-returning subroutine");
-                return expandSubroutine(e.span, *definition, e.arguments, names);
-            }
-        } else if (e.kind == ExprKind.cast_ && hasCall(e.left)) {
-            return typeText(e.castType, e.castWidth, names) ~ "(" ~ value(e.left, names) ~ ")";
-        } else if (e.kind == ExprKind.unary && hasCall(e.left)) {
-            return "(" ~ e.text ~ value(e.left, names) ~ ")";
-        }
-        return expr(e, names);
+        return expr(e, names, true);
     }
 
     void enter(Span span, string name) {
@@ -557,7 +563,8 @@ private class Expander {
         }
         auto operands = stmt.wires[first .. $];
         string[] arguments;
-        foreach (arg; stmt.arguments) arguments ~= expr(arg, names);
+        bool runtime = !callStack.length || definitions[callStack[$-1]].node.op != Op.gateDef;
+        foreach (arg; stmt.arguments) arguments ~= expr(arg, names, runtime);
         auto definition = stmt.name in definitions;
         if (definition !is null && definition.node.op == Op.extern_)
             throw new Diagnostic(stmt.span, "an extern cannot be used as a quantum gate");
@@ -580,7 +587,7 @@ private class Expander {
                     throw new Diagnostic(operand.span, "multi-controlled gates need scalar operands");
         }
         if (definition !is null) {
-            inlineGate(stmt, *definition, names, operands, controls, inverse, repetitions);
+            inlineGate(stmt, *definition, names, operands, arguments, controls, inverse, repetitions);
             return;
         }
         foreach (_; 0 .. repetitions) {
@@ -792,7 +799,7 @@ private class Expander {
     }
 
     void inlineGate(Statement stmt, Definition definition, Name[string] names,
-                    Reference[] operands, Control[] controls, bool inverse, long repetitions) {
+                    Reference[] operands, string[] arguments, Control[] controls, bool inverse, long repetitions) {
         auto gate = definition.node;
         if (gate.op != Op.gateDef)
             throw new Diagnostic(stmt.span, "expected a unitary gate definition");
@@ -827,9 +834,9 @@ private class Expander {
         foreach (width; widths)
             if (width != 1 && width != copies) throw new Diagnostic(stmt.span, "gate broadcast widths do not match");
         auto child = definition.globals.dup;
-        foreach (i, formal; gate.formals[0 .. stmt.arguments.length]) {
+        foreach (i, formal; gate.formals[0 .. arguments.length]) {
             if (formal.type == Type.qubit) throw new Diagnostic(stmt.span, "incorrect gate parameter count");
-            child[formal.name] = Name("(" ~ expr(stmt.arguments[i], names) ~ ")", formal.type);
+            child[formal.name] = Name("(" ~ arguments[i] ~ ")", formal.type);
             child[formal.name].constantInteger = integerConstant(stmt.arguments[i], names);
         }
         enter(stmt.span, stmt.name);
@@ -867,9 +874,11 @@ private class Expander {
         auto sub = definition.node;
         if (arguments.length != sub.formals.length)
             throw new Diagnostic(span, "incorrect subroutine argument count");
-        string[] copied;
         auto child = definition.globals.dup;
         bool[string] actualWires;
+        auto destination = sub.returnsValue ? fresh() : "";
+        if (destination.length) line(typeText(sub.type, sub.size, child) ~ " " ~ destination ~ ";");
+        line("{");
         foreach (i, formal; sub.formals) {
             auto argument = arguments[i];
             if (formal.type == Type.qubit) {
@@ -890,24 +899,20 @@ private class Expander {
                     if (!width || width != selectedExtent(operand, names))
                         throw new Diagnostic(argument.span, "register argument width does not match subroutine parameter");
                     auto alias_ = fresh();
-                    copied ~= "let " ~ alias_ ~ " = " ~ selection ~ ";";
+                    line("let " ~ alias_ ~ " = " ~ selection ~ ";");
                     child[formal.name] = Name(alias_, Type.qubit, true);
                     child[formal.name].extent = width;
                 } else child[formal.name] = Name(selection, Type.qubit, false, index !is null);
             } else {
                 auto initializer = value(argument, names);
                 auto copy = fresh();
-                copied ~= typeText(formal.type, formal.width, child) ~ " " ~ copy ~ " = " ~ initializer ~ ";";
+                line(typeText(formal.type, formal.width, child) ~ " " ~ copy ~ " = " ~ initializer ~ ";");
                 child[formal.name] = Name(copy, formal.type, formal.width !is null);
             }
         }
 
         enter(span, sub.name);
         scope(exit) callStack.length -= 1;
-        auto destination = sub.returnsValue ? fresh() : "";
-        if (destination.length) line(typeText(sub.type, sub.size, child) ~ " " ~ destination ~ ";");
-        line("{");
-        foreach (declaration; copied) line(declaration);
         const early = sub.body.length && containsReturn(sub.body[0 .. $-1]) ||
                      sub.body.length && sub.body[$-1].op != Op.return_ && containsReturn(sub.body[$-1 .. $]);
         auto finished = early ? fresh() : "";
