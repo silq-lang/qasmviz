@@ -1385,6 +1385,20 @@ flip(q[index[0]], change(index));
         duplicate = HEADER + 'def f(qubit a, qubit b) { x a; h b; } qubit[3] q; int n=1; f(q[n],q[n]);'
         self.assertIn('overlapping subroutine arguments', cli(duplicate, '--dump', check=False).stderr)
 
+    def test_geometric_retry_preserves_entangled_spectators_for_later_costs(self):
+        source = HEADER + """qubit[3] q;
+h q[0]; cx q[0],q[1];
+bit success = false;
+while (!success) { reset q[0]; h q[0]; success = measure q[0]; }
+bit spectator = measure q[1];
+if (spectator) { t q[2]; }
+"""
+        result = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(result['expected-counts']['resets'], {'numerator': 2, 'denominator': 1})
+        self.assertEqual(result['expected-counts']['measurements'], {'numerator': 3, 'denominator': 1})
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
+        self.assertNotIn('expected-depths', result)
+
     def test_unbounded_classical_execution_stops_with_a_diagnostic(self):
         source = HEADER + 'qubit q; while(true){t q;}'
         out = cli(source, '--run', check=False)

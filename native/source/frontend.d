@@ -4038,13 +4038,14 @@ private class Frontend {
         Shot[] paths;
         try {
             paths = execute(program.statements, [initial]);
+            const retryDepthUnknown = result.width != 1 && paths.canFind!(path => path.retryCosts.length != 0);
             Rational sumWeight = Rational(0), sumRoot = Rational(0);
             Quadratic[string] sums;
             foreach (shot; paths) {
                 auto probability = shot.exact.probability() * shot.weight;
                 sumWeight = sumWeight + probability.rational;
                 sumRoot = sumRoot + probability.root;
-                if (result.width != 1) {
+                if (result.width != 1 && !retryDepthUnknown) {
                     foreach (i, depth; shot.clock.peak()) {
                         auto key = "depth:" ~ depthNames[i];
                         sums[key] = sums.get(key, Quadratic(0)) + probability * Rational(cast(long) depth);
@@ -4079,6 +4080,7 @@ private class Frontend {
             if (!exact) expected["reason"] = JSONValue("irrational or out-of-range expectations");
             result.expectations = expected;
 
+            if (retryDepthUnknown) return;
             if (result.width == 1) {
                 sums["depth:depth"] = sums.get("gate-count", Quadratic(0)) +
                                       sums.get("measurements", Quadratic(0)) +
@@ -4204,14 +4206,20 @@ private class Frontend {
         return paths;
     }
 
-    bool singleWireRetry(Statement stmt, Shot shot) {
-        if (result.width != 1 || stmt.body.length < 2 || stmt.body[0].op != Op.reset) return false;
+    Shot[] singleWireRetry(Statement stmt, Shot shot) {
+        if (stmt.body.length < 2 || stmt.body[0].op != Op.reset) return null;
         auto readout = stmt.body[$-1];
-        if (readout.op != Op.measure || readout.target.index !is null) return false;
+        if (readout.op != Op.measure || readout.target.index !is null) return null;
         auto target = destinations.get(readout, null);
-        if (target is null || target.type != Type.bit || target.size != 1) return false;
-        foreach (operation; stmt.body[1 .. $-1])
-            if (operation.op != Op.gate && operation.op != Op.barrier) return false;
+        if (target is null || target.type != Type.bit || target.size != 1) return null;
+        auto wires = runtimeWires(stmt.body[0].wires[0], shot);
+        if (wires.length != 1 || runtimeWires(readout.wires[0], shot) != wires) return null;
+        foreach (operation; stmt.body[1 .. $-1]) {
+            if (operation.op == Op.barrier) continue;
+            if (operation.op != Op.gate) return null;
+            foreach (operand; operation.wires)
+                if (runtimeWires(operand, shot) != wires) return null;
+        }
 
         bool readsOnlyGuard(Expr expression) {
             if (expression is null) return true;
@@ -4219,40 +4227,52 @@ private class Frontend {
             if (expression.kind == ExprKind.call || expression.kind == ExprKind.index) return false;
             return readsOnlyGuard(expression.left) && readsOnlyGuard(expression.right);
         }
-        if (!readsOnlyGuard(stmt.value)) return false;
+        if (!readsOnlyGuard(stmt.value)) return null;
         auto entry = known(stmt.value, shot);
-        if (entry is null) return false;
-        if (entry.zero) return true;
+        if (entry is null) return null;
+        syncGuard(stmt, shot);
+        if (entry.zero) return [shot];
 
         auto attempt = new Shot();
         attempt.exact = shot.exact.independent();
         attempt.values = shot.values.dup;
+        attempt.arrays = shot.arrays.dup;
         attempt.knownBits = shot.knownBits.dup;
+        Shot successTrial;
         foreach (trial; execute(stmt.body, [attempt])) {
             auto keepGoing = known(stmt.value, trial);
             if (keepGoing is null) throw new AnalysisUnavailable();
-            if (!keepGoing.zero) continue;
-            auto success = trial.exact.probability();
-            if (!success.root.isZero() || success.rational.isZero()) throw new AnalysisUnavailable();
-            // Each attempt begins with a reset. Repeated failures leave the
-            // same entry conditions, and the terminating state's distribution
-            // is that of a single trial conditioned on success.
-            shot.weight = shot.weight * shot.exact.probability() * (Rational(1) / success.rational);
-            shot.exact = trial.exact;
-            shot.values[target] = trial.values[target];
-            shot.knownBits[target] = trial.knownBits[target];
-            foreach (metric, amount; trial.counts) {
-                auto earlier = shot.retryCosts.get(metric, Rational(0));
-                shot.retryCosts[metric] = earlier + Rational(cast(long) amount) / success.rational;
-            }
-            return true;
+            if (keepGoing.zero) { successTrial = trial; break; }
         }
-        throw new AnalysisUnavailable();
+        if (successTrial is null) throw new AnalysisUnavailable();
+        auto success = successTrial.exact.probability();
+        if (!success.root.isZero() || success.rational.isZero()) throw new AnalysisUnavailable();
+        auto multiplier = Rational(1) / success.rational;
+        auto extraAttempts = multiplier - Rational(1);
+
+        // The first reset can collapse entangled spectators. Evaluate a
+        // real attempt and condition it on success, retaining those branches.
+        Shot[] paths;
+        foreach (trial; execute(stmt.body, [shot])) {
+            auto keepGoing = known(stmt.value, trial);
+            if (keepGoing is null) throw new AnalysisUnavailable();
+            if (!keepGoing.zero) continue;
+            syncGuard(stmt, trial);
+            trial.weight = trial.weight * multiplier;
+            if (!extraAttempts.isZero()) foreach (metric, amount; successTrial.counts) {
+                auto earlier = trial.retryCosts.get(metric, Rational(0));
+                trial.retryCosts[metric] = earlier + extraAttempts * Rational(cast(long)amount);
+            }
+            paths ~= trial;
+        }
+        if (!paths.length) throw new AnalysisUnavailable();
+        return paths;
     }
 
     Shot[] executeLoop(Statement stmt, Shot initial) {
-        if (stmt.op == Op.while_ && initial.exact !is null && singleWireRetry(stmt, initial))
-            return [initial];
+        if (stmt.op == Op.while_ && initial.exact !is null) {
+            if (auto paths = singleWireRetry(stmt, initial)) return paths;
+        }
         Domain space;
         if (stmt.op == Op.for_) {
             auto limit = initial.simulation is null ? 64 : 65536;
