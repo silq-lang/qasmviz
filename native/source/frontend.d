@@ -9,7 +9,7 @@ import classical : bitPattern, decimalLiteral, digits, doubleRational, integerLi
 import drawing : Drawing, DrawingUnavailable;
 import exact : ArithmeticLimit, Rational, fixedPi;
 import inlining : expandDefinitions, sizedTypeName, typeName;
-import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, canonicalName, signature;
+import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, canonicalName, rotationPeriod, signature;
 import host : HostLibrary;
 import matrix_lowering : lowerMatrix;
 import syntax;
@@ -4420,7 +4420,7 @@ private class Frontend {
         auto argument = stmt.arguments[0];
         auto input = argument.kind == ExprKind.name ? reads.get(argument, null) : null;
         const fixed = !euler && input !is null && input.type == Type.angle && input.valueWidth && input.valueWidth <= 4096;
-        auto period = fixed || ["p", "u1", "cp", "cu1", "gphase"].canFind(name) ? 2 : 4;
+        auto period = fixed ? 2 : rotationPeriod(name);
         auto dyadic = axial && !fixed ? dyadicAngle(argument, period) : DyadicAngle.init;
         if (!fixed && !dyadic.width) {
             bool continuous;
@@ -4616,10 +4616,7 @@ private class Frontend {
         if (binding.type != Type.int_ || binding.inferred.length || stmt.modifiers.length ||
             stmt.arguments.length != 1 || stmt.wires.canFind!(wire => wire.index !is null && !exactInteger(known(wire.index))))
             return GateDomain.init;
-        // Axial rotations need a full 4π period, including under a control.
-        auto name = canonicalName(stmt.name);
-        auto period = ["p", "u1", "cp"].canFind(name) ? 2 :
-            ["rx", "ry", "rz", "crx", "cry", "crz", "rxx", "ryy", "rzz"].canFind(name) ? 4 : 0;
+        auto period = rotationPeriod(stmt.name);
         if (!period) return GateDomain.init;
         auto coefficient = phaseCoefficient(stmt.arguments[0], binding);
         if (coefficient is null) return GateDomain.init;
@@ -4704,19 +4701,23 @@ private class Frontend {
 
     GateArguments gateArguments(Statement stmt, Shot shot = null, ProofBudget matrixBudget = null) {
         Angle[] angles;
-        foreach (arg; stmt.arguments) {
+        const customGate = stmt.name in poweredDefinitions;
+        foreach (i, arg; stmt.arguments) {
             auto value = known(arg, shot);
             if (value !is null && value.timing) throw new SynthesisError(arg.span, "gate angle cannot be a duration");
             if (value !is null && value.complexValue) throw new SynthesisError(arg.span, "gate angle needs a real value");
             if (value !is null && !value.finite) throw new SynthesisError(arg.span, "gate angle needs a finite value");
-            if (value !is null && (value.inPi || value.value.isZero())) {
-                angles ~= Angle(value.value);
-            } else {
+            Angle angle;
+            if (value !is null && (value.inPi || value.value.isZero())) angle = Angle(value.value);
+            else {
                 auto radians = value is null ? numericValue(arg, shot) : asDouble(value);
                 if (!isFinite(radians))
                     throw new SynthesisError(arg.span, "expected a finite constant rotation angle");
-                angles ~= angleFromRadians(radians);
+                angle = angleFromRadians(radians);
             }
+            // A user gate may divide or otherwise transform its arguments
+            // before they reach an operation with a known period.
+            angles ~= customGate is null ? angle.reduced(rotationPeriod(stmt.name, i)) : angle;
         }
         if (!stmt.modifiers.length) return GateArguments(angles);
         Matrix base;

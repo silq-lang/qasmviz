@@ -79,11 +79,12 @@ p(a*pi/2 + b*b*pi/4) q;
             run = ('--run', '--json')
             raw = json.loads(cli(source, '--input=a=' + str(a % 16), '--input=b=' + str(b % 16),
                                  *run).stdout)['statevector']
-            actual = json.loads(cli(lowered, '--input=a=' + str(a), '--input=b=' + str(b),
-                                    *run).stdout)['statevector']
-            for expected, state in zip(raw, actual, strict=True):
-                self.assertEqual(expected['basis'], state['basis'])
-                self.assertAlmostEqual(complex(expected['re'], expected['im']), complex(state['re'], state['im']))
+            for circuit in (source, lowered):
+                actual = json.loads(cli(circuit, '--input=a=' + str(a), '--input=b=' + str(b),
+                                        *run).stdout)['statevector']
+                for expected, state in zip(raw, actual, strict=True):
+                    self.assertEqual(expected['basis'], state['basis'])
+                    self.assertAlmostEqual(complex(expected['re'], expected['im']), complex(state['re'], state['im']))
 
     def test_nonbinary_angle_period_specializes_negative_and_positive_residues(self):
         if 'Approximate synthesis: available' not in cli('', '--help').stdout:
@@ -138,10 +139,11 @@ p(a*pi/2 + b*b*pi/4) q;
         for value in ('0.37', '-0.37', '8.4', '1e250', '-1e250'):
             run = ('--input=theta=' + value, '--run', '--json')
             raw = json.loads(cli(source, *run).stdout)['statevector']
-            actual = json.loads(cli(lowered, *run).stdout)['statevector']
-            for a, b in zip(raw, actual, strict=True):
-                self.assertEqual(a['basis'], b['basis'])
-                self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), delta=1e-5)
+            for circuit, options in ((lowered, ()), (source, flags)):
+                actual = json.loads(cli(circuit, *options, *run).stdout)['statevector']
+                for a, b in zip(raw, actual, strict=True):
+                    self.assertEqual(a['basis'], b['basis'])
+                    self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), delta=1e-5)
 
         loop = HEADER + ('qubit q; float[64] theta = 0.37; '
                          'for int i in [0:1] { rx(theta) q; theta += 0.25; }')

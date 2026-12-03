@@ -4,7 +4,7 @@ import approximation : Approximation;
 import exact : Rational;
 import syntax : Diagnostic, Span;
 import std.format : format;
-import std.math : PI, remainder;
+import std.math : PI, abs, atan2, cos, sin;
 
 struct Signature {
     size_t wires, arguments;
@@ -38,6 +38,15 @@ bool signature(string name, out Signature result) {
     }
 }
 
+int rotationPeriod(string name, size_t parameter = 0) {
+    switch (canonicalName(name)) {
+        case "rx", "ry", "rz", "crx", "cry", "crz", "rxx", "ryy", "rzz": return 4;
+        case "u3", "cu", "cu3": return parameter == 0 ? 4 : 2;
+        case "U", "u2", "p", "u1", "cp", "cu1", "gphase": return 2;
+        default: return 0;
+    }
+}
+
 struct Angle {
     Rational turnsOfPi;
     double radians;
@@ -56,6 +65,25 @@ struct Angle {
     Angle half() const { return exact ? Angle(turnsOfPi / Rational(2)) : Angle(radians / 2); }
     Angle add(Angle other) const {
         return exact && other.exact ? Angle(turnsOfPi + other.turnsOfPi) : Angle(numeric() + other.numeric());
+    }
+
+    Angle reduced(int period) const {
+        if (!period) return this;
+        if (!exact) {
+            auto scale = period / 2.0;
+            if (abs(radians) <= scale * PI) return this;
+            // The trigonometric functions reduce the argument using more
+            // than a machine-precision approximation of π.
+            auto halfFrequency = radians / scale;
+            return Angle(scale * atan2(sin(halfFrequency), cos(halfFrequency)));
+        }
+        auto modulus = period * turnsOfPi.denominator;
+        auto midpoint = modulus / 2;
+        if (turnsOfPi.numerator >= -midpoint && turnsOfPi.numerator <= midpoint) return this;
+        auto numerator = turnsOfPi.numerator % modulus;
+        if (numerator > midpoint) numerator -= modulus;
+        if (numerator < -midpoint) numerator += modulus;
+        return Angle(Rational(numerator, turnsOfPi.denominator));
     }
 
     double numeric() const {
@@ -89,12 +117,12 @@ struct Synthesis {
     }
 
     void phase(Angle amount) {
-        if (amount.exact) {
-            auto fraction = amount.turnsOfPi;
-            auto reduced = Rational(fraction.numerator % (2 * fraction.denominator), fraction.denominator);
-            if (!reduced.isZero()) operations ~= Primitive("gphase", [], reduced.piText(), [Angle(reduced).numeric()]);
+        auto reduced = amount.reduced(2);
+        if (reduced.exact) {
+            if (!reduced.turnsOfPi.isZero())
+                operations ~= Primitive("gphase", [], reduced.turnsOfPi.piText(), [reduced.numeric()]);
         } else {
-            auto radians = remainder(amount.radians, 2 * cast(double) PI);
+            auto radians = reduced.radians;
             if (radians != 0) operations ~= Primitive("gphase", [], format!"%.17g"(radians), [radians]);
         }
     }
@@ -110,7 +138,7 @@ struct Synthesis {
         if (approximation is null) throw new SynthesisError(span, "rotation requires approximate synthesis");
         // GridSynth returns a matrix-product word. Emit rightmost gates first.
         // An SU(2) Rz rotation has period 4π.
-        auto radians = remainder(angle.numeric(), 4 * cast(double) PI);
+        auto radians = angle.reduced(4).numeric();
         string word;
         try { word = approximation.rz(radians); }
         catch (Exception exc) { throw new SynthesisError(span, exc.msg); }
