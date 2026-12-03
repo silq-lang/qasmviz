@@ -1,3 +1,6 @@
 [submodule "native/vendor/rsgridsynth"]
 	path = native/vendor/rsgridsynth
 	url = https://github.com/qiskit-community/rsgridsynth.git
+[submodule "native/vendor/qiskit-ibm-runtime"]
+	path = native/vendor/qiskit-ibm-runtime
+	url = https://github.com/Qiskit/qiskit-ibm-runtime.git

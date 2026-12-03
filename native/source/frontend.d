@@ -15,6 +15,7 @@ import schedule : Clock, Layer, LayerKind, Metric, ScheduleNode;
 import qasm2 : Qasm2Writer, Qasm2ExportError;
 import mean_depth : expectedDepth;
 import probability : AnalysisUnavailable, ExactVector, ProofBudget, Quadratic;
+import routing : FezLayout;
 import std.algorithm : canFind, max, min, sort;
 import std.array : appender, join, replace;
 import std.bigint : BigInt;
@@ -161,6 +162,8 @@ private class Frontend {
     bool[string] definitionsNeeded;
     CliffordBasis canonical;
     size_t emitted, variants, loopDepth, executed, readySlots, scheduleWork;
+    size_t logicalWidth;
+    string fezDeclarations;
     bool cliffordT() const { return options.cliffordT; }
     bool targeted() const { return cliffordT || options.hardware.flag.length; }
     Binding[string][] scopes;
@@ -181,9 +184,12 @@ private class Frontend {
     }
 
     Result run() {
+        if (options.hardware.isFez) prepareFez();
         block(program.statements, result.counts);
         if (options.maxWidth && result.width > options.maxWidth)
             throw new Exception(format!"circuit uses %s qubits, exceeding --width %s"(result.width, options.maxWidth));
+        logicalWidth = result.width;
+        if (options.hardware.layout !is null) result.width = options.hardware.layout.width;
         if (result.width == 1) singleWireBounds();
         if (result.width <= 65_536) analyzeDepth();
         if (result.dynamic && result.width <= 8 && !options.hardware.flag.length) analyzeExpectations();
@@ -203,6 +209,11 @@ private class Frontend {
             buffer.put(outputDefinitions());
             cursor = includeEnd;
         }
+        if (fezDeclarations.length) {
+            buffer.put(program.source[cursor .. program.headerEnd]);
+            buffer.put(fezDeclarations);
+            cursor = program.headerEnd;
+        }
         foreach (edit; edits) {
             buffer.put(program.source[cursor .. edit.span.begin]);
             buffer.put(edit.text);
@@ -216,6 +227,38 @@ private class Frontend {
             catch (DrawingUnavailable exc) { if (options.show) throw exc; }
         }
         return result;
+    }
+
+    void prepareFez() {
+        Statement[] registers;
+        foreach (stmt; program.statements) {
+            if (stmt.op != Op.declare || !(stmt.type == Type.qubit || stmt.constant)) continue;
+            declare(stmt, result.counts);
+            if (stmt.type == Type.qubit) registers ~= stmt;
+        }
+        string ancillas = "qv_routing";
+        while (program.source.canFind(ancillas)) ancillas ~= "_";
+        auto layout = new FezLayout(result.width, ancillas);
+        auto declarations = appender!string();
+        declarations.put("\n");
+        foreach (stmt; registers) {
+            auto binding = destinations[stmt];
+            if (binding.array) declarations.put(format!"qubit[%s] %s;\n"(binding.size, binding.name));
+            else declarations.put("qubit " ~ binding.name ~ ";\n");
+            foreach (i; 0 .. binding.size)
+                layout.nameWire(binding.first + i, binding.array ? format!"%s[%s]"(binding.name, i) : binding.name);
+        }
+        if (layout.width > result.width)
+            declarations.put(format!"qubit[%s] %s;\n"(layout.width - result.width, ancillas));
+        fezDeclarations = declarations.data;
+        scopes[0] = null;
+        destinations = null;
+        operands = null;
+        reads = null;
+        result = Result.init;
+        readySlots = 0;
+        bitRegisters.length = 0;
+        options.hardware.layout = layout;
     }
 
     string outputDefinitions() {
@@ -728,6 +771,7 @@ private class Frontend {
                 throw new Diagnostic(stmt.span, "qubits require uninitialized global declarations");
             binding.first = result.width;
             result.width += binding.size;
+            if (options.hardware.layout !is null) edits ~= Edit(stmt.span, "");
         } else {
             binding.readySlot = readySlots;
             readySlots += binding.type == Type.bit ? binding.size : 1;
@@ -1607,7 +1651,9 @@ private class Frontend {
         }
         visitGate(stmt, shot, (indices, wires) {
             if (shot.exact is null) {
-                if (!targeted || !wires.length) {
+                // Routing restores the initial layout after each gate. Simulate
+                // the equivalent logical operation without storing idle wires.
+                if (!targeted || !wires.length || options.hardware.isFez) {
                     double[] params;
                     foreach (angle; angles) params ~= angle.numeric();
                     shot.simulation.gate(stmt.name, indices, params, stmt.modifier);
@@ -1645,7 +1691,7 @@ private class Frontend {
 
     JSONValue simulate() {
         auto shot = new Shot();
-        shot.simulation = new Statevector(result.width);
+        shot.simulation = new Statevector(logicalWidth);
         executed = 0;
         try {
             execute(program.statements, [shot]);
@@ -1659,7 +1705,7 @@ private class Frontend {
             foreach_reverse (i; 0 .. binding.size) bits.put(((raw >> i) & 1) == 1 ? '1' : '0');
         }
         return JSONValue(["clbits": bits.data.length ? JSONValue(bits.data) : JSONValue(null),
-                          "statevector": shot.simulation.json()]);
+                          "statevector": shot.simulation.json(result.width)]);
     }
 
     string draw() {

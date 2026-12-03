@@ -1,6 +1,7 @@
 module target;
 
 import gates : Angle, Primitive, Synthesis, SynthesisError, Wire;
+import routing : FezLayout;
 import syntax : Span;
 import unitary : Matrix, unitary;
 import std.complex : abs, arg;
@@ -17,13 +18,19 @@ struct NativeTarget {
     private Single single;
     private Pair pair;
     bool physicalX;
+    FezLayout layout;
 
-    Primitive[] lower(string name, string modifier, Angle[] angles, Wire[] wires, Span span) const {
+    bool isFez() const { return flag == "--fez"; }
+
+    Primitive[] lower(string name, string modifier, Angle[] angles, Wire[] wires, Span span) {
         auto compiler = Rebase(this, span);
         double[] args;
         foreach (angle; angles) args ~= angle.numeric();
         compiler.logical(name, modifier, args, wires);
-        return compiler.operations;
+        if (layout is null) return compiler.operations;
+        auto routed = Rebase(this, span);
+        foreach (operation; compiler.operations) routed.route(operation);
+        return routed.operations;
     }
 }
 
@@ -37,7 +44,7 @@ NativeTarget parseTarget(string flag) {
         case "--cz-sx": target.single = Single.rzSx; target.pair = Pair.cz; break;
         case "--ecr-sx": target.single = Single.rzSx; target.pair = Pair.ecr; break;
         case "--ibm-eagle": target.single = Single.rzSx; target.pair = Pair.ecr; target.physicalX = true; break;
-        case "--ibm-heron": target.single = Single.rzSx; target.pair = Pair.cz; target.physicalX = true; break;
+        case "--ibm-heron", "--fez": target.single = Single.rzSx; target.pair = Pair.cz; target.physicalX = true; break;
         case "--ibm-heron-frac": target.single = Single.rzRx; target.pair = Pair.cz; target.physicalX = true; break;
         case "--iswap-rx", "--rigetti": target.single = Single.rzRx; target.pair = Pair.iswap; break;
         case "--rxx-rx": target.single = Single.rzRx; target.pair = Pair.rxx; break;
@@ -75,6 +82,29 @@ private struct Rebase {
     NativeTarget target;
     Span span;
     Primitive[] operations;
+
+    void route(Primitive operation) {
+        auto layout = target.layout;
+        if (operation.wires.length != 2) {
+            operations ~= operation;
+            return;
+        }
+        auto a = operation.wires[0].id;
+        auto b = operation.wires[1].id;
+        if (layout.adjacent(a, b)) {
+            operations ~= operation;
+            return;
+        }
+        assert(operation.name == "cz");
+        auto route = layout.path(a, b);
+        if (!route.length) throw new SynthesisError(span, "no FakeFez path between gate operands");
+        auto moved = route.length - 2;
+        foreach (i; 0 .. moved)
+            logical("swap", "", [], [layout.wire(route[i]), layout.wire(route[i+1])]);
+        emit("cz", [layout.wire(route[moved]), operation.wires[1]]);
+        foreach_reverse (i; 0 .. moved)
+            logical("swap", "", [], [layout.wire(route[i]), layout.wire(route[i+1])]);
+    }
 
     void emit(string name, Wire[] wires, double[] arguments = []) {
         operations ~= Primitive(name, wires, "", arguments);

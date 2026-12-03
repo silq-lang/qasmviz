@@ -3,13 +3,19 @@ DFLAGS = -O2
 PYTHON = python3
 CARGO = cargo
 GRIDSYNTH ?= $(if $(wildcard vendor/rsgridsynth/Cargo.toml),1,0)
+FEZ_DATA_DIR = vendor/qiskit-ibm-runtime/qiskit_ibm_runtime/fake_provider/backends/fez
+FEZ ?= $(if $(wildcard $(FEZ_DATA_DIR)/conf_fez.json),1,0)
 SOURCES = $(sort $(wildcard source/*.d))
 PROGRAM = build/qasmviz
-BINARY = build/qasmviz-grid$(GRIDSYNTH)
+BINARY = build/qasmviz-grid$(GRIDSYNTH)-fez$(FEZ)
 
 ifeq ($(GRIDSYNTH),1)
 GRID_LIBRARY = build/cargo/release/libqasmviz_gridsynth.a
 GRID_FLAGS = -d-version=GridSynth $(GRID_LIBRARY) -L-ldl -L-lpthread -L-lm
+endif
+ifeq ($(FEZ),1)
+FEZ_DATA = $(FEZ_DATA_DIR)/conf_fez.json
+FEZ_FLAGS = -d-version=FakeFez -J$(FEZ_DATA_DIR)
 endif
 
 .PHONY: all test test-oracle clean $(PROGRAM)
@@ -18,9 +24,9 @@ all: $(PROGRAM)
 $(PROGRAM): $(BINARY)
 	ln -sf $(notdir $(BINARY)) $@
 
-$(BINARY): $(SOURCES) Makefile $(GRID_LIBRARY)
+$(BINARY): $(SOURCES) Makefile $(GRID_LIBRARY) $(FEZ_DATA)
 	mkdir -p build
-	$(DC) $(DFLAGS) -Isource -of=$@ $(SOURCES) $(GRID_FLAGS)
+	$(DC) $(DFLAGS) -Isource -of=$@ $(SOURCES) $(GRID_FLAGS) $(FEZ_FLAGS)
 
 $(GRID_LIBRARY): gridsynth/Cargo.toml gridsynth/Cargo.lock gridsynth/src/lib.rs $(wildcard vendor/rsgridsynth/Cargo.toml vendor/rsgridsynth/src/*.rs)
 	@test -f vendor/rsgridsynth/Cargo.toml || { echo 'Run git submodule update --init before building with GRIDSYNTH=1' >&2; exit 1; }

@@ -136,6 +136,41 @@ class OracleTests(unittest.TestCase):
                     # OpenQASM 2 omits the circuit's overall phase.
                     self.assertTrue(Operator(qasm2.loads(outcome.stdout, strict=True)).equiv(Operator(expected)))
 
+    def test_fez_routes_cz_and_restores_the_state_of_intermediate_wires(self):
+        from qiskit import QuantumCircuit
+        import json
+
+        help_text = subprocess.check_output([BINARY, '--help'], text=True)
+        if 'FakeFez routing: available' not in help_text:
+            self.skipTest('FakeFez submodule build is disabled')
+        data = Path(__file__).resolve().parents[1] / 'vendor/qiskit-ibm-runtime/qiskit_ibm_runtime'
+        config = json.loads((data / 'fake_provider/backends/fez/conf_fez.json').read_text())
+        edges = set(map(tuple, config['coupling_map']))
+        source = ('OPENQASM 3.0; include "stdgates.inc"; const int n = 16; '
+                  'qubit[n] a; h a[1]; qubit b; cx a[0], b;')
+        result = subprocess.run([BINARY, '--fez', '--dump'], input=source, text=True,
+                                capture_output=True, check=True)
+        self.assertIn('qubit[16] a;', result.stdout)
+        compiled = parse(result.stdout.replace('const int n = 16;', ''))
+        self.assertEqual(compiled.num_qubits, config['n_qubits'])
+        self.assertLessEqual(set(compiled.count_ops()), set(config['basis_gates']))
+        self.assertGreater(compiled.count_ops()['cz'], 1)
+        for instruction in compiled.data:
+            if instruction.operation.name == 'cz':
+                self.assertIn(tuple(compiled.find_bit(q).index for q in instruction.qubits), edges)
+
+        # Include path intermediates with arbitrary input states in the matrix
+        # comparison, while discarding completely idle backend wires.
+        active = sorted({compiled.find_bit(q).index for instr in compiled.data for q in instr.qubits})
+        local = {address: i for i, address in enumerate(active)}
+        reduced = QuantumCircuit(len(active), global_phase=compiled.global_phase)
+        for instruction in compiled.data:
+            reduced.append(instruction.operation, [local[compiled.find_bit(q).index] for q in instruction.qubits])
+        reference = QuantumCircuit(len(active))
+        reference.h(local[1])
+        reference.cx(local[0], local[16])
+        np.testing.assert_allclose(Operator(reduced).data, Operator(reference).data, atol=1e-12, rtol=0)
+
     def test_exact_unitaries_including_global_phase(self):
         gates = ['h q[0]', 'x q[0]', 'y q[0]', 'z q[0]', 'sx q[0]', 'cy q[0],q[1]',
                  'ccx q[0],q[1],q[2]', 'swap q[2],q[0]', 'negctrl @ gphase(pi/4) q[0]',

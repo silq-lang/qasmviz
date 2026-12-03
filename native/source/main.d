@@ -3,6 +3,7 @@ module main;
 import approximation : hasGridSynth;
 import basis : parseBasis;
 import frontend : Bound, Options, Result, analyze;
+import routing : hasFakeFez;
 import syntax : Diagnostic, parse;
 import target : parseTarget;
 import std.algorithm : max, sort;
@@ -49,6 +50,7 @@ int main(string[] args) {
                         writeln("--clifford-t lowers supported operations to Clifford+T.");
                         writeln("--eps sets the error budget per approximated Rz rotation (default 1e-10).");
                         writeln("Approximate synthesis: ", hasGridSynth ? "available" : "build with GRIDSYNTH=1");
+                        writeln("FakeFez routing: ", hasFakeFez ? "available" : "build with FEZ=1");
                         return 0;
                     case "--clifford-t":
                     case "--clifford-t-ext":
@@ -60,7 +62,7 @@ int main(string[] args) {
                          "--rxx-rx", "--cx-rx", "--cz-rx", "--ibm-eagle", "--ibm-heron",
                          "--ibm-heron-frac", "--rigetti", "--xxphase-rx", "--aqt", "--iqm",
                          "--quantinuum-h", "--sqrtiswap-phxz", "--google-sqrtiswap",
-                         "--google-sycamore", "--quera-gemini", "--ionq-aria", "--ionq-forte":
+                         "--google-sycamore", "--quera-gemini", "--ionq-aria", "--ionq-forte", "--fez":
                         if (options.cliffordT || options.hardware.flag.length)
                             throw new Exception("at most one target may be specified");
                         options.hardware = parseTarget(flag);

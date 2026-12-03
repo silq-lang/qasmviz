@@ -205,6 +205,21 @@ if(b){reset q[0]; x q[1];} gphase(pi/2);"""
         self.assertAlmostEqual(state['im'], 1)
         self.assertEqual(report['measurements'], {'lower': 1, 'upper': 1})
 
+    def test_fez_feedback_retains_physical_addresses(self):
+        if 'FakeFez routing: available' not in cli('', '--help').stdout:
+            unavailable = cli(HEADER + 'qubit q; h q;', '--fez', check=False)
+            self.assertIn('qiskit-ibm-runtime submodule', unavailable.stderr)
+            return
+        source = HEADER + """qubit[16] a; qubit b; bit m;
+x a[0]; m=measure a[0]; if(m){cx a[0],b; reset a[0];}"""
+        out = json.loads(cli(source, '--fez', '--dump', '--dump2', '--cost', '--run', '--json').stdout)
+        self.assertEqual(out['width'], 156)
+        self.assertIn('qubit[139] qv_routing;', out['qasm3'])
+        self.assertIn('qreg q[156];', out['qasm2'])
+        self.assertEqual(out['run']['clbits'], '1')
+        self.assertEqual([entry['basis'] for entry in out['run']['statevector']], ['0'*16 + '1' + '0'*139])
+        self.assertIn('FakeFez has 156 qubits', cli(HEADER + 'qubit[157] q;', '--fez', check=False).stderr)
+
     def test_native_simulation_runs_the_measurement_based_subroutine_fixture(self):
         source = (ROOT / 'tests/circuits/mbu-subroutines.qasm').read_text()
         for flags in ([], ['--clifford-t']):

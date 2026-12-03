@@ -115,13 +115,15 @@ final class Statevector {
         if (measure(wire)) gate("x", [wire]);
     }
 
-    JSONValue json() {
+    JSONValue json(size_t outputWidth) {
+        assert(outputWidth >= width);
         JSONValue[] states;
         auto words = amplitudes.keys;
         words.sort();
         foreach (word; words) {
             auto amplitude = amplitudes[word];
-            auto basis = new char[width];
+            auto basis = new char[outputWidth];
+            basis[width .. $] = '0';
             foreach (index; 0 .. width)
                 basis[index] = (word >> index) & 1 ? '1' : '0';
             states ~= JSONValue(["basis": JSONValue(basis.idup), "re": JSONValue(amplitude.re),
