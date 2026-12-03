@@ -579,6 +579,24 @@ if (buf[1]) { t q[1]; }
         self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
         self.assertEqual(result['expected-depths']['depth'], {'numerator': 5, 'denominator': 2})
 
+    def test_concatenation_copies_array_sections_and_orders_register_bits(self):
+        source = HEADER + """array[int, 3] a = {1,2,3};
+array[int, 4] b = a[0:1] ++ a[2:-1:1];
+b[0:3] = b[2:3] ++ a[0:1];
+a[0] = 9;
+qubit q; x q;
+bit m = measure q;
+output bit[3] flags;
+output int result;
+flags = m ++ bit(true) ++ bit(false);
+result = 1000*b[0] + 100*b[1] + 10*b[2] + b[3];
+"""
+        result = json.loads(cli(source, '--run', '--dump', '--json').stdout)
+        self.assertEqual(result['run']['outputs'], {'flags': '011', 'result': 3212})
+        self.assertEqual(json.loads(cli(result['qasm3'], '--run', '--json').stdout), result['run'])
+        invalid = source.replace('array[int, 4] b', 'array[int, 3] b')
+        self.assertIn('same shape and element type', cli(invalid, '--dump', check=False).stderr)
+
     def test_local_cliffords_and_swap_cannot_generate_cx(self):
         reply = cli(HEADER + 'qubit q; h q;', '--clifford-t-ext=[h,s,swap]', '--dump', check=False)
         self.assertEqual(reply.returncode, 2)

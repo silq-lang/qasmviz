@@ -794,7 +794,7 @@ private struct Parser {
             case "==", "!=": return 6;
             case "<", "<=", ">", ">=": return 7;
             case "<<", ">>": return 8;
-            case "+", "-": return 9;
+            case "+", "-", "++": return 9;
             case "*", "/", "%": return 10;
             case "**": return 11;
             default: return 0;

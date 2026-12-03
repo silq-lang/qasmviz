@@ -153,6 +153,12 @@ private struct ArrayContents {
     size_t[][] dependencies;
 }
 
+private struct ArrayPart {
+    Expr index;
+    Binding source;
+    ArraySection section;
+}
+
 private class Shot {
     ExactVector exact;
     Quadratic weight;
@@ -645,6 +651,12 @@ private class Frontend {
                 if (e.text == "||" && !a.value.isZero()) return new Number(Rational(1));
                 auto b = known(e.right, shot);
                 if (b is null) return null;
+                if (e.text == "++") {
+                    auto leftWidth = bitConcatWidth(e.left, a), rightWidth = bitConcatWidth(e.right, b);
+                    if (!leftWidth || !rightWidth || leftWidth + rightWidth > 4096) return null;
+                    auto joined = a.value.numerator | (b.value.numerator << leftWidth);
+                    return new Number(Rational(joined, BigInt(1)), false, false, true, leftWidth + rightWidth, double.nan, true);
+                }
                 return binary(e.span, e.text, a, b);
         }
         assert(0);
@@ -1158,6 +1170,16 @@ private class Frontend {
         if (e.kind == ExprKind.name) return reads.get(e, null);
         if (e.kind == ExprKind.index) return reads.get(e.left, null);
         return null;
+    }
+
+    size_t bitConcatWidth(Expr e, Number* value) {
+        if (value.bits) return value.integerWidth;
+        if (e.kind == ExprKind.cast_ && e.castType == Type.bit) return 1;
+        auto binding = arraySource(e);
+        if (binding is null) return 0;
+        if (binding.type == Type.bit || e.kind == ExprKind.index && bitAddressable(binding.type) && binding.valueWidth &&
+            axes(e.right).length == binding.dimensions.length + 1) return 1;
+        return 0;
     }
 
     Wire boundWire(Binding binding, size_t offset) {
@@ -1988,12 +2010,31 @@ private class Frontend {
     }
 
     void validateArrayValue(Expr expression, Binding target, size_t[] shape) {
-        if (expression.kind == ExprKind.name || expression.kind == ExprKind.index) {
-            auto source = arraySource(expression);
-            if (source is null || source.type != target.type || source.valueWidth != target.valueWidth ||
-                arraySection(expression.right, source, null, true).shape != shape)
-                throw new Diagnostic(expression.span, "array value must have the same shape and element type");
-        } else walkArray(expression, shape, (item) {});
+        if (expression.kind == ExprKind.aggregate) walkArray(expression, shape, (item) {});
+        else arrayParts(expression, target, shape, null, true);
+    }
+
+    ArrayPart[] arrayParts(Expr expression, Binding target, size_t[] shape, Shot shot, bool shapeOnly = false) {
+        ArrayPart[] parts;
+        size_t rows;
+        void collect(Expr part) {
+            if (part.kind == ExprKind.binary && part.text == "++") {
+                collect(part.left);
+                collect(part.right);
+                return;
+            }
+            auto source = arraySource(part);
+            if (source is null || source.type != target.type || source.valueWidth != target.valueWidth)
+                throw new Diagnostic(part.span, "array value must have the same shape and element type");
+            auto region = arraySection(part.right, source, shot, shapeOnly);
+            if (region.shape.length != shape.length || region.shape[1 .. $] != shape[1 .. $] || region.shape[0] > shape[0] - rows)
+                throw new Diagnostic(part.span, "array value must have the same shape and element type");
+            rows += region.shape[0];
+            parts ~= ArrayPart(part.right, source, region);
+        }
+        collect(expression);
+        if (rows != shape[0]) throw new Diagnostic(expression.span, "array value must have the same shape and element type");
+        return parts;
     }
 
     Number* arrayElement(Expr expression, Binding type, Shot shot) {
@@ -2038,28 +2079,27 @@ private class Frontend {
         ArrayContents result;
         result.elements.length = cells;
         if (timed) result.dependencies.length = cells;
-        if (expression.kind == ExprKind.name || expression.kind == ExprKind.index) {
-            auto source = arraySource(expression);
-            if (source is null || source.type != target.type || source.valueWidth != target.valueWidth)
-                throw new Diagnostic(expression.span, "array value must have the same shape and element type");
-            auto region = arraySection(expression.right, source, shot);
-            if (region.shape != shape)
-                throw new Diagnostic(expression.span, "array value must have the same shape and element type");
-            auto data = arrayData(source, shot);
-            if (data is null) throw new AnalysisUnavailable();
-            auto selectionKeys = timed ? guardBits(expression.right, shot) : null;
-            foreach (i, ref element; result.elements) {
-                auto offset = region.offset(i);
-                element = data.elements[offset];
-                if (timed) result.dependencies[i] = source.immutableValue ? selectionKeys : selectionKeys ~ (source.readySlot + offset);
-            }
-        } else {
-            size_t index;
+        size_t index;
+        if (expression.kind == ExprKind.aggregate) {
             walkArray(expression, shape, (item) {
                 result.elements[index] = arrayElement(item, target, shot);
                 if (timed) result.dependencies[index] = guardBits(item, shot);
                 ++index;
             });
+        } else {
+            foreach (part; arrayParts(expression, target, shape, shot)) {
+                if (!part.section.cells) continue;
+                auto data = arrayData(part.source, shot);
+                if (data is null) throw new AnalysisUnavailable();
+                auto selectionKeys = timed ? guardBits(part.index, shot) : null;
+                foreach (i; 0 .. part.section.cells) {
+                    auto offset = part.section.offset(i);
+                    result.elements[index] = data.elements[offset];
+                    if (timed) result.dependencies[index] = part.source.immutableValue ? selectionKeys :
+                        selectionKeys ~ (part.source.readySlot + offset);
+                    ++index;
+                }
+            }
         }
         return result;
     }
