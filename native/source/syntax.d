@@ -542,11 +542,26 @@ private struct Parser {
             result = new Statement(definition ? Op.defcal : Op.cal, span);
             if (definition) {
                 result.name = identifier().text;
-                while (next.text != "{") {
-                    if (next.kind == Kind.eof || next.text == ";")
-                        throw new Diagnostic(next.span, "expected a calibration block");
-                    if (next.text == "->") result.returnsValue = true;
-                    take();
+                if (accept("(")) {
+                    size_t parentheses = 1;
+                    while (parentheses) {
+                        if (next.kind == Kind.eof)
+                            throw new Diagnostic(next.span, "unterminated calibration parameters");
+                        if (next.text == "(") ++parentheses;
+                        else if (next.text == ")") --parentheses;
+                        take();
+                    }
+                }
+                do {
+                    auto wire = next.kind == Kind.physical ? take() : identifier();
+                    result.wires ~= Reference(wire.span, wire.text);
+                } while (accept(",") && next.text != "->" && next.text != "{");
+                if (accept("->")) {
+                    auto type_ = identifier();
+                    if (!readType(type_.text, result.type) || result.type == Type.qubit)
+                        throw new Diagnostic(type_.span, "expected a classical calibration return type");
+                    result.size = width(result.type);
+                    result.returnsValue = true;
                 }
             }
             if (next.text != "{") throw new Diagnostic(next.span, "expected a calibration block");

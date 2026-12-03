@@ -289,6 +289,9 @@ private class Frontend {
     Statement[string] externs;
     bool[string] calibrated;
     bool[string] calibratedReadouts;
+    Statement anyMeasureCalibration;
+    Statement[size_t] physicalMeasureCalibrations;
+    bool[Statement] calibratedMeasurements;
     PoweredDefinition[string] poweredDefinitions;
     bool[string] localNames;
 
@@ -325,6 +328,7 @@ private class Frontend {
 
     void collectPhysical(Statement[] statements) {
         foreach (stmt; statements) {
+            if (stmt.op == Op.defcal) continue;
             foreach (operand; stmt.wires) {
                 auto name = operand.name;
                 if (!name.isPhysical || name in physicalBindings) continue;
@@ -448,7 +452,7 @@ private class Frontend {
         auto statics = new Shot();
 
         void remap(Statement stmt) {
-            if (stmt.op == Op.gateDef) return;
+            if (stmt.op == Op.gateDef || stmt.op == Op.defcal) return;
             if (stmt.op != Op.alias_) {
                 foreach (operand; stmt.wires) {
                     auto original = scalarWire(operand, statics);
@@ -1577,9 +1581,36 @@ private class Frontend {
         if (scopes.length > 1) localNames[stmt.name] = true;
     }
 
-    Bound checkMeasurement(Reference operand, Reference target, bool hasTarget) {
+    Bound checkMeasurement(Statement stmt, Reference target, ref Bound[string] counts) {
+        auto operand = stmt.wires[0];
         auto measured = operandWidth(operand, Type.qubit);
-        if (!hasTarget) return measured;
+        auto pulse = operand.name.isPhysical ?
+            physicalMeasureCalibrations.get(requireBinding(operand).first, anyMeasureCalibration) : anyMeasureCalibration;
+        if (pulse !is null) {
+            if (targeted || options.simulate)
+                throw new Diagnostic(stmt.span, "calibrated measurement requires its pulse backend");
+            opaquePulses = result.dynamic = true;
+            calibratedMeasurements[stmt] = true;
+            add(counts, "t-count", Bound(0, 0, true));
+            if (!target.name.length) return measured;
+            auto binding = requireBinding(target);
+            if (binding.immutableValue || binding.type != pulse.type)
+                throw new Diagnostic(target.span, "measurement target must match its calibration return type");
+            if (pulse.type != Type.bit) {
+                if (measured.lower != 1 || target.index !is null && !binding.dimensions.length ||
+                    binding.dimensions.length && (target.index is null || arraySlice(axes(target.index), binding.dimensions.length)))
+                    throw new Diagnostic(target.span, "measurement calibration needs a scalar result");
+                checkExpr(target.index);
+                if (binding.dimensions.length) validateArrayAddress(target, binding);
+                return Bound(1, 1);
+            }
+            if (pulse.size !is null) {
+                operandWidth(target, Type.bit);
+                validateBitTargets(target, binding);
+                return measured;
+            }
+        }
+        if (!target.name.length) return measured;
         auto writable = operandWidth(target, Type.bit);
         auto width = Bound(max(measured.lower, writable.lower), min(measured.upper, writable.upper));
         auto binding = requireBinding(target);
@@ -1982,6 +2013,14 @@ private class Frontend {
                 if (scopes.length != 1) throw new Diagnostic(stmt.span, "calibration definitions require global scope");
                 calibrated[stmt.name] = true;
                 if (stmt.returnsValue) calibratedReadouts[stmt.name] = true;
+                if (stmt.name == "measure" && stmt.returnsValue && stmt.wires.length == 1) {
+                    auto operand = stmt.wires[0];
+                    if (operand.name.isPhysical) {
+                        auto address = integerLiteral(operand.name[1 .. $], operand.span);
+                        if (address >= int.max) throw new Diagnostic(operand.span, "physical qubit address is out of range");
+                        physicalMeasureCalibrations[cast(size_t)address.toLong()] = stmt;
+                    } else anyMeasureCalibration = stmt;
+                }
                 break;
             case Op.cal:
                 if (targeted || options.simulate)
@@ -2063,7 +2102,8 @@ private class Frontend {
                 result.dynamic = true;
                 break;
             case Op.measure:
-                add(counts, "measurements", checkMeasurement(stmt.wires[0], stmt.target, stmt.target.name.length != 0));
+                auto measured = checkMeasurement(stmt, stmt.target, counts);
+                add(counts, "measurements", measured);
                 if (stmt.target.name.length) {
                     auto target = requireBinding(stmt.target);
                     destinations[stmt] = target;
@@ -2597,7 +2637,8 @@ private class Frontend {
         if (scopes.length > 1) localNames[stmt.name] = true;
         destinations[stmt] = binding;
         if (stmt.wires.length && stmt.quantumCall is null) {
-            add(counts, "measurements", checkMeasurement(stmt.wires[0], Reference(stmt.span, stmt.name), true));
+            auto measured = checkMeasurement(stmt, Reference(stmt.span, stmt.name), counts);
+            add(counts, "measurements", measured);
         }
     }
 
@@ -3717,7 +3758,7 @@ private class Frontend {
         foreach (stmt; statements) {
             if (statics.flow == Flow.end_) break;
             spendSchedule();
-            if (stmt.quantumCall !is null) throw new AnalysisUnavailable();
+            if (stmt.quantumCall !is null || stmt in calibratedMeasurements) throw new AnalysisUnavailable();
             ScheduleNode node;
             switch (stmt.op) {
                 case Op.include, Op.alias_, Op.nop, Op.extern_, Op.grammar, Op.defcal, Op.pragma_, Op.expression_, Op.gateDef: break;
@@ -4068,7 +4109,7 @@ private class Frontend {
                     continue;
                 }
                 if (++executed > 65536) throw new AnalysisUnavailable();
-                if (stmt.quantumCall !is null) throw new AnalysisUnavailable();
+                if (stmt.quantumCall !is null || stmt in calibratedMeasurements) throw new AnalysisUnavailable();
                 final switch (stmt.op) {
                     case Op.include, Op.alias_, Op.nop, Op.extern_, Op.grammar, Op.defcal, Op.pragma_, Op.gateDef: break;
                     case Op.barrier:
@@ -4701,7 +4742,7 @@ private class Frontend {
 
         void block(Statement[] statements) {
             foreach (stmt; statements) {
-                if (stmt.quantumCall !is null) {
+                if (stmt.quantumCall !is null || stmt in calibratedMeasurements) {
                     diagram.note(text(stmt.span), affected(stmt));
                     continue;
                 }

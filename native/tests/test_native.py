@@ -1253,6 +1253,25 @@ calibrated_x $0;
         self.assertIn('requires its pulse backend', cli(source, '--clifford-t', '--dump', check=False).stderr)
         self.assertIn('unterminated calibration', cli(HEADER + 'cal { play(signal);', check=False).stderr)
 
+    def test_builtin_measure_preserves_calibrated_result_types_and_wire_addresses(self):
+        calibrations = HEADER + """defcalgrammar "openpulse";
+defcal measure $3 -> complex[float[32]] { return capture_v2(drive); }
+defcal measure $22 -> bit { return capture_v1(drive); }
+"""
+        source = calibrations + 'complex[float[32]] signal = measure $3; bit ordinary = measure $1;'
+        report = json.loads(cli(source, '--dump', '--cost', '--show', '--json').stdout)
+        self.assertEqual(report['qasm3'], source)
+        self.assertEqual(report['width'], 4)
+        self.assertEqual(report['measurements'], {'lower': 2, 'upper': 2})
+        self.assertIsNone(report['t-count']['upper'])
+        self.assertIn('measure $3', report['diagram'])
+        self.assertIn('requires its pulse backend', cli(source, '--run', check=False).stderr)
+        incompatible = calibrations + 'bit value = measure $3;'
+        self.assertIn('must match its calibration return type', cli(incompatible, check=False).stderr)
+        independent = calibrations + 'bit ordinary = measure $1;'
+        simulation = json.loads(cli(independent, '--run', '--json').stdout)
+        self.assertEqual([entry['basis'] for entry in simulation['statevector']], ['00'])
+
     def test_calibration_results_survive_initialization_assignment_and_inlining(self):
         source = HEADER + """defcalgrammar "openpulse";
 defcal acquire(angle amplitude) $0 -> bit { return capture_v2(drive, amplitude); }
