@@ -219,6 +219,7 @@ private struct GateDomain {
     string selector;
     bool loopValues, boolean;
     Number*[] inferred;
+    bool residues;
 }
 
 private alias ValueDomains = Number*[][Binding];
@@ -3905,7 +3906,17 @@ private class Frontend {
             ulong total = 1;
             auto allowed = min(options.maxLoopVariants, 1_000_000);
             foreach (binding; inputs) {
-                auto domain = gateDomain(binding, stmt.span);
+                const canUseResidues = cliffordT && runtime.length == 1 && parameters.length == 1 && binding is parameters[0];
+                GateDomain domain;
+                try { domain = gateDomain(binding, stmt.span); }
+                catch (SynthesisError exc) {
+                    if (canUseResidues) domain = periodicGateDomain(stmt, binding);
+                    if (!domain.length) throw exc;
+                }
+                if (canUseResidues && !domain.residues && domain.length > (allowed - min(allowed, variants)) / total) {
+                    auto periodic = periodicGateDomain(stmt, binding);
+                    if (periodic.length && periodic.length < domain.length) domain = periodic;
+                }
                 if (!domain.length) return null;
                 if (!(inputs.length == 1 && domain.boolean) && (variants >= allowed || domain.length > (allowed - variants) / total))
                     throw new SynthesisError(stmt.span, "gate specialization exceeds --max-loop-variants or one million cases");
@@ -4009,6 +4020,64 @@ private class Frontend {
         }
     }
 
+    Rational* phaseCoefficient(Expr expression, Binding variable) {
+        Number* constant(Expr item, bool inPi) {
+            auto value = known(item);
+            return value !is null && !value.timing && !value.complexValue && !value.floatWidth &&
+                !value.unsignedInt && (value.inPi == inPi || value.value.isZero()) ? value : null;
+        }
+        bool input(Expr item) { return item.kind == ExprKind.name && reads.get(item, null) is variable; }
+
+        if (expression.kind == ExprKind.unary && expression.text == "-") {
+            auto inner = phaseCoefficient(expression.left, variable);
+            return inner is null ? null : (-*inner).boxed();
+        }
+        if (expression.kind != ExprKind.binary || !["+", "-", "*", "/"].canFind(expression.text)) return null;
+        auto a = expression.left, b = expression.right;
+        if (expression.text == "*") {
+            if (input(a)) { if (auto factor = constant(b, true)) return factor.value.boxed(); }
+            if (input(b)) { if (auto factor = constant(a, true)) return factor.value.boxed(); }
+        }
+        auto left = phaseCoefficient(a, variable), right = phaseCoefficient(b, variable);
+        if (left is null && right is null) return null;
+        switch (expression.text) {
+            case "+", "-":
+                if (left is null && constant(a, true) is null || right is null && constant(b, true) is null) return null;
+                auto x = left is null ? Rational(0) : *left, y = right is null ? Rational(0) : *right;
+                return (expression.text == "+" ? x + y : x - y).boxed();
+            case "*":
+                if (left !is null && right !is null) return null;
+                auto factor = constant(left is null ? a : b, false);
+                return factor is null ? null : ((left is null ? *right : *left) * factor.value).boxed();
+            case "/":
+                if (left is null || right !is null) return null;
+                auto divisor = constant(b, false);
+                return divisor is null || divisor.zero ? null : (*left / divisor.value).boxed();
+            default: return null;
+        }
+    }
+
+    GateDomain periodicGateDomain(Statement stmt, Binding binding) {
+        if (binding.type != Type.int_ || binding.inferred.length || stmt.modifiers.length ||
+            stmt.arguments.length != 1 || stmt.wires.canFind!(wire => wire.index !is null && !exactInteger(known(wire.index))))
+            return GateDomain.init;
+        // Axial rotations need a full 4π period, including under a control.
+        auto name = canonicalName(stmt.name);
+        auto period = ["p", "u1", "cp"].canFind(name) ? 2 :
+            ["rx", "ry", "rz", "crx", "cry", "crz", "rxx", "ryy", "rzz"].canFind(name) ? 4 : 0;
+        if (!period) return GateDomain.init;
+        auto coefficient = phaseCoefficient(stmt.arguments[0], binding);
+        if (coefficient is null) return GateDomain.init;
+        auto width = binding.valueWidth ? binding.valueWidth : 64;
+        foreach (bits; 1 .. min(width, 21)) {
+            auto length = 1UL << bits;
+            if (!(*coefficient * Rational(cast(long)length) / Rational(period)).isInteger()) continue;
+            auto selector = format!"uint[%s](%s)"(bits, binding.name);
+            return GateDomain(binding, length, selector, false, false, null, true);
+        }
+        return GateDomain.init;
+    }
+
     static GateDomain gateDomain(Binding binding, Span span) {
         auto selector = binding.name;
         if (binding.type == Type.bit && binding.array) selector = "uint(" ~ selector ~ ")";
@@ -4031,7 +4100,7 @@ private class Frontend {
         auto binding = domain.binding;
         if (domain.inferred.length) return domain.inferred[cast(size_t)index];
         if (domain.loopValues) return iteratorValue(binding, binding.domain.at(index), span);
-        auto value = BigInt(index) - (binding.type == Type.int_ ? domain.length / 2 : 0);
+        auto value = BigInt(index) - (binding.type == Type.int_ && !domain.residues ? domain.length / 2 : 0);
         if (binding.type == Type.angle) return fromAngleBits(value, binding.valueWidth);
         return stored(binding, new Number(Rational(value, BigInt(1))));
     }

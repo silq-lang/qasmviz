@@ -50,6 +50,25 @@ readout = measure q; score = 10 + int[2](readout); marked = flip;
         self.assertEqual(bound['t-count'], {'lower': 0, 'upper': 0})
         self.assertIn('undeclared input', cli(source, '--input=other=1', check=False).stderr)
 
+    def test_periodic_integer_angles_lower_using_only_the_required_low_bits(self):
+        source = HEADER + """input int[64] cycles; qubit[1] q; h q[0];
+p(cycles*pi/4) q[0];
+rz(pi/2+cycles*pi/4) q[0];
+"""
+        report = json.loads(cli(source, '--clifford-t', '--max-loop-variants=24', '--dump', '--cost', '--json').stdout)
+        self.assertIn('uint[3](cycles)', report['qasm3'])
+        self.assertIn('uint[4](cycles)', report['qasm3'])
+        self.assertEqual(report['t-count'], {'lower': 0, 'upper': 2})
+        for cycles in (-25, -8, -1, 0, 1, 8, 25):
+            flags = ('--input=cycles=' + str(cycles), '--run', '--json')
+            raw = json.loads(cli(source, *flags).stdout)['statevector']
+            lowered = json.loads(cli(report['qasm3'], *flags).stdout)['statevector']
+            for a, b in zip(raw, lowered, strict=True):
+                self.assertEqual(a['basis'], b['basis'])
+                self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']))
+        invalid = source.replace('cycles*pi/4)', 'cycles*cycles*pi/4)')
+        self.assertIn('finite classical domain', cli(invalid, '--clifford-t', '--dump', check=False).stderr)
+
     def test_quantum_array_declarations_are_equivalent_to_registers(self):
         body = """const int width_ = 2;
 def flip(qubit[2] wires) { x wires; }
@@ -1414,10 +1433,10 @@ p(turns*pi/4) q[address];
         input_path = HEADER + """input int[64] unknown;
 qubit[4] q; bit m; m = measure q[0]; int n = 1;
 if (m) { n = unknown; }
-p(n*pi/4) q[0];
+p(n*n*pi/4) q[0];
 """
         loop_path = HEADER + """qubit[4] q; int n = 1;
-for int k in [0:1] { p(n*pi/4) q[0]; n += 1; }
+for int k in [0:1] { p(n*n*pi/4) q[0]; n += 1; }
 """
         for source in (input_path, loop_path):
             with self.subTest(source=source):
