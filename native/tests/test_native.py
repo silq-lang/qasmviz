@@ -740,6 +740,22 @@ pow(int(m)/2.0) @ x q[1];"""
         self.assertAlmostEqual(state['10'], (1+1j)/2)
         self.assertAlmostEqual(state['11'], (1-1j)/2)
 
+    def test_runtime_integer_powers_repeat_user_gates_and_preserve_phase(self):
+        source = HEADER + """gate step c,a { cx c,a; s a; }
+qubit[2] q; x q[0]; bit b = measure q[0]; int n = 1 - 2*int(b);
+pow(2) @ pow(n) @ step q[0],q[1];
+pow(n+1) @ x q[1];"""
+        for flags in ([], ['--clifford-t']):
+            with self.subTest(flags=flags):
+                result = json.loads(cli(source, *flags, '--dump', '--run', '--json').stdout)
+                state = result['run']['statevector'][0]
+                self.assertEqual(state['basis'], '10')
+                self.assertAlmostEqual(state['im'], -1)
+                self.assertNotIn('pow(', result['qasm3'])
+                replay = json.loads(cli(result['qasm3'], '--run', '--json').stdout)['statevector'][0]
+                self.assertEqual(replay['basis'], state['basis'])
+                self.assertAlmostEqual(replay['im'], state['im'])
+
     def test_local_cliffords_and_swap_cannot_generate_cx(self):
         reply = cli(HEADER + 'qubit q; h q;', '--clifford-t-ext=[h,s,swap]', '--dump', check=False)
         self.assertEqual(reply.returncode, 2)

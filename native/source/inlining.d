@@ -560,6 +560,30 @@ private class Expander {
         return value.toLong();
     }
 
+    bool integerExpression(Expr expression, Name[string] names) {
+        bool integerType(Type type) { return type == Type.int_ || type == Type.uint_; }
+        switch (expression.kind) {
+            case ExprKind.integer: return true;
+            case ExprKind.cast_: return integerType(expression.castType);
+            case ExprKind.name:
+                return integerType(names.get(expression.text, Name.init).type);
+            case ExprKind.index:
+                auto binding = names.get(expression.text, Name.init);
+                return integerType(binding.type) && binding.arrayShape.length && axes(expression.right).length == binding.arrayShape.length &&
+                    !axes(expression.right).canFind!(index => index.kind == ExprKind.range || index.kind == ExprKind.set);
+            case ExprKind.unary:
+                return expression.text != "!" && integerExpression(expression.left, names);
+            case ExprKind.binary:
+                return ["+", "-", "*", "/", "%", "**", "&", "|", "^", "<<", ">>"].canFind(expression.text) &&
+                    integerExpression(expression.left, names) && integerExpression(expression.right, names);
+            case ExprKind.call:
+                if (expression.text == "sizeof" || expression.text == "popcount") return true;
+                auto definition = visibleDefinition(expression.text, expression.span);
+                return definition !is null && definition.node.returnsValue && integerType(definition.node.type);
+            default: return false;
+        }
+    }
+
     static bool vectorOperand(Reference operand, Name[string] names) {
         if (operand.index is null) return names.get(operand.name, Name.init).register;
         return operand.index.kind == ExprKind.range || operand.index.kind == ExprKind.set;
@@ -725,17 +749,17 @@ private class Expander {
         long repetitions = 1;
         auto modifiers = stmt.modifiers;
         if (stmt.modifier.length) modifiers = [GateModifier(stmt.span, stmt.modifier)];
-        auto spectral = modifiers.canFind!(modifier => modifier.name == "pow" && integerConstant(modifier.parameter, names) is null);
-        auto inheritedInverse = inverse;
         Expr[] exponents;
+        foreach (modifier; modifiers) if (modifier.name == "pow") exponents ~= modifier.parameter;
+        auto variablePower = exponents.canFind!(exponent => integerConstant(exponent, names) is null);
+        auto repeatedPower = variablePower && !exponents.canFind!(exponent => !integerExpression(exponent, names));
+        if (!variablePower) exponents = null;
+        auto inheritedInverse = inverse;
         foreach (modifier; modifiers) {
             switch (modifier.name) {
                 case "inv": inverse = !inverse; break;
                 case "pow":
-                    if (spectral) {
-                        exponents ~= modifier.parameter;
-                        break;
-                    }
+                    if (variablePower) break;
                     repetitions *= integerModifier(modifier, names);
                     if (repetitions < -1_000_000 || repetitions > 1_000_000)
                         throw new Diagnostic(modifier.span, "gate power exceeds one million repetitions");
@@ -774,7 +798,7 @@ private class Expander {
             if (!signature(gateName, spec) || spec.wires != operands.length || spec.arguments != arguments.length)
                 throw new Diagnostic(stmt.span, "invalid modified gate signature for " ~ gateName);
         }
-        if (spectral) {
+        if (variablePower && !repeatedPower) {
             if (definition !is null) throw new Diagnostic(stmt.span, "real powers need a gate with a supported eigenspectrum");
             foreach (control; controls)
                 if (control.vector) throw new Diagnostic(stmt.span, "real gate powers need scalar operands");
@@ -792,6 +816,14 @@ private class Expander {
                 if (vectorOperand(operand, names))
                     throw new Diagnostic(operand.span, "multi-controlled gates need scalar operands");
         }
+        if (repeatedPower) {
+            repeatGate(parameters[0 .. exponents.length], inverse, stmt.span, (adjoint) {
+                if (definition !is null)
+                    inlineGate(stmt, *definition, names, operands, arguments, controls, adjoint, 1);
+                else builtinGate(gateName, arguments, wires(operands, names), controls, adjoint, stmt.span);
+            });
+            return;
+        }
         if (definition !is null) {
             inlineGate(stmt, *definition, names, operands, arguments, controls, inverse, repetitions);
             return;
@@ -801,6 +833,35 @@ private class Expander {
                 throw new Diagnostic(stmt.span, "gate modifier expansion exceeds --max-inline-statements");
             builtinGate(gateName, arguments, wires(operands, names), controls, inverse, stmt.span);
         }
+    }
+
+    void repeatGate(string[] exponents, bool inverse, Span span, scope void delegate(bool) emit) {
+        countExpansion(span, 6 * exponents.length + 3);
+        line("{");
+        auto adjoint = fresh();
+        line("bool " ~ adjoint ~ (inverse ? " = true;" : " = false;"));
+        string[] counts;
+        foreach (expression; exponents) {
+            auto factor = fresh(), count = fresh();
+            line("int[4096] " ~ factor ~ " = " ~ expression ~ ";");
+            line("uint[4096] " ~ count ~ ";");
+            line("if (" ~ factor ~ " < 0) {");
+            line(adjoint ~ " = !" ~ adjoint ~ ";");
+            // Adding one before negating also works for the smallest signed exponent.
+            line(count ~ " = uint[4096](-(" ~ factor ~ " + 1)) + 1;");
+            line("} else {");
+            line(count ~ " = uint[4096](" ~ factor ~ ");");
+            line("}");
+            counts ~= count;
+        }
+        foreach (count; counts) line("for uint[4096] " ~ fresh() ~ " in [1:" ~ count ~ "] {");
+        line("if (" ~ adjoint ~ ") {");
+        emit(true);
+        line("} else {");
+        emit(false);
+        line("}");
+        foreach (_; counts) line("}");
+        line("}");
     }
 
     void poweredGate(string name, string[] args, string[] wires, Control[] controls,
