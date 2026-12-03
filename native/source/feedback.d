@@ -3,7 +3,7 @@ module feedback;
 import basis_facts : BasisFacts, diagonal;
 import exact : Rational;
 import probability : AnalysisUnavailable, ProofBudget;
-import schedule : LayerKind, ScheduleNode;
+import schedule : LayerKind, ScheduleNode, guardWidthLimit;
 
 /// An additive cost may be unknown while independent metrics are exact.
 struct FeedbackResult {
@@ -18,6 +18,10 @@ struct FeedbackResult {
 struct Readout {
     ScheduleNode measurement;
     size_t index, position;
+
+    bool precedes(Readout other) const {
+        return position < other.position || position == other.position && index < other.index;
+    }
 }
 
 struct ReadoutAlias {
@@ -59,7 +63,7 @@ private Arm summarize(ScheduleNode[] nodes, ProofBudget budget) {
 }
 
 struct ReadoutTrace {
-    private BitValue[2][ScheduleNode] guards;
+    private BitValue[guardWidthLimit][ScheduleNode] guards;
     private bool[Readout] observed;
     private size_t lastMeasurement;
     private bool supported = true;
@@ -81,8 +85,8 @@ ReadoutTrace traceReadouts(ScheduleNode[] nodes, ProofBudget budget) {
             value.inverted ^= node.invertedCopy;
             foreach (key; node.keys) values[key] = value;
         } else if (node.kind == LayerKind.choice) {
-            trace.supported &= (node.keys.length == 1 || node.guardOutcomes.length == 4) && !node.complexGuard;
-            BitValue[2] operands;
+            trace.supported &= (node.keys.length == 1 || node.guardOutcomes.length != 0) && !node.complexGuard;
+            BitValue[guardWidthLimit] operands;
             foreach (index, key; node.keys) {
                 auto value = values.get(key, BitValue.init);
                 trace.supported &= value.source.measurement !is null || value.constantKnown;
@@ -111,44 +115,79 @@ private Rational* testProbability(bool absent, bool present, Rational* p) {
     return present ? p : (Rational(1) - *p).boxed();
 }
 
-private Rational* branchProbability(ScheduleNode node, BitValue[2] values, ref FeedbackResult feedback) {
-    foreach (ref value; values) if (auto link = value.source in feedback.aliases) {
+private Rational* branchProbability(ScheduleNode node, BitValue[guardWidthLimit] values, ref FeedbackResult feedback) {
+    auto inputs = values[0 .. node.keys.length];
+    foreach (ref value; inputs) if (auto link = value.source in feedback.aliases) {
         value.source = link.source;
         value.inverted ^= link.inverted;
     }
-    Rational* probability(BitValue value) {
-        if (value.constantKnown) return new Rational(value.constantBit != value.inverted ? 1 : 0);
-        auto p = feedback.marginals[value.source.measurement][value.source.index];
-        return testProbability(value.inverted, !value.inverted, p);
+    Rational* marginal(BitValue value) {
+        if (value.constantKnown) return new Rational(value.constantBit ? 1 : 0);
+        return feedback.marginals[value.source.measurement][value.source.index];
     }
-    auto first = probability(values[0]);
-    if (!node.guardOutcomes.length)
-        return testProbability(!node.positiveGuard, node.positiveGuard, first);
+    if (!node.guardOutcomes.length) {
+        auto positive = node.positiveGuard != values[0].inverted;
+        return testProbability(!positive, positive, marginal(values[0]));
+    }
 
-    auto table = node.guardOutcomes;
-    auto left = values[0].source, right = values[1].source;
-    auto second = probability(values[1]);
-    if (left.measurement !is null && left == right) {
-        const disagree = values[0].inverted != values[1].inverted;
-        return testProbability(table[disagree ? 2 : 0], table[disagree ? 1 : 3], first);
+    // Fold known bits and repeated or inverted readouts before testing
+    // whether the remaining samples have a known joint distribution.
+    size_t[guardWidthLimit] masks;
+    bool[guardWidthLimit] flipped;
+    Readout[guardWidthLimit] samples;
+    Rational*[guardWidthLimit] probabilities;
+    size_t count;
+    foreach (i, value; inputs) {
+        auto p = marginal(value);
+        flipped[i] = value.inverted;
+        if (p !is null && (p.isZero() || *p == Rational(1))) {
+            flipped[i] ^= !p.isZero();
+            continue;
+        }
+        size_t position;
+        while (position < count && samples[position] != value.source) ++position;
+        if (position == count) {
+            samples[count] = value.source;
+            probabilities[count++] = p;
+        }
+        masks[i] = 1U << position;
     }
-    if (first !is null && (first.isZero() || *first == Rational(1))) {
-        const offset = first.isZero() ? 0 : 1;
-        return testProbability(table[offset], table[offset + 2], second);
+    bool[1U << guardWidthLimit] outcomes;
+    const assignments = 1U << count;
+    foreach (assignment; 0 .. assignments) {
+        size_t lookup;
+        foreach (i; 0 .. inputs.length)
+            if (((assignment & masks[i]) != 0) != flipped[i]) lookup |= 1U << i;
+        outcomes[assignment] = node.guardOutcomes[lookup];
     }
-    if (second !is null && (second.isZero() || *second == Rational(1))) {
-        const offset = second.isZero() ? 0 : 2;
-        return testProbability(table[offset], table[offset + 1], first);
+    bool[guardWidthLimit] used;
+    size_t earliest = count, relevant;
+    foreach (i, sample; samples[0 .. count]) {
+        auto bit = 1U << i;
+        foreach (assignment; 0 .. assignments) {
+            if (outcomes[assignment] == outcomes[assignment ^ bit]) continue;
+            used[i] = true;
+            relevant |= bit;
+            if (earliest == count || sample.precedes(samples[earliest])) earliest = i;
+            break;
+        }
     }
-    if (table[0] == table[2] && table[1] == table[3]) return testProbability(table[0], table[1], first);
-    if (table[0] == table[1] && table[2] == table[3]) return testProbability(table[0], table[2], second);
-    if (first is null || second is null) return null;
-    auto later = left.position > right.position ||
-                 left.position == right.position && left.index > right.index ? left : right;
-    if (!feedback.independent[later.measurement][later.index]) return null;
-    Rational[2] x = [Rational(1) - *first, *first], y = [Rational(1) - *second, *second];
+    if (!relevant) return new Rational(outcomes[0] ? 1 : 0);
+    Rational[2][guardWidthLimit] weights;
+    foreach (i, sample; samples[0 .. count]) {
+        if (!used[i]) continue;
+        auto p = probabilities[i];
+        if (p is null || i != earliest && !feedback.independent[sample.measurement][sample.index]) return null;
+        weights[i] = [Rational(1) - *p, *p];
+    }
     auto total = Rational(0);
-    foreach (i; 0 .. table.length) if (table[i]) total = total + x[i & 1] * y[i >> 1];
+    foreach (assignment; 0 .. assignments) {
+        if (!outcomes[assignment] || assignment & ~relevant) continue;
+        auto weight = Rational(1);
+        foreach (i; 0 .. count)
+            if (used[i]) weight = weight * weights[i][assignment >> i & 1];
+        total = total + weight;
+    }
     return total.boxed();
 }
 

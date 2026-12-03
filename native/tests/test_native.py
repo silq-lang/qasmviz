@@ -1208,6 +1208,20 @@ if (m[0]) { t q[11]; }"""
         self.assertEqual(result['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 2})
         self.assertEqual(result['expected-depths']['depth'], {'numerator': 5, 'denominator': 2})
 
+    def test_four_readout_guards_keep_expected_cost_and_overlapping_depth_exact(self):
+        source = HEADER + """qubit[42] q;
+for int i in [0:39] { h q[i]; }
+bit[40] m = measure q[0:39];
+if (m[0] && m[1] && m[2] && !m[3]) { t q[40]; }
+if (m[0]) { t q[41]; }
+"""
+        result = json.loads(cli(source, '--clifford-t', '--cost', '--json').stdout)
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 9, 'denominator': 16})
+        self.assertEqual(result['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 2})
+        wider = source.replace('&& !m[3]', '&& !m[3] && m[4]')
+        result = json.loads(cli(wider, '--clifford-t', '--cost', '--json').stdout)
+        self.assertIsNone(result.get('expected-counts', {}).get('t-count'))
+
     def test_equal_and_inverted_basis_readouts_share_one_sample_in_the_stream(self):
         for flip, equality_count in (('', 1), ('x q[1];', 0)):
             with self.subTest(flip=flip):

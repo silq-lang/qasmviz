@@ -4,7 +4,7 @@ import exact : Rational;
 import basis_facts : diagonal;
 import feedback : FeedbackResult, Measured = Readout;
 import probability : ProofBudget;
-import schedule : Layer, LayerKind, ScheduleNode;
+import schedule : Layer, LayerKind, ScheduleNode, guardWidthLimit;
 import std.algorithm : max, min, sort;
 import std.bigint : BigInt;
 
@@ -30,8 +30,8 @@ private struct Outcomes {
 }
 
 private struct Predicate {
-    size_t[2] inputs;
-    ubyte trueCases;
+    size_t[guardWidthLimit] inputs;
+    ushort trueCases;
 }
 
 /// A scheduling max is tractable when one input dominates, or their ordering
@@ -77,24 +77,32 @@ private final class DepthExpressions {
             return true;
         }
         if (first !in predicates && second !in predicates) return false;
-        Predicate[2] events = [predicates.get(first, Predicate([first, 0], 0b1010)),
-                               predicates.get(second, Predicate([second, 0], 0b1010))];
-        size_t[4] inputs;
+        Predicate readoutEvent(size_t sample) {
+            Predicate predicate;
+            predicate.inputs[0] = sample;
+            predicate.trueCases = 0b10;
+            return predicates.get(sample, predicate);
+        }
+        Predicate[2] events = [readoutEvent(first), readoutEvent(second)];
+        size_t[guardWidthLimit] inputs;
         size_t count;
         foreach (event; events) foreach (key; event.inputs) {
             if (!key) continue;
             size_t i;
             while (i < count && inputs[i] != key) ++i;
-            if (i == count) inputs[count++] = key;
+            if (i == count) {
+                if (count == inputs.length) return false;
+                inputs[count++] = key;
+            }
         }
         sort(inputs[0 .. count]);
-        Rational[2][4] weights;
+        Rational[2][guardWidthLimit] weights;
         foreach (i, key; inputs[0 .. count]) {
             auto p = probabilities.get(key, null);
             if (p is null || i && key !in independent) return false;
             weights[i] = [Rational(1) - *p, *p];
         }
-        size_t[2][2] positions;
+        size_t[guardWidthLimit][2] positions;
         foreach (i, event; events)
             foreach (j, input; event.inputs)
                 foreach (k, key; inputs[0 .. count])
@@ -105,8 +113,8 @@ private final class DepthExpressions {
             foreach (i; 0 .. count) weight = weight * weights[i][assignment >> i & 1];
             size_t outcome;
             foreach (i, event; events) {
-                auto slot = ((assignment & positions[i][0]) != 0 ? 1 : 0) +
-                            ((assignment & positions[i][1]) != 0 ? 2 : 0);
+                size_t slot;
+                foreach (j, bit; positions[i]) if (assignment & bit) slot |= 1U << j;
                 if (event.trueCases & (1U << slot)) outcome |= 1U << i;
             }
             masses[outcome] = masses[outcome] + weight;
@@ -427,27 +435,32 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
             if (!measurement.valid) return null;
             auto positive = node.positiveGuard != measurement.inverted;
             if (node.guardOutcomes.length) {
-                auto other = bits.get(node.keys[1], Readout.init);
-                if (!other.valid) return null;
-                auto ready = expressions.latest([measurement.ready, other.ready]);
                 auto probability = feedback.branchProbabilities.get(node, null);
-                Readout[2] inputs = [measurement, other];
+                Readout[guardWidthLimit] inputs;
+                Depth[guardWidthLimit] ready;
+                foreach (i, key; node.keys) {
+                    auto value = bits.get(key, Readout.init);
+                    if (!value.valid) return null;
+                    inputs[i] = value;
+                    ready[i] = value.ready;
+                }
+                auto count = node.keys.length;
                 Predicate predicate;
-                foreach (i, input; inputs) {
+                foreach (i, input; inputs[0 .. count]) {
                     if (input.probability is null ||
                         !input.probability.isZero() && *input.probability != Rational(1))
                         predicate.inputs[i] = input.ordinal;
                 }
                 foreach (assignment; 0 .. node.guardOutcomes.length) {
                     size_t slot;
-                    foreach (i, input; inputs) {
+                    foreach (i, input; inputs[0 .. count]) {
                         bool value = predicate.inputs[i] ? (assignment & (1U << i)) != 0
                                                          : input.probability !is null && !input.probability.isZero();
                         if (value != input.inverted) slot |= 1U << i;
                     }
-                    if (node.guardOutcomes[slot]) predicate.trueCases |= cast(ubyte)(1U << assignment);
+                    if (node.guardOutcomes[slot]) predicate.trueCases |= cast(ushort)(1U << assignment);
                 }
-                measurement = Readout(++sequence, ready, probability, true);
+                measurement = Readout(++sequence, expressions.latest(ready[0 .. count]), probability, true);
                 expressions.definePredicate(measurement.ordinal, predicate);
                 positive = true;
             }

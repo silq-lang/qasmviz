@@ -6,6 +6,8 @@ import std.algorithm : max;
 enum Metric : size_t { logical, t, two }
 enum LayerKind { gates, measure, reset, fence, choice, copy }
 
+enum guardWidthLimit = 4;
+
 struct Layer {
     size_t[] wires;
     ulong[3] work;

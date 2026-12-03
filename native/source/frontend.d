@@ -14,7 +14,7 @@ import matrix_lowering : lowerMatrix;
 import syntax;
 import target : NativeTarget, namedTargetGates, targetDefinitions;
 import simulation : Statevector;
-import schedule : Clock, Layer, LayerKind, Metric, ScheduleNode;
+import schedule : Clock, Layer, LayerKind, Metric, ScheduleNode, guardWidthLimit;
 import qasm2 : Qasm2Writer, Qasm2ExportError;
 import mean_depth : expectedDepth;
 import optimize : Edit, GateSite, applyEdits, simplifyGates;
@@ -4028,24 +4028,24 @@ private class Frontend {
         return BitRead(values.key, !values.whenOne.zero, true);
     }
 
-    void binaryGuard(Expr expression, Shot statics, ScheduleNode node) {
-        size_t[2] keys;
+    void guardTable(Expr expression, Shot statics, ScheduleNode node) {
+        size_t[guardWidthLimit] keys;
         size_t count;
         foreach (key; node.keys) {
             if (keys[0 .. count].canFind(key)) continue;
             if (count == keys.length) return;
             keys[count++] = key;
         }
-        if (count != keys.length) return;
-        bool[4] table;
-        size_t remaining = 128;
+        if (count < 2) return;
+        auto table = new bool[1U << count];
+        size_t remaining = 256;
         foreach (sample; 0 .. table.length) {
-            auto value = scalarOutcomes(expression, statics, remaining, keys[], sample);
+            auto value = scalarOutcomes(expression, statics, remaining, keys[0 .. count], sample);
             if (!value.valid() || value.key != size_t.max) return;
             table[sample] = !value.whenZero.zero;
         }
-        node.keys = keys[].dup;
-        node.guardOutcomes = table[].dup;
+        node.keys = keys[0 .. count].dup;
+        node.guardOutcomes = table;
         node.complexGuard = false;
     }
 
@@ -4273,7 +4273,7 @@ private class Frontend {
                         if (!node.complexGuard) {
                             node.keys = [bit.key];
                             node.positiveGuard = bit.positive;
-                        } else binaryGuard(stmt.value, statics, node);
+                        } else guardTable(stmt.value, statics, node);
                         node.yes = schedule(stmt.body, statics, true);
                         node.no = schedule(stmt.alternative, statics, true);
                         node.wires = scheduledWires(node.yes, node.no);
