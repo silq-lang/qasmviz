@@ -1519,6 +1519,22 @@ if (m[3]) { t q[7]; t q[7]; }
         result = json.loads(cli(correlated, '--json').stdout)
         self.assertNotIn('t-depth', result.get('expected-depths', {}))
 
+    def test_streamed_expectations_follow_single_readout_through_integer_arithmetic(self):
+        source = HEADER + """qubit[31] q; bit b;
+h q[0]; b = measure q[0];
+int[64] n = int(b) + 2; n += 4;
+int[64] saved = n; n = n + 10;
+if (saved + saved > 12) { t q[1]; }
+if (n == 16) { s q[2]; }
+"""
+        result = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
+        self.assertEqual(result['expected-counts']['gate-counts']['s'], {'numerator': 1, 'denominator': 2})
+        self.assertEqual(result['expected-depths']['depth'], {'numerator': 3, 'denominator': 1})
+        two_sources = source.replace('int[64] n = int(b) + 2;',
+                                     'h q[3]; bit c=measure q[3]; int[64] n = int(b) + int(c) + 2;')
+        self.assertNotIn('expected-counts', json.loads(cli(two_sources, '--json').stdout))
+
     def test_many_independent_feedback_paths_keep_the_full_exact_fraction(self):
         source = HEADER + 'qubit[160] q; bit[80] m; h q[0:79]; m = measure q[0:79];\n'
         for i in range(80):

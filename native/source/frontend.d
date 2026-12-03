@@ -190,6 +190,13 @@ private struct ArrayPart {
     ArraySection section;
 }
 
+private struct ScalarOutcomes {
+    Number* whenZero, whenOne;
+    size_t key = size_t.max;
+
+    bool valid() const { return whenZero !is null && whenOne !is null; }
+}
+
 private class Shot {
     ExactVector exact;
     Quadratic weight;
@@ -201,6 +208,7 @@ private class Shot {
     ArrayValue[Binding] arrays;
     BigInt[Binding] knownBits;
     ulong[string] counts;
+    ScalarOutcomes[Binding] integerOutcomes;
 
     this() { weight = Quadratic(1); }
 
@@ -776,9 +784,7 @@ private class Frontend {
 
     Number* castValue(Expr expression, Shot shot) {
         auto a = known(expression.left, shot);
-        auto width = castWidths.get(expression, 0);
         auto type = expression.castType;
-        if (a !is null && a.timing) return null;
         if (a is null) {
             if (type != Type.int_ && type != Type.uint_ && type != Type.bool_) return null;
             import std.math : trunc;
@@ -788,6 +794,11 @@ private class Frontend {
                 return new Number(Rational(numericValue(expression.left, shot) != 0 ? 1 : 0));
             a = new Number(Rational(cast(long)number));
         }
+        return castNumber(a, type, castWidths.get(expression, 0));
+    }
+
+    static Number* castNumber(Number* a, Type type, size_t width) {
+        if (a.timing) return null;
         switch (type) {
             case Type.bool_: return new Number(Rational(!a.zero));
             case Type.bit:
@@ -3466,40 +3477,100 @@ private class Frontend {
         bool valid;
     }
 
-    BitRead scalarBit(Expr expression, Shot statics) {
+    ScalarOutcomes scalarOutcomes(Expr expression, Shot statics, ref size_t remaining) {
+        if (!remaining || expression is null) return ScalarOutcomes.init;
+        --remaining;
+        if (expression.kind == ExprKind.binary) {
+            auto left = scalarOutcomes(expression.left, statics, remaining);
+            if (!left.valid()) return ScalarOutcomes.init;
+            return combineOutcomes(expression.span, expression.text, left,
+                                   scalarOutcomes(expression.right, statics, remaining));
+        }
         if (expression.kind == ExprKind.unary && expression.text == "!") {
-            auto read = scalarBit(expression.left, statics);
-            read.positive = !read.positive;
-            return read;
+            auto operand = scalarOutcomes(expression.left, statics, remaining);
+            if (!operand.valid()) return operand;
+            return ScalarOutcomes(new Number(Rational(operand.whenZero.zero)),
+                                  new Number(Rational(operand.whenOne.zero)), operand.key);
         }
-        if (expression.kind == ExprKind.cast_ && expression.castWidth is null &&
-            (expression.castType == Type.bit || expression.castType == Type.bool_))
-            return scalarBit(expression.left, statics);
-        if (expression.kind == ExprKind.binary && (expression.text == "==" || expression.text == "!=")) {
-            auto literal = known(expression.right, statics);
-            auto remaining = expression.left;
-            if (literal is null) {
-                literal = known(expression.left, statics);
-                remaining = expression.right;
-            }
-            if (literal is null || literal.inPi || literal.timing || !literal.value.isInteger() ||
-                literal.value.numerator < 0 || literal.value.numerator > 1) return BitRead.init;
-            auto read = scalarBit(remaining, statics);
-            if (literal.value.isZero() != (expression.text == "!=")) read.positive = !read.positive;
-            return read;
+        if (expression.kind == ExprKind.cast_) {
+            auto operand = scalarOutcomes(expression.left, statics, remaining);
+            if (!operand.valid()) return operand;
+            auto width = castWidths.get(expression, 0);
+            return ScalarOutcomes(castNumber(operand.whenZero, expression.castType, width),
+                                  castNumber(operand.whenOne, expression.castType, width), operand.key);
         }
+        if (auto constant = known(expression, statics)) return ScalarOutcomes(constant, constant);
         auto binding = reads.get(expression.kind == ExprKind.index ? expression.left : expression, null);
-        if (binding is null || binding.immutableValue || (binding.type != Type.bit && binding.type != Type.bool_))
-            return BitRead.init;
+        if (binding is null || binding.immutableValue) return ScalarOutcomes.init;
+        if (integerType(binding.type) && expression.kind == ExprKind.name)
+            return statics.integerOutcomes.get(binding, ScalarOutcomes.init);
+        if (binding.type != Type.bit && binding.type != Type.bool_) return ScalarOutcomes.init;
         size_t index;
-        if (expression.kind == ExprKind.index)
+        if (expression.kind == ExprKind.index) {
+            if (slice(expression.right)) return ScalarOutcomes.init;
             index = offsetOf(Reference(expression.span, expression.text, expression.right), binding, statics);
-        else if (binding.size != 1) return BitRead.init;
-        return BitRead(bitAddress(binding, index).key, true, true);
+        } else if (binding.size != 1) return ScalarOutcomes.init;
+        auto zero = new Number(Rational(0)), one = new Number(Rational(1));
+        if (expression.kind == ExprKind.name && binding.type == Type.bit && !binding.bitView.length) {
+            zero = stored(binding, zero);
+            one = stored(binding, one);
+        }
+        return ScalarOutcomes(zero, one, bitAddress(binding, index).key);
+    }
+
+    static ScalarOutcomes combineOutcomes(Span span, string operation, ScalarOutcomes lhs, ScalarOutcomes rhs) {
+        if (!rhs.valid() || lhs.key != size_t.max && rhs.key != size_t.max && lhs.key != rhs.key)
+            return ScalarOutcomes.init;
+        try {
+            return ScalarOutcomes(binary(span, operation, lhs.whenZero, rhs.whenZero),
+                                  binary(span, operation, lhs.whenOne, rhs.whenOne), min(lhs.key, rhs.key));
+        } catch (Diagnostic) {
+            return ScalarOutcomes.init;
+        }
+    }
+
+    BitRead scalarBit(Expr expression, Shot statics) {
+        size_t remaining = 64;
+        auto values = scalarOutcomes(expression, statics, remaining);
+        if (!values.valid() || values.key == size_t.max || values.whenZero.zero == values.whenOne.zero)
+            return BitRead.init;
+        return BitRead(values.key, !values.whenOne.zero, true);
+    }
+
+    ScheduleNode integerCopy(Statement stmt, Binding binding, Shot statics, bool arm) {
+        if (stmt.op == Op.declare && (arm || binding.dimensions.length)) return null;
+        if (arm || binding.dimensions.length || stmt.target.index !is null) throw new AnalysisUnavailable();
+        auto old = statics.values.get(binding, null);
+        auto previous = old !is null ? ScalarOutcomes(old, old) : statics.integerOutcomes.get(binding, ScalarOutcomes.init);
+        size_t remaining = 64;
+        auto next = scalarOutcomes(stmt.value, statics, remaining);
+        statics.values.remove(binding);
+        statics.integerOutcomes.remove(binding);
+        if (stmt.value is null) return null;
+        if (stmt.op == Op.assign && stmt.name != "=") {
+            if (!previous.valid()) throw new AnalysisUnavailable();
+            next = combineOutcomes(stmt.span, stmt.name[0 .. $-1], previous, next);
+        }
+        if (!next.valid()) throw new AnalysisUnavailable();
+        next.whenZero = stored(binding, next.whenZero);
+        next.whenOne = stored(binding, next.whenOne);
+
+        auto node = new ScheduleNode(LayerKind.copy);
+        node.keys = [binding.readySlot];
+        if (next.key == size_t.max) {
+            statics.values[binding] = next.whenZero;
+            node.constantKnown = true;
+        } else {
+            node.sourceBit = next.key;
+            next.key = binding.readySlot;
+            statics.integerOutcomes[binding] = next;
+        }
+        return node;
     }
 
     ScheduleNode classicalCopy(Statement stmt, Shot statics, bool arm) {
         auto binding = destinations.get(stmt, null);
+        if (binding !is null && integerType(binding.type)) return integerCopy(stmt, binding, statics, arm);
         if (binding is null || arm || binding.size > 4096 ||
             (binding.type != Type.bit && binding.type != Type.bool_) ||
             (stmt.op == Op.assign && stmt.name != "=")) throw new AnalysisUnavailable();
@@ -3542,8 +3613,10 @@ private class Frontend {
                     break;
                 case Op.declare:
                     if (!stmt.wires.length) {
-                        if (!stmt.constant && (stmt.type == Type.bit || stmt.type == Type.bool_))
-                            node = classicalCopy(stmt, statics, arm);
+                        if (!stmt.constant && (stmt.type == Type.bit || stmt.type == Type.bool_ || integerType(stmt.type))) {
+                            try { node = classicalCopy(stmt, statics, arm); }
+                            catch (AnalysisUnavailable exc) { if (!integerType(stmt.type)) throw exc; }
+                        }
                         break;
                     }
                     goto case Op.measure;
@@ -3684,8 +3757,8 @@ private class Frontend {
                         node.keys = guardBits(stmt.value, statics);
                         if (!node.keys.length) throw new AnalysisUnavailable();
                         auto bit = scalarBit(stmt.value, statics);
-                        node.complexGuard = !bit.valid;
-                        if (bit.valid) {
+                        node.complexGuard = !bit.valid || node.keys.canFind!(key => key != bit.key);
+                        if (!node.complexGuard) {
                             node.keys = [bit.key];
                             node.positiveGuard = bit.positive;
                         }
