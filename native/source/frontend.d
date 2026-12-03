@@ -255,6 +255,7 @@ private class Frontend {
     Edit[] edits;
     Result result;
     Binding[Expr] reads;
+    Number*[Expr] fixedDurations;
     size_t[Expr] castWidths;
     Binding[Statement] destinations;
     Binding[size_t] operands;
@@ -561,6 +562,10 @@ private class Frontend {
 
     void checkExpr(Expr expression, Binding[]* runtime = null) {
         if (expression is null) return;
+        if (expression.kind == ExprKind.durationOf) {
+            if (expression !in fixedDurations) fixedDurations[expression] = probeDuration(expression);
+            return;
+        }
         if (expression.kind == ExprKind.name) {
             auto binding = lookup(expression.text);
             if (binding is null) {
@@ -678,7 +683,8 @@ private class Frontend {
                 if (complex !is null) return complex;
                 auto bitwise = bitBuiltin(e, shot);
                 return bitwise is null ? floatingNumber(mathematical(e, shot)) : bitwise;
-            case ExprKind.range, ExprKind.set, ExprKind.durationOf, ExprKind.aggregate, ExprKind.subscripts:
+            case ExprKind.durationOf: return fixedDurations.get(e, null);
+            case ExprKind.range, ExprKind.set, ExprKind.aggregate, ExprKind.subscripts:
                 return null;
             case ExprKind.unary:
                 auto a = known(e.left, shot);
@@ -1522,6 +1528,99 @@ private class Frontend {
         auto value = known(expression);
         if (value !is null && (!value.timing || value.value < Rational(0)))
             throw new Diagnostic(expression.span, "timing constraint requires a nonnegative duration");
+    }
+
+    Number* probeDuration(Expr expression) {
+        auto bytes = expression.span.end - expression.span.begin;
+        auto budget = new ProofBudget(proportionalWork(bytes, 256, 16));
+        auto floor = Rational(0), peak = floor;
+        TimingUnit unit;
+        Rational[size_t] clocks;
+
+        void addWires(Reference operand, ref bool[size_t] set) {
+            if (operand.name.isPhysical) {
+                auto raw = integerLiteral(operand.name[1 .. $], operand.span);
+                if (raw >= int.max) throw new Diagnostic(operand.span, "physical qubit address is out of range");
+                auto tag = cast(size_t)1 << (size_t.sizeof * 8 - 1);
+                set[tag | cast(size_t)raw.toLong()] = true;
+                return;
+            }
+            auto binding = requireBinding(operand);
+            if (binding.type != Type.qubit) throw new Diagnostic(operand.span, "timing operand must be a qubit");
+            if (operand.index is null) {
+                budget.spend(binding.size);
+                foreach (offset; 0 .. binding.size) set[boundWire(binding, offset).id] = true;
+            } else {
+                checkExpr(operand.index);
+                if (slice(operand.index)) {
+                    if (binding.size > budget.remaining) throw new AnalysisUnavailable();
+                    auto offsets = selectionOffsets(operand.index, binding.size, null);
+                    budget.spend(offsets.length);
+                    foreach (offset; offsets) set[boundWire(binding, offset).id] = true;
+                } else {
+                    budget.spend(1);
+                    set[boundWire(binding, index(operand, binding)).id] = true;
+                }
+            }
+        }
+
+        void footprint(Statement stmt, ref bool[size_t] set, ref bool global) {
+            budget.spend(1);
+            if ([Op.alias_, Op.declare, Op.call, Op.for_, Op.while_, Op.if_, Op.switch_, Op.cal].canFind(stmt.op))
+                throw new AnalysisUnavailable();
+            if ((stmt.op == Op.barrier || stmt.op == Op.delay) && !stmt.wires.length) global = true;
+            foreach (operand; stmt.wires) addWires(operand, set);
+            foreach (child; stmt.body) footprint(child, set, global);
+            foreach (child; stmt.alternative) footprint(child, set, global);
+            foreach (arm; stmt.cases) foreach (child; arm.body) footprint(child, set, global);
+        }
+
+        void schedule(Statement[] body) {
+            foreach (stmt; body) {
+                if (stmt.op == Op.block) {
+                    schedule(stmt.body);
+                    continue;
+                }
+                if (stmt.op == Op.nop || stmt.op == Op.pragma_) continue;
+                if (stmt.op != Op.barrier && ![Op.delay, Op.gate, Op.box].canFind(stmt.op))
+                    throw new AnalysisUnavailable();
+                auto amount = Rational(0);
+                if (stmt.op != Op.barrier) {
+                    checkTiming(stmt.size);
+                    auto knownTime = known(stmt.size);
+                    if (knownTime is null) throw new AnalysisUnavailable();
+                    amount = knownTime.value;
+                    if (!amount.isZero()) {
+                        if (unit && knownTime.timing != unit) throw new AnalysisUnavailable();
+                        unit = knownTime.timing;
+                    }
+                }
+                bool global;
+                bool[size_t] wires;
+                footprint(stmt, wires, global);
+                if (global) {
+                    floor = peak + amount;
+                    peak = floor;
+                } else {
+                    auto start = floor;
+                    foreach (wire, _; wires) start = max(start, clocks.get(wire, floor));
+                    auto finish = start + amount;
+                    foreach (wire, _; wires) clocks[wire] = finish;
+                    peak = max(peak, finish);
+                }
+            }
+        }
+
+        try {
+            schedule(expression.timingBody);
+            return duration(peak, unit ? unit : TimingUnit.ns);
+        } catch (AnalysisUnavailable) {
+            return null;
+        } catch (SynthesisError) {
+            return null;
+        } catch (ArithmeticLimit) {
+            return null;
+        }
     }
 
     static bool integerType(Type type) { return type == Type.int_ || type == Type.uint_; }
@@ -3293,7 +3392,10 @@ private class Frontend {
     }
 
     size_t sourceWork(size_t base, size_t rate) const {
-        auto bytes = program.source.length;
+        return proportionalWork(program.source.length, base, rate);
+    }
+
+    static size_t proportionalWork(size_t bytes, size_t base, size_t rate) {
         return bytes > (size_t.max - base) / rate ? size_t.max : base + bytes * rate;
     }
 

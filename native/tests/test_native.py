@@ -78,6 +78,21 @@ rotary(pi/4)[length] $0;
         self.assertIn('rotary(pi/4)[length] $0;', result['qasm3'])
         self.assertIn('requires its pulse backend', cli(source, '--run', check=False).stderr)
 
+    def test_durationof_resolves_known_parallel_timing_and_barriers(self):
+        source = HEADER + """qubit[3] q;
+const duration elapsed = durationof({ delay[3ns] q[0]; x[5ns] q[1]; barrier q[0],q[1]; delay[2ns] q[0]; });
+output duration physical; output duration samples; output duration unresolved;
+physical = elapsed;
+samples = durationof({ delay[2dt]; box[5dt] { h q[2]; } delay[1dt] q[2]; });
+unresolved = durationof({ delay[3ns] q[0]; delay[1dt] q[1]; });
+"""
+        result = json.loads(cli(source, '--run', '--cost', '--json').stdout)
+        self.assertEqual(result['run']['outputs']['physical'], {'unit': 'ns', 'value': {'numerator': 7, 'denominator': 1}})
+        self.assertEqual(result['run']['outputs']['samples'], {'unit': 'dt', 'value': {'numerator': 8, 'denominator': 1}})
+        self.assertIsNone(result['run']['outputs']['unresolved'])
+        self.assertEqual(result['gate-count'], {'lower': 0, 'upper': 0})
+        self.assertEqual(result['run']['statevector'][0]['basis'], '000')
+
     def test_width_budget_enables_exact_multi_control_with_clean_ancillas(self):
         source = HEADER + """qubit[5] q; bit b;
 x q[0]; x q[1]; x q[2]; b = measure q[0];
