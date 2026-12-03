@@ -1682,7 +1682,7 @@ private class Frontend {
             iterator.name = stmt.name;
             iterator.readySlot = readySlots++;
             iterator.type = stmt.type;
-            iterator.immutableValue = iterator.iterator = true;
+            iterator.iterator = !writesName(stmt.body, stmt.name);
             iterator.domain = domain(stmt);
             if (stmt.size !is null) {
                 checkExpr(stmt.size);
@@ -1727,8 +1727,9 @@ private class Frontend {
 
     static bool writesName(Statement[] statements, string name) {
         foreach (stmt; statements) {
-            if (stmt.op == Op.assign && stmt.target.name == name) return true;
+            if ((stmt.op == Op.assign || stmt.op == Op.measure) && stmt.target.name == name) return true;
             if ((stmt.op == Op.declare || stmt.op == Op.alias_ || stmt.op == Op.for_) && stmt.name == name) return true;
+            if (stmt.op == Op.alias_) foreach (wire; stmt.wires) if (wire.name == name) return true;
             if (writesName(stmt.body, name) || writesName(stmt.alternative, name)) return true;
             foreach (arm; stmt.cases) if (writesName(arm.body, name)) return true;
         }

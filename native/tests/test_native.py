@@ -625,6 +625,18 @@ array[int, 5] a = {0,0,0,0,0}; update(a[1:2], 2);"""
         self.assertEqual(reply.returncode, 2)
         self.assertIn('array index out of range', reply.stderr)
 
+    def test_writing_a_for_iterator_does_not_change_its_next_value(self):
+        source = HEADER + """qubit q; output int total; total = 0;
+for int i in [0:2] {
+  total += i;
+  i += 2;
+  if (i > 2) { t q; }
+}
+"""
+        result = json.loads(cli(source, '--clifford-t', '--run', '--cost', '--json').stdout)
+        self.assertEqual(result['run']['outputs']['total'], 3)
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 2, 'denominator': 1})
+
     def test_local_cliffords_and_swap_cannot_generate_cx(self):
         reply = cli(HEADER + 'qubit q; h q;', '--clifford-t-ext=[h,s,swap]', '--dump', check=False)
         self.assertEqual(reply.returncode, 2)
