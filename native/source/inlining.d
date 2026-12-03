@@ -1346,6 +1346,22 @@ private class Expander {
     }
 
     void emitGate(Statement stmt, Name[string] names, Control[] inherited = null, bool inverse = false) {
+        auto definition = visibleDefinition(stmt.name, stmt.span);
+        if (definition !is null && definition.node.op == Op.subroutine) {
+            // Early OpenQASM examples separate classical arguments from
+            // quantum operands even when calling a subroutine.
+            if (inherited.length || inverse || stmt.modifier.length || stmt.modifiers.length || stmt.size !is null ||
+                callStack.length && definitions[callStack[$-1]].node.op == Op.gateDef)
+                throw new Diagnostic(stmt.span, "a subroutine call cannot use gate modifiers or timing syntax");
+            auto arguments = stmt.arguments.dup;
+            foreach (operand; stmt.wires) {
+                auto name = new Expr(ExprKind.name, operand.span, operand.name);
+                arguments ~= operand.index is null ? name :
+                    new Expr(ExprKind.index, operand.span, operand.name, name, operand.index);
+            }
+            expandSubroutine(stmt.span, *definition, arguments, names);
+            return;
+        }
         auto controls = inherited.dup;
         size_t first;
         long repetitions = 1;
@@ -1394,7 +1410,6 @@ private class Expander {
             parameters = expressionList(exponents ~ stmt.arguments, names, runtime);
         }
         auto arguments = parameters[exponents.length .. $];
-        auto definition = visibleDefinition(stmt.name, stmt.span);
         if (definition !is null && definition.node.op == Op.extern_)
             throw new Diagnostic(stmt.span, "an extern cannot be used as a quantum gate");
         auto gateName = program.qasm2 && stmt.name == "cu1" ? "cp" : stmt.name;

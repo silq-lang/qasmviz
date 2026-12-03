@@ -2008,6 +2008,20 @@ if (m) { cx $8,$2; }"""
             out = json.loads(cli(source, *flags, '--run', '--json').stdout)
             self.assertEqual([state['basis'] for state in out['statevector']], ['11000000000'])
 
+    def test_older_split_subroutine_call_syntax_inlines_like_parenthesized_calls(self):
+        source = HEADER + """def prepare(qubit[2] pair) { x pair[0]; }
+def mark(int turn, qubit wire) { if (turn == 2) t wire; }
+qubit[2] q;
+prepare q;
+mark(2) q[0];
+"""
+        flags = ('--clifford-t', '--run', '--dump', '--cost', '--json')
+        split = json.loads(cli(source, *flags).stdout)
+        direct = source.replace('prepare q;', 'prepare(q);').replace('mark(2) q[0];', 'mark(2,q[0]);')
+        self.assertEqual(split, json.loads(cli(direct, *flags).stdout))
+        invalid = source.replace('prepare q;', 'inv @ prepare q;')
+        self.assertIn('subroutine call cannot use gate modifiers', cli(invalid, '--dump', check=False).stderr)
+
     def test_timing_constraints_survive_lowering_without_changing_the_ideal_state(self):
         source = """OPENQASM 3.1; include "stdgates.inc";
 qubit[2] q; output duration programmed;
