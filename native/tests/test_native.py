@@ -2477,6 +2477,27 @@ h $0;
         self.assertEqual(report['qasm3'], source)
         self.assertEqual(report['gate-counts']['h'], {'lower': 1, 'upper': 1})
 
+    def test_pulse_only_calls_match_calibration_operands_and_parameter_patterns(self):
+        definitions = HEADER + """defcalgrammar "device";
+defcal set_drive(angle[20] theta) $0 { play(port0, theta); }
+defcal set_drive(float[64](pi/2)) $1 { play(port1, 0.5); }
+defcal capture(float duration_value) $1 -> complex[float[32]] { return acquire(duration_value); }
+"""
+        source = definitions + ('set_drive(pi/4) $0; set_drive(pi/2) $1; '
+                                'complex[float[32]] signal = capture(0.25) $1;')
+        report = json.loads(cli(source, '--dump', '--cost', '--json').stdout)
+        self.assertEqual(report['qasm3'], source)
+        self.assertEqual(report['gate-counts']['set_drive'], {'lower': 2, 'upper': 2})
+        self.assertEqual(report['measurements'], {'lower': 1, 'upper': 1})
+        for invalid in ('set_drive(pi/4) $1;', 'set_drive(pi/2) $2;', 'set_drive $0;'):
+            failed = cli(definitions + invalid, '--dump', check=False)
+            self.assertEqual(failed.returncode, 2)
+            self.assertIn('no calibration matches', failed.stderr)
+        wrong_readout = cli(definitions + 'complex[float[32]] signal = capture(0.25) $0;', '--dump', check=False)
+        self.assertIn('undefined value-returning calibration', wrong_readout.stderr)
+        malformed = cli(HEADER + 'defcal pulse(angle) $0 {}', '--dump', check=False)
+        self.assertIn('expected an identifier', malformed.stderr)
+
     def test_builtin_measure_preserves_calibrated_result_types_and_wire_addresses(self):
         calibrations = HEADER + """defcalgrammar "openpulse";
 defcal measure $3 -> complex[float[32]] { return capture_v2(drive); }

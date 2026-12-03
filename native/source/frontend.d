@@ -166,6 +166,13 @@ private struct ExternalArray {
     ArraySection section;
 }
 
+private struct CalibrationSignature {
+    Statement definition;
+    ExternalParameter[] parameters;
+    Number*[] constants;
+    size_t[] addresses;
+}
+
 private struct TimedBlock {
     Rational duration;
     TimingUnit unit;
@@ -400,8 +407,7 @@ private class Frontend {
     size_t[BigInt][Statement] switchLabels;
     Induction[Statement] inductions;
     ExternalSignature[string] externs;
-    bool[string] calibrated;
-    bool[string] calibratedReadouts;
+    CalibrationSignature[][string] calibrated;
     Statement anyMeasureCalibration;
     Statement[size_t] physicalMeasureCalibrations;
     bool[Statement] calibratedMeasurements;
@@ -2110,14 +2116,92 @@ private class Frontend {
         }
     }
 
+    void registerCalibration(Statement stmt) {
+        if (scopes.length != 1) throw new Diagnostic(stmt.span, "calibration definitions require global scope");
+        auto calibration = CalibrationSignature(stmt);
+        bool[string] declared;
+        foreach (parameter; stmt.calibrationParameters) {
+            if (parameter.pattern !is null) {
+                checkExpr(parameter.pattern);
+                auto value = known(parameter.pattern);
+                if (value is null || !value.finite)
+                    throw new Diagnostic(parameter.pattern.span, "calibration pattern must be a finite constant");
+                calibration.constants ~= value;
+                calibration.parameters ~= ExternalParameter.init;
+            } else {
+                auto formal = parameter.formal;
+                if (formal.type == Type.qubit || formal.name in declared)
+                    throw new Diagnostic(stmt.span, "invalid or duplicate calibration parameter " ~ formal.name);
+                declared[formal.name] = true;
+                calibration.constants ~= cast(Number*)null;
+                calibration.parameters ~= externParameter(formal, stmt.span);
+            }
+        }
+        foreach (wire; stmt.wires) {
+            if (wire.name.isPhysical) {
+                auto address = integerLiteral(wire.name[1 .. $], wire.span);
+                if (address >= int.max) throw new Diagnostic(wire.span, "physical qubit address is out of range");
+                auto id = cast(size_t)address.toLong();
+                if (calibration.addresses.canFind(id))
+                    throw new Diagnostic(wire.span, "duplicate physical calibration operand");
+                calibration.addresses ~= id;
+            } else {
+                if (wire.name in declared) throw new Diagnostic(wire.span, "duplicate calibration operand " ~ wire.name);
+                declared[wire.name] = true;
+                calibration.addresses ~= size_t.max;
+            }
+        }
+        if (stmt.returnsValue) scalarType(stmt.type, stmt.size, stmt.span);
+        calibrated[stmt.name] ~= calibration;
+        if (stmt.name == "measure" && stmt.returnsValue && stmt.wires.length == 1 &&
+            !stmt.calibrationParameters.length) {
+            auto address = calibration.addresses[0];
+            if (address == size_t.max) anyMeasureCalibration = stmt;
+            else physicalMeasureCalibrations[address] = stmt;
+        }
+    }
+
+    bool hasCalibration(string name, Expr[] arguments, Reference[] wires, bool returnsValue) {
+        bool matches(CalibrationSignature calibration) {
+            if (calibration.definition.returnsValue != returnsValue ||
+                calibration.parameters.length != arguments.length || calibration.addresses.length != wires.length) return false;
+            foreach (i, wire; wires) {
+                auto address = calibration.addresses[i];
+                if (address != size_t.max && wire.name.isPhysical && integerLiteral(wire.name[1 .. $], wire.span) != address)
+                    return false;
+            }
+            foreach (i, argument; arguments) {
+                if (auto pattern = calibration.constants[i]) {
+                    auto value = known(argument);
+                    if (value is null) continue;
+                    harmonizeDurations(pattern, value);
+                    if (pattern.timing != value.timing || pattern.complexValue != value.complexValue ||
+                        pattern.complexValue && pattern.imaginary != value.imaginary ||
+                        !sameClassicalValue(pattern, value) && !(pattern.zero && value.zero)) return false;
+                } else {
+                    auto parameter = calibration.parameters[i];
+                    try {
+                        if (parameter.access != ArrayAccess.none) externArray(argument, parameter, null);
+                        else if (auto value = known(argument)) scalarValue(value, parameter.type);
+                    } catch (Diagnostic) { return false; }
+                    catch (AnalysisUnavailable) {
+                        if (parameter.access == ArrayAccess.none) return false;
+                    }
+                }
+            }
+            return true;
+        }
+        return calibrated.get(name, []).canFind!matches;
+    }
+
     void checkCalibrationResult(Statement stmt, ref Bound[string] counts) {
         auto call = stmt.quantumCall;
-        if (call.text !in calibratedReadouts)
+        foreach (operand; stmt.wires) operandWidth(operand, Type.qubit);
+        foreach (argument; call.arguments) checkExpr(argument);
+        if (!hasCalibration(call.text, call.arguments, stmt.wires, true))
             throw new Diagnostic(call.span, "undefined value-returning calibration " ~ call.text);
         if (targeted || options.simulate)
             throw new Diagnostic(call.span, "calibration " ~ call.text ~ " requires its pulse backend");
-        foreach (operand; stmt.wires) operandWidth(operand, Type.qubit);
-        foreach (argument; call.arguments) checkExpr(argument);
         opaquePulses = result.dynamic = true;
         add(counts, "measurements", 1);
         add(counts, "t-count", 0);
@@ -3100,19 +3184,7 @@ private class Frontend {
                     throw new Diagnostic(stmt.span, "defcalgrammar requires one global declaration");
                 calibrationLanguage = stmt.name;
                 break;
-            case Op.defcal:
-                if (scopes.length != 1) throw new Diagnostic(stmt.span, "calibration definitions require global scope");
-                calibrated[stmt.name] = true;
-                if (stmt.returnsValue) calibratedReadouts[stmt.name] = true;
-                if (stmt.name == "measure" && stmt.returnsValue && stmt.wires.length == 1) {
-                    auto operand = stmt.wires[0];
-                    if (operand.name.isPhysical) {
-                        auto address = integerLiteral(operand.name[1 .. $], operand.span);
-                        if (address >= int.max) throw new Diagnostic(operand.span, "physical qubit address is out of range");
-                        physicalMeasureCalibrations[cast(size_t)address.toLong()] = stmt;
-                    } else anyMeasureCalibration = stmt;
-                }
-                break;
+            case Op.defcal: registerCalibration(stmt); break;
             case Op.cal:
                 if (targeted || options.simulate)
                     throw new Diagnostic(stmt.span, "executing or lowering a calibration block requires a pulse backend");
@@ -4102,14 +4174,11 @@ private class Frontend {
         normalizeGateModifiers(stmt);
         if (stmt.name == "cu" && stmt.modifiers.length) spec.wires = 1;
         auto pulseOnly = (!standard || stmt.size !is null) && (stmt.name in calibrated) !is null;
-        if (pulseOnly && (targeted || options.simulate))
-            throw new Diagnostic(stmt.span, "gate " ~ stmt.name ~ " requires its pulse backend");
         if ((!standard && !pulseOnly && custom is null) || lookup(stmt.name) !is null ||
             (custom is null && !pulseOnly && !stdgates && stmt.name != "U" && stmt.name != "gphase"))
             throw new Diagnostic(stmt.span, format!"unsupported or undefined gate '%s'"(stmt.name));
         if (pulseOnly) {
             spec = Signature(stmt.wires.length, stmt.arguments.length);
-            opaquePulses = true;
         }
         const controlled = stmt.modifier == "ctrl" || stmt.modifier == "negctrl";
         if (stmt.modifier.length && !controlled)
@@ -4137,6 +4206,17 @@ private class Frontend {
         foreach (arg; stmt.arguments) checkExpr(arg, &parameters);
         foreach (binding; parameters) if (!runtime.canFind(binding)) runtime ~= binding;
 
+        if (pulseOnly) {
+            if (!hasCalibration(stmt.name, stmt.arguments, stmt.wires, false))
+                throw new Diagnostic(stmt.span, "no calibration matches " ~ stmt.name ~ " operands and parameters");
+            if (targeted || options.simulate)
+                throw new Diagnostic(stmt.span, "gate " ~ stmt.name ~ " requires its pulse backend");
+            if (!runtimeWires) validateBroadcast(stmt, cast(size_t)copies.upper);
+            opaquePulses = true;
+            addGate(counts, stmt.name, stmt.wires.length, copies);
+            add(counts, "t-count", Bound(0, 0, true));
+            return;
+        }
         if (!stmt.wires.length && stmt.name == "gphase" && (!targeted || runtime.length)) return;
 
         Bound[string] loweredCounts;

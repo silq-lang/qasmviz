@@ -243,6 +243,11 @@ struct Formal {
     Expr rank;
 }
 
+struct CalibrationParameter {
+    Expr pattern;
+    Formal formal;
+}
+
 enum Op { include, declare, assign, measure, reset, barrier, gate, if_, block, for_, while_, break_, continue_, end_, gateDef, subroutine, expression_, return_, alias_, switch_, delay, box, nop, extern_, cal, defcal, grammar, pragma_ }
 struct SwitchArm {
     Expr[] labels;
@@ -273,6 +278,7 @@ class Statement {
     string modifier;
     GateModifier[] modifiers;
     Formal[] formals;
+    CalibrationParameter[] calibrationParameters;
     bool returnsValue;
     Statement[] body, alternative;
     SwitchArm[] cases;
@@ -451,6 +457,21 @@ private struct Parser {
         return formal;
     }
 
+    CalibrationParameter calibrationParameter() {
+        Type type;
+        if (readType(next.text, type)) {
+            auto original = this;
+            take();
+            auto size = width(type);
+            if (next.text != "(") return CalibrationParameter(null, Formal(type, size, identifier().text));
+            this = original;
+        } else if (next.text == "readonly" || next.text == "mutable" ||
+                   next.text == "qreg" || next.text == "creg") {
+            return CalibrationParameter(null, formalType(false));
+        }
+        return CalibrationParameter(expression());
+    }
+
     Expr selection() {
         if (!accept("[")) return null;
         auto span = next.span;
@@ -603,14 +624,11 @@ private struct Parser {
                 result.name = next.text == "measure" || next.text == "reset" || next.text == "delay" ?
                     take().text : identifier().text;
                 if (accept("(")) {
-                    size_t parentheses = 1;
-                    while (parentheses) {
-                        if (next.kind == Kind.eof)
-                            throw new Diagnostic(next.span, "unterminated calibration parameters");
-                        if (next.text == "(") ++parentheses;
-                        else if (next.text == ")") --parentheses;
-                        take();
+                    if (next.text != ")") {
+                        do result.calibrationParameters ~= calibrationParameter();
+                        while (accept(",") && next.text != ")");
                     }
+                    require(")");
                 }
                 do {
                     auto wire = next.kind == Kind.physical ? take() : identifier();
