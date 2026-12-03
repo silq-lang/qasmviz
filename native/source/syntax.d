@@ -128,7 +128,7 @@ private struct Lexer {
             kind = Kind.symbol;
             switch (c) {
                 case '(', ')', '[', ']', '{', '}', ',', ';', '@', '~', '+', '-', '*',
-                     '/', '%', '=', '!', '<', '>', '&', '|', '^', ':':
+                     '/', '%', '=', '!', '<', '>', '&', '|', '^', ':', '#':
                     advance();
                     if (((c == '=' || c == '!' || c == '<' || c == '>' || c == '+' ||
                           c == '-' || c == '*' || c == '/' || c == '%' || c == '&' ||
@@ -184,10 +184,14 @@ struct Reference {
 
 bool isPhysical(string name) { return name.length && name[0] == '$'; }
 
+enum ArrayAccess { none, readonly_, mutable_ }
 struct Formal {
     Type type;
     Expr width;
     string name;
+    ArrayAccess access;
+    Expr[] dimensions;
+    Expr rank;
 }
 
 enum Op { include, declare, assign, measure, reset, barrier, gate, if_, block, for_, while_, break_, continue_, end_, gateDef, subroutine, call, return_, alias_, switch_, delay, box, nop, extern_, cal, defcal, grammar }
@@ -316,6 +320,32 @@ private struct Parser {
         return size;
     }
 
+    Formal formalType(bool external) {
+        Formal formal;
+        if (accept("readonly") || accept("mutable")) {
+            formal.access = previous.text == "readonly" ? ArrayAccess.readonly_ : ArrayAccess.mutable_;
+            require("array");
+            require("[");
+        }
+        auto keyword = identifier();
+        if (!readType(keyword.text, formal.type) || (external || formal.access != ArrayAccess.none) && formal.type == Type.qubit)
+            throw new Diagnostic(keyword.span, "invalid parameter type");
+        formal.width = width();
+        if (formal.access != ArrayAccess.none) {
+            require(",");
+            if (accept("#")) {
+                require("dim");
+                require("=");
+                formal.rank = expression();
+            } else {
+                do formal.dimensions ~= expression();
+                while (accept(","));
+            }
+            require("]");
+        }
+        return formal;
+    }
+
     Expr selection() {
         if (!accept("[")) return null;
         auto span = next.span;
@@ -438,14 +468,8 @@ private struct Parser {
             result.name = identifier().text;
             require("(");
             if (next.text != ")") {
-                do {
-                    auto keyword = identifier();
-                    Formal argument;
-                    if (!readType(keyword.text, argument.type) || argument.type == Type.qubit)
-                        throw new Diagnostic(keyword.span, "expected a classical extern argument type");
-                    argument.width = width();
-                    result.formals ~= argument;
-                } while (accept(","));
+                do result.formals ~= formalType(true);
+                while (accept(","));
             }
             require(")");
             if (accept("->")) {
@@ -464,12 +488,7 @@ private struct Parser {
                     do {
                         Formal formal;
                         if (gate) formal.type = Type.angle;
-                        else {
-                            auto keyword = identifier();
-                            if (!readType(keyword.text, formal.type))
-                                throw new Diagnostic(keyword.span, "unsupported subroutine parameter type");
-                            formal.width = width();
-                        }
+                        else formal = formalType(false);
                         formal.name = identifier().text;
                         result.formals ~= formal;
                     } while (accept(","));

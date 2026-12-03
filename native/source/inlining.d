@@ -46,6 +46,9 @@ private struct Name {
     BigInt* constantInteger;
     size_t extent;
     bool constantDeclaration;
+    size_t[] arrayShape;
+    size_t elementWidth;
+    bool readonlyArray;
 }
 
 private struct Control {
@@ -152,9 +155,9 @@ private class Expander {
         return definition;
     }
 
-    string expr(Expr expression, Name[string] names, bool runtime = false) {
+    string expr(Expr expression, Name[string] names, bool runtime = false, bool snapshot = false) {
         if (expression is null) return "";
-        string operand(Expr item) { return expr(item, names, runtime); }
+        string operand(Expr item) { return expr(item, names, runtime, snapshot); }
         final switch (expression.kind) {
             case ExprKind.bits: return format!"\"%s\""(expression.text);
             case ExprKind.integer, ExprKind.decimal, ExprKind.boolean:
@@ -162,12 +165,23 @@ private class Expander {
             case ExprKind.name:
                 return visibleName(expression.text, expression.span, names).text;
             case ExprKind.index:
-                return selected(expression.text, expression.right, expression.span, names, runtime);
+                auto access = selected(expression.text, expression.right, expression.span, names, runtime, snapshot);
+                auto array = names.get(expression.text, Name.init);
+                if (snapshot && array.arrayShape.length && !array.constantDeclaration) {
+                    auto newName = fresh();
+                    auto subscripts = expression.right.kind == ExprKind.subscripts ? expression.right.arguments.length : 1;
+                    auto type = subscripts > array.arrayShape.length ? "bit" : arrayElementType(array);
+                    line(type ~ " " ~ newName ~ " = " ~ access ~ ";");
+                    return newName;
+                }
+                return access;
             case ExprKind.unary:
                 return "(" ~ expression.text ~ operand(expression.left) ~ ")";
             case ExprKind.binary:
-                auto left = operand(expression.left);
-                if (runtime && (expression.text == "&&" || expression.text == "||") && hasCall(expression.right)) {
+                auto rightCalls = runtime && hasCall(expression.right);
+                auto shortCircuit = rightCalls && (expression.text == "&&" || expression.text == "||");
+                auto left = expr(expression.left, names, runtime, snapshot || rightCalls && !shortCircuit);
+                if (shortCircuit) {
                     auto result = fresh();
                     line("bool " ~ result ~ " = bool(" ~ left ~ ");");
                     line("if (" ~ (expression.text == "&&" ? result : "!" ~ result) ~ ") {");
@@ -181,9 +195,7 @@ private class Expander {
             case ExprKind.cast_:
                 return typeText(expression.castType, expression.castWidth, names) ~ "(" ~ operand(expression.left) ~ ")";
             case ExprKind.set, ExprKind.aggregate, ExprKind.subscripts:
-                string[] set;
-                foreach (item; expression.arguments) set ~= operand(item);
-                auto list = set.join(", ");
+                auto list = expressionList(expression.arguments, names, runtime, snapshot).join(", ");
                 return expression.kind == ExprKind.subscripts ? list : "{" ~ list ~ "}";
             case ExprKind.range:
                 auto items = expression.arguments;
@@ -206,18 +218,28 @@ private class Expander {
                         return expandSubroutine(expression.span, *definition, expression.arguments, names);
                     }
                 }
-                string[] args;
-                foreach (argument; expression.arguments) args ~= operand(argument);
+                auto args = expressionList(expression.arguments, names, runtime, snapshot);
                 return expression.text ~ "(" ~ args.join(", ") ~ ")";
         }
     }
 
-    string selected(string name, Expr index, Span span, Name[string] names, bool runtime = false) {
+    string[] expressionList(Expr[] expressions, Name[string] names, bool runtime, bool snapshot = false) {
+        size_t lastCall;
+        if (runtime && !snapshot)
+            foreach_reverse (i, expression; expressions)
+                if (hasCall(expression)) { lastCall = i; break; }
+        string[] result;
+        foreach (i, expression; expressions)
+            result ~= expr(expression, names, runtime, snapshot || i < lastCall);
+        return result;
+    }
+
+    string selected(string name, Expr index, Span span, Name[string] names, bool runtime = false, bool snapshot = false) {
         auto actual = visibleName(name, span, names);
         if (index is null) return actual.text;
         if (actual.boundElement)
             throw new Diagnostic(span, "cannot index a scalar qubit parameter");
-        return actual.text ~ "[" ~ expr(index, names, runtime) ~ "]";
+        return actual.text ~ "[" ~ expr(index, names, runtime, snapshot) ~ "]";
     }
 
     string refText(Reference operand, Name[string] names) {
@@ -283,6 +305,11 @@ private class Expander {
                         declared.constantInteger = integerConstant(stmt.value, names);
                     if (stmt.type == Type.qubit && stmt.size !is null)
                         declared.extent = registerExtent(stmt.size, names);
+                    if (stmt.dimensions.length) {
+                        declared.arrayShape = arrayShape(stmt.dimensions, names);
+                        declared.elementWidth = elementWidth(stmt.size, names);
+                        declared.readonlyArray = stmt.constant;
+                    }
                     names[stmt.name] = declared;
                     break;
                 case Op.alias_:
@@ -309,6 +336,8 @@ private class Expander {
                     names[stmt.name] = aliased;
                     break;
                 case Op.assign:
+                    if (names.get(stmt.target.name, Name.init).readonlyArray)
+                        throw new Diagnostic(stmt.target.span, "cannot write a readonly array");
                     auto replacement = value(stmt.value, names);
                     line(format!"%s %s %s;"(refText(stmt.target, names), stmt.name, replacement));
                     break;
@@ -334,8 +363,7 @@ private class Expander {
                 case Op.call:
                     auto definition = visibleDefinition(stmt.name, stmt.span);
                     if (definition !is null && definition.node.op == Op.extern_) {
-                        string[] arguments;
-                        foreach (argument; stmt.arguments) arguments ~= value(argument, names);
+                        auto arguments = expressionList(stmt.arguments, names, true);
                         line(stmt.name ~ "(" ~ arguments.join(", ") ~ ");");
                         break;
                     }
@@ -529,6 +557,26 @@ private class Expander {
         return width is null || *width <= 0 || *width > int.max ? 0 : cast(size_t)width.toLong();
     }
 
+    size_t[] arrayShape(Expr[] expressions, Name[string] names) {
+        size_t[] shape;
+        foreach (expression; expressions) {
+            auto value = integerConstant(expression, names);
+            if (value is null || *value < 0 || *value > 1_000_000) return null;
+            shape ~= cast(size_t)value.toLong();
+        }
+        return shape;
+    }
+
+    size_t elementWidth(Expr expression, Name[string] names) {
+        if (expression is null) return 0;
+        auto width = registerExtent(expression, names);
+        return width ? width : size_t.max;
+    }
+
+    static string arrayElementType(Name array) {
+        return typeName(array.type) ~ (array.elementWidth ? format!"[%s]"(array.elementWidth) : "");
+    }
+
     size_t selectedExtent(Reference operand, Name[string] names) {
         auto actual = names.get(operand.name, Name.init);
         auto index = operand.index;
@@ -583,9 +631,8 @@ private class Expander {
             repetitions = -repetitions;
         }
         auto operands = stmt.wires[first .. $];
-        string[] arguments;
         bool runtime = !callStack.length || definitions[callStack[$-1]].node.op != Op.gateDef;
-        foreach (arg; stmt.arguments) arguments ~= expr(arg, names, runtime);
+        auto arguments = expressionList(stmt.arguments, names, runtime);
         auto definition = visibleDefinition(stmt.name, stmt.span);
         if (definition !is null && definition.node.op == Op.extern_)
             throw new Diagnostic(stmt.span, "an extern cannot be used as a quantum gate");
@@ -897,12 +944,32 @@ private class Expander {
             throw new Diagnostic(span, "incorrect subroutine argument count");
         auto child = definition.globals.dup;
         bool[string] actualWires;
+        bool[string] mutableArrays;
         auto destination = sub.returnsValue ? fresh() : "";
         if (destination.length) line(typeText(sub.type, sub.size, child) ~ " " ~ destination ~ ";");
         line("{");
         foreach (i, formal; sub.formals) {
             auto argument = arguments[i];
-            if (formal.type == Type.qubit) {
+            if (formal.access != ArrayAccess.none) {
+                if (argument.kind != ExprKind.name)
+                    throw new Diagnostic(argument.span, "array parameter requires a whole array reference");
+                auto array = visibleName(argument.text, argument.span, names);
+                if (!array.arrayShape.length || array.type != formal.type || array.elementWidth == size_t.max ||
+                    array.elementWidth != elementWidth(formal.width, child))
+                    throw new Diagnostic(argument.span, "array argument element type does not match its parameter");
+                if (formal.rank !is null) {
+                    auto rank = integerConstant(formal.rank, child);
+                    if (rank is null || *rank != array.arrayShape.length)
+                        throw new Diagnostic(argument.span, "array argument rank does not match its parameter");
+                } else if (array.arrayShape != arrayShape(formal.dimensions, child))
+                    throw new Diagnostic(argument.span, "array argument shape does not match its parameter");
+                if (formal.access == ArrayAccess.mutable_) {
+                    if (array.readonlyArray) throw new Diagnostic(argument.span, "mutable parameter requires a writable array");
+                    if (array.text in mutableArrays) throw new Diagnostic(argument.span, "overlapping mutable array arguments");
+                    mutableArrays[array.text] = true;
+                } else array.readonlyArray = true;
+                child[formal.name] = array;
+            } else if (formal.type == Type.qubit) {
                 if (argument.kind != ExprKind.name && argument.kind != ExprKind.index)
                     throw new Diagnostic(argument.span, "expected a qubit argument");
                 auto actual = names.get(argument.text, Name.init);

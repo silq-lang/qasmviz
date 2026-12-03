@@ -1426,7 +1426,11 @@ private class Frontend {
             case Op.extern_:
                 if (scopes.length != 1 || stmt.name in externs || lookup(stmt.name) !is null || recognizedGate(stmt.name))
                     throw new Diagnostic(stmt.span, "extern requires a unique global name");
-                foreach (argument; stmt.formals) checkExpr(argument.width);
+                foreach (argument; stmt.formals) {
+                    checkExpr(argument.width);
+                    checkExpr(argument.rank);
+                    foreach (dimension; argument.dimensions) checkExpr(dimension);
+                }
                 checkExpr(stmt.size);
                 externs[stmt.name] = stmt;
                 break;

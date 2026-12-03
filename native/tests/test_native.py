@@ -521,6 +521,39 @@ output int value;
             with self.subTest(body=body):
                 self.assertIn(reason, cli(HEADER + body, '--dump', check=False).stderr)
 
+    def test_array_subroutine_arguments_are_borrowed_with_their_shape(self):
+        source = HEADER + """def bump(mutable array[int[16], #dim=1] a, int step) -> int {
+  a[0] += step;
+  return a[0];
+}
+def size(readonly array[int[16], 3] a) -> int { return sizeof(a); }
+def sum(int a, int b) -> int { return a + b; }
+array[int[16], 3] data = {1, 2, 3};
+output int value;
+output int stored;
+qubit q;
+value = 10*data[0] + bump(data, size(data));
+stored = sum(data[0], bump(data, 2));
+if (stored==10 && data[0]==6) { x q; }
+"""
+        result = json.loads(cli(source, '--clifford-t', '--run', '--dump', '--json').stdout)
+        self.assertEqual(result['run']['outputs'], {'value': 14, 'stored': 10})
+        self.assertEqual(result['run']['statevector'][0]['basis'], '1')
+        self.assertEqual(json.loads(cli(result['qasm3'], '--run', '--json').stdout), result['run'])
+
+    def test_array_parameter_shape_and_mutability_are_checked(self):
+        cases = (
+            ('def f(readonly array[int, 2] a) { a[0]=1; } array[int, 2] a; f(a);', 'cannot write a readonly array'),
+            ('def f(mutable array[int, 2] a) {} const array[int, 2] a={0,1}; f(a);', 'requires a writable array'),
+            ('def f(readonly array[int, 2] a) {} array[float, 2] a; f(a);', 'element type'),
+            ('def f(readonly array[int, 2] a) {} array[int, 3] a; f(a);', 'shape does not match'),
+            ('def f(readonly array[int, #dim=2] a) {} array[int, 3] a; f(a);', 'rank does not match'),
+            ('def f(mutable array[int, 2] a, mutable array[int, 2] b) {} array[int, 2] a; f(a,a);', 'overlapping mutable'),
+        )
+        for body, error in cases:
+            with self.subTest(body=body):
+                self.assertIn(error, cli(HEADER + body, '--dump', check=False).stderr)
+
     def test_local_cliffords_and_swap_cannot_generate_cx(self):
         reply = cli(HEADER + 'qubit q; h q;', '--clifford-t-ext=[h,s,swap]', '--dump', check=False)
         self.assertEqual(reply.returncode, 2)
