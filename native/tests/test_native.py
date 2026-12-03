@@ -207,6 +207,36 @@ if (wide == 512 && precedence == -4 && mod(13, 5) == 3) {
         bad = cli(HEADER + 'qubit[0b102] q;', check=False)
         self.assertIn('invalid digit in base 2', bad.stderr)
 
+    def test_multidimensional_arrays_keep_copies_and_measurement_paths_independent(self):
+        source = HEADER + """array[int[8],2,2] data = {{1,2},{3,4}};
+array[int[8],2,2] copied;
+qubit[2] q; bit b;
+h q[0]; b = measure q[0]; reset q[0];
+copied = data;
+data[int(b),0] += 5;
+data[0,1][0] = true;
+if (sizeof(data,1) == 2 && copied[0,0] == 1 && data[-1,0] == 8 && data[0,1][0]) {
+    t q[1];
+}"""
+        report = json.loads(cli(source, '--clifford-t', '--cost', '--run', '--dump', '--json').stdout)
+        self.assertEqual(report['t-count'], {'lower': 0, 'upper': 1})
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
+        self.assertEqual([row['basis'] for row in report['run']['statevector']], ['00'])
+        self.assertIn('data[0,1][0] = true;', report['qasm3'])
+
+    def test_constant_array_lookup_specializes_a_measurement_selected_angle(self):
+        source = HEADER + """const array[float[64],2] rotations = {0.0, pi/4};
+qubit[2] q; bit b;
+h q[0]; b = measure q[0];
+p(rotations[int(b)]) q[1];
+"""
+        report = json.loads(cli(source, '--clifford-t', '--dump', '--cost', '--json').stdout)
+        self.assertIn('if (b) {', report['qasm3'])
+        self.assertIn('t q[1];', report['qasm3'])
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
+        invalid = cli(HEADER + 'array[int[8],2,2] bad = {{1, 2}, {3}};', check=False)
+        self.assertIn('does not match its shape', invalid.stderr)
+
     def test_counted_loops_keep_feedback_and_specialize_only_quantum_operations(self):
         source = HEADER + """qubit[3] q; bit[3] m;
 for int i in [2:-1:0] { p((i+1)*pi/4) q[i]; m[i] = measure q[i]; }

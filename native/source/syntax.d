@@ -120,7 +120,7 @@ private struct Lexer {
 
 enum Type { bit, bool_, int_, uint_, float_, angle, qubit, duration, stretch }
 enum Direction { local, input, output }
-enum ExprKind { name, integer, decimal, boolean, unary, binary, cast_, index, call, bits, range, set, timing, durationOf }
+enum ExprKind { name, integer, decimal, boolean, unary, binary, cast_, index, call, bits, range, set, timing, durationOf, aggregate, subscripts }
 class Expr {
     ExprKind kind;
     Span span;
@@ -177,6 +177,7 @@ class Statement {
     Direction direction;
     Expr size, value, first, step, last;
     Expr[] loopValues;
+    Expr[] dimensions;
     bool constant, needsBraces;
     Reference target;
     Reference[] wires;
@@ -294,23 +295,51 @@ private struct Parser {
             }
             require("}");
         } else {
-            auto first = next.text == ":" ? null : expression();
-            if (accept(":")) {
-                auto second = next.text == ":" || next.text == "]" ? null : expression();
-                result = new Expr(ExprKind.range, span, "");
-                if (accept(":"))
-                    result.arguments = [first, second, next.text == "]" ? null : expression()];
-                else result.arguments = [first, null, second];
-            } else result = first;
+            result = subscript();
+            if (accept(",")) {
+                auto first = result;
+                result = new Expr(ExprKind.subscripts, span, "");
+                result.arguments = [first];
+                while (next.text != "]") {
+                    result.arguments ~= subscript();
+                    if (!accept(",")) break;
+                }
+            }
         }
         require("]");
         result.span.end = previous.span.end - 1;
         return result;
     }
 
+    Expr subscript() {
+        auto span = next.span;
+        auto first = next.text == ":" ? null : expression();
+        if (!accept(":")) return first;
+        auto second = next.text == ":" || next.text == "]" || next.text == "," ? null : expression();
+        auto result = new Expr(ExprKind.range, span, "");
+        if (accept(":"))
+            result.arguments = [first, second, next.text == "]" || next.text == "," ? null : expression()];
+        else result.arguments = [first, null, second];
+        result.span.end = previous.span.end;
+        return result;
+    }
+
+    Expr subscripts() {
+        auto first = selection();
+        if (first is null || next.text != "[") return first;
+        auto result = new Expr(ExprKind.subscripts, first.span, "");
+        result.arguments = first.kind == ExprKind.subscripts ? first.arguments : [first];
+        while (next.text == "[") {
+            auto next_ = selection();
+            result.arguments ~= next_.kind == ExprKind.subscripts ? next_.arguments : [next_];
+        }
+        result.span.end = previous.span.end;
+        return result;
+    }
+
     Reference reference() {
         auto name = identifier();
-        auto index = selection();
+        auto index = subscripts();
         auto span = name.span;
         span.end = previous.span.end;
         return Reference(span, name.text, index);
@@ -473,7 +502,7 @@ private struct Parser {
             result.name = identifier().text;
             result.size = width();
             if (result.size is null) throw new Diagnostic(span, "register declaration requires a width");
-        } else if (next.text == "const" || next.text == "input" || next.text == "output" ||
+        } else if (next.text == "const" || next.text == "input" || next.text == "output" || next.text == "array" ||
                    readType(next.text, type)) {
             result = new Statement(Op.declare, span);
             result.constant = accept("const");
@@ -481,10 +510,19 @@ private struct Parser {
                 if (accept("input")) result.direction = Direction.input;
                 else if (accept("output")) result.direction = Direction.output;
             }
+            auto array = accept("array");
+            if (array) require("[");
             auto keyword = identifier();
             if (!readType(keyword.text, result.type))
                 throw new Diagnostic(keyword.span, "expected a scalar or register type");
             result.size = width();
+            if (array) {
+                do {
+                    require(",");
+                    result.dimensions ~= expression();
+                } while (next.text == ",");
+                require("]");
+            }
             auto name = identifier();
             result.name = name.text;
             if (accept("=")) {
@@ -590,6 +628,13 @@ private struct Parser {
         if (token.text == "(") {
             left = expression();
             require(")");
+        } else if (token.text == "{") {
+            left = new Expr(ExprKind.aggregate, token.span, "");
+            if (next.text != "}") {
+                do left.arguments ~= expression();
+                while (accept(",") && next.text != "}");
+            }
+            require("}");
         } else if (token.text == "!" || token.text == "-" || token.text == "~") {
             left = new Expr(ExprKind.unary, token.span, token.text, expression(11));
         } else if (token.kind == Kind.quoted) {
@@ -622,7 +667,7 @@ private struct Parser {
                 left.arguments = arguments();
             } else {
                 left = new Expr(ExprKind.name, token.span, token.text);
-                auto index = selection();
+                auto index = subscripts();
                 if (index !is null) left = new Expr(ExprKind.index, token.span, token.text, left, index);
             }
         } else {

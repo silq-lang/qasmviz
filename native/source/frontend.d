@@ -112,6 +112,16 @@ private class Binding {
     Number* value;
     double numeric;
     Wire[] wireView;
+    size_t[] dimensions;
+    size_t cells;
+    ArrayValue data;
+}
+
+private class ArrayValue {
+    Number*[] elements;
+    bool needsCopy;
+
+    this(Number*[] elements) { this.elements = elements; }
 }
 
 private class Shot {
@@ -122,6 +132,7 @@ private class Shot {
     Clock clock;
     Flow flow;
     Number*[Binding] values;
+    ArrayValue[Binding] arrays;
     BigInt[Binding] knownBits;
     ulong[string] counts;
 
@@ -133,6 +144,8 @@ private class Shot {
         result.weight = weight;
         result.retryCosts = retryCosts.dup;
         result.values = values.dup;
+        foreach (data; arrays) data.needsCopy = true;
+        result.arrays = arrays.dup;
         result.knownBits = knownBits.dup;
         result.clock = clock.copy();
         result.counts = counts.dup;
@@ -430,12 +443,14 @@ private class Frontend {
             reads[expression] = binding;
             if (binding.type == Type.qubit)
                 throw new Diagnostic(expression.span, "a quantum wire cannot be read as a classical expression");
-            if (runtime !is null && binding.value is null && !isFinite(binding.numeric) && !canFind(*runtime, binding)) *runtime ~= binding;
+            if (runtime !is null && binding.value is null && binding.data is null &&
+                !isFinite(binding.numeric) && !canFind(*runtime, binding)) *runtime ~= binding;
         }
         if (expression.kind == ExprKind.cast_ && (expression.castType == Type.qubit ||
             expression.castType == Type.duration || expression.castType == Type.stretch))
             throw new Diagnostic(expression.span, "invalid classical cast to " ~ typeName(expression.castType));
-        foreach (arg; expression.arguments) checkExpr(arg, runtime);
+        foreach (i, arg; expression.arguments)
+            checkExpr(arg, expression.kind == ExprKind.call && expression.text == "sizeof" && i == 0 ? null : runtime);
         checkExpr(expression.left, runtime);
         checkExpr(expression.right, runtime);
         checkExpr(expression.castWidth, runtime);
@@ -489,10 +504,14 @@ private class Frontend {
                 if (e.text == "tau" || e.text == "τ") return new Number(Rational(2), true, true);
                 return null;
             case ExprKind.index:
-                auto at = known(e.right, shot);
-                if (at is null || at.inPi || at.fractional || !at.value.isInteger()) return null;
                 auto binding = shot is null ? lookup(e.text) : reads.get(e.left, null);
                 if (binding is null) return null;
+                if (binding.dimensions.length) {
+                    auto element = readElement(e, binding, shot);
+                    return element !is null && !isFinite(element.floating) ? element : null;
+                }
+                auto at = known(e.right, shot);
+                if (at is null || at.inPi || at.timing || at.fractional || !at.value.isInteger()) return null;
                 auto width = binding.array ? binding.size : binding.valueWidth;
                 if (!width || width > 4096) return null;
                 auto value = at.value.numerator;
@@ -506,8 +525,9 @@ private class Frontend {
                 } else whole = known(e.left, shot);
                 if (whole is null) return null;
                 return new Number(Rational(((whole.value.numerator >> value.toLong()) & 1) == 1));
-            case ExprKind.call: return bitBuiltin(e, shot);
-            case ExprKind.range, ExprKind.set, ExprKind.durationOf:
+            case ExprKind.call:
+                return e.text == "sizeof" ? arraySize(e, shot) : bitBuiltin(e, shot);
+            case ExprKind.range, ExprKind.set, ExprKind.durationOf, ExprKind.aggregate, ExprKind.subscripts:
                 return null;
             case ExprKind.unary:
                 auto a = known(e.left, shot);
@@ -738,6 +758,11 @@ private class Frontend {
                 return double.nan;
             case ExprKind.unary:
                 return expression.text == "-" ? -numericValue(expression.left, shot) : double.nan;
+            case ExprKind.index:
+                auto array = shot is null ? lookup(expression.text) : reads.get(expression.left, null);
+                if (array is null || !array.dimensions.length) return double.nan;
+                auto value = readElement(expression, array, shot);
+                return value is null ? double.nan : value.floating;
             case ExprKind.cast_:
                 if (expression.castType != Type.float_) return double.nan;
                 auto numerical = numericValue(expression.left, shot);
@@ -807,6 +832,73 @@ private class Frontend {
 
     static bool slice(Expr expr) {
         return expr !is null && (expr.kind == ExprKind.set || expr.kind == ExprKind.range);
+    }
+
+    static Expr[] axes(Expr subscript) {
+        if (subscript is null) return [];
+        return subscript.kind == ExprKind.subscripts ? subscript.arguments : [subscript];
+    }
+
+    size_t arrayIndex(Expr expression, size_t width, Shot shot) {
+        auto value = known(expression, shot);
+        if (value is null) throw new AnalysisUnavailable();
+        if (value.inPi || value.timing || value.fractional || !value.value.isInteger())
+            throw new Diagnostic(expression.span, "array index must be an integer");
+        auto index = value.value.numerator;
+        if (index < 0) index += width;
+        if (index < 0 || index >= width) throw new Diagnostic(expression.span, "array index out of range");
+        return cast(size_t) index.toLong();
+    }
+
+    size_t elementAddress(Expr[] subscripts, Binding array, Shot shot) {
+        if (subscripts.length < array.dimensions.length) throw new AnalysisUnavailable();
+        size_t offset;
+        foreach (i, size; array.dimensions) {
+            if (slice(subscripts[i]))
+                throw new Diagnostic(subscripts[i].span, "a scalar array element requires integer indices");
+            offset = offset * size + arrayIndex(subscripts[i], size, shot);
+        }
+        return offset;
+    }
+
+    ArrayValue arrayData(Binding array, Shot shot) {
+        return array.immutableValue ? array.data : shot is null ? null : shot.arrays.get(array, null);
+    }
+
+    Number* readElement(Expr expression, Binding array, Shot shot) {
+        auto subscripts = axes(expression.right);
+        auto rank = array.dimensions.length;
+        if (subscripts.length < rank || subscripts.length > rank + 1)
+            throw new Diagnostic(expression.span, "array index rank does not match its dimensions");
+        try {
+            auto offset = elementAddress(subscripts, array, shot);
+            auto data = arrayData(array, shot);
+            if (data is null) return null;
+            auto number = data.elements[offset];
+            if (subscripts.length == rank || number is null) return number;
+            if (!integerType(array.type) || !array.valueWidth)
+                throw new Diagnostic(expression.span, "bit indexing requires a sized integer array element");
+            auto bit = arrayIndex(subscripts[$-1], array.valueWidth, shot);
+            return new Number(Rational(((number.value.numerator >> bit) & 1) == 1));
+        } catch (AnalysisUnavailable) {
+            return null;
+        }
+    }
+
+    Number* arraySize(Expr expression, Shot shot) {
+        if (!expression.arguments.length || expression.arguments.length > 2 ||
+            expression.arguments[0].kind != ExprKind.name)
+            throw new Diagnostic(expression.span, "sizeof needs an array name and an optional dimension");
+        auto name = expression.arguments[0];
+        auto array = shot is null ? lookup(name.text) : reads.get(name, null);
+        if (array is null || !array.dimensions.length)
+            throw new Diagnostic(expression.span, "sizeof needs a classical array");
+        size_t axis;
+        if (expression.arguments.length == 2) {
+            try { axis = arrayIndex(expression.arguments[1], array.dimensions.length, shot); }
+            catch (AnalysisUnavailable) { return null; }
+        }
+        return new Number(Rational(cast(long)array.dimensions[axis]));
     }
 
     Wire boundWire(Binding binding, size_t offset) {
@@ -925,7 +1017,7 @@ private class Frontend {
             case ExprKind.binary:
                 return ["+", "-", "*", "/", "%", "**", "&", "|", "^", "<<", ">>"].canFind(value.text) &&
                     integerExpression(value.left) && integerExpression(value.right);
-            case ExprKind.call: return value.text == "popcount";
+            case ExprKind.call: return value.text == "popcount" || value.text == "sizeof";
             default: return false;
         }
     }
@@ -988,7 +1080,13 @@ private class Frontend {
                         throw new Diagnostic(stmt.span, "assignment requires a mutable classical variable");
                     checkExpr(stmt.target.index);
                     checkExpr(stmt.value);
-                    if (stmt.target.index !is null && known(stmt.target.index) !is null) index(stmt.target, target);
+                    if (target.dimensions.length) {
+                        if (stmt.target.index is null) {
+                            if (stmt.name != "=") throw new Diagnostic(stmt.span, "whole-array assignment requires '='");
+                            validateArrayValue(stmt.value, target);
+                        } else validateArrayAddress(stmt.target, target);
+                    } else if (stmt.target.index !is null && known(stmt.target.index) !is null)
+                        index(stmt.target, target);
                     result.dynamic = true;
                     break;
                 case Op.measure:
@@ -1169,6 +1267,10 @@ private class Frontend {
             else binding.valueWidth = cast(size_t) size;
             if (stmt.type == Type.bool_) throw new Diagnostic(stmt.size.span, "bool does not have a width");
         }
+        if (stmt.dimensions.length) {
+            declareArray(stmt, binding);
+            return;
+        }
         if (stmt.type == Type.qubit) {
             if (scopes.length != 1 || stmt.constant || stmt.value !is null || stmt.wires.length)
                 throw new Diagnostic(stmt.span, "qubits require uninitialized global declarations");
@@ -1248,6 +1350,112 @@ private class Frontend {
         auto width = stmt.size is null ? "" : "[" ~ program.source[stmt.size.span.begin .. stmt.size.span.end] ~ "]";
         auto value = source.source[stmt.value.span.begin .. stmt.value.span.end];
         edits ~= Edit(stmt.span, "const " ~ typeName(stmt.type) ~ width ~ " " ~ stmt.name ~ " = " ~ value ~ ";");
+    }
+
+    void validateArrayAddress(Reference target, Binding array) {
+        auto subscripts = axes(target.index);
+        auto rank = array.dimensions.length;
+        if (subscripts.length != rank && (subscripts.length != rank + 1 ||
+             !integerType(array.type) || !array.valueWidth))
+            throw new Diagnostic(target.span, "assignment requires an array element or a sized integer element bit");
+        try {
+            elementAddress(subscripts, array, null);
+            if (subscripts.length > rank) arrayIndex(subscripts[$-1], array.valueWidth, null);
+        } catch (AnalysisUnavailable) {}
+    }
+
+    void declareArray(Statement stmt, Binding binding) {
+        if (scopes.length != 1 || stmt.direction != Direction.local)
+            throw new Diagnostic(stmt.span, "array storage requires a global declaration");
+        if (stmt.dimensions.length > 7 || stmt.type == Type.bit || stmt.type == Type.qubit || stmt.type == Type.stretch)
+            throw new Diagnostic(stmt.span, "invalid array element type or rank");
+        if (stmt.wires.length) throw new Diagnostic(stmt.span, "an array cannot be initialized by measurement");
+        binding.cells = 1;
+        foreach (extent; stmt.dimensions) {
+            checkExpr(extent);
+            auto size = integer(extent, "array dimensions must be constant integers");
+            if (size < 0 || size > 1_000_000 || binding.cells * size > 1_000_000)
+                throw new Diagnostic(extent.span, "array storage exceeds one million elements");
+            binding.cells *= cast(size_t) size;
+            binding.dimensions ~= cast(size_t) size;
+        }
+        binding.readySlot = readySlots;
+        readySlots += binding.cells;
+        if (stmt.value !is null) {
+            checkExpr(stmt.value);
+            validateArrayValue(stmt.value, binding);
+            if (stmt.constant) {
+                try { binding.data = copyArray(stmt.value, binding, null); }
+                catch (AnalysisUnavailable) {
+                    throw new Diagnostic(stmt.span, "const array requires constant initializers");
+                }
+            }
+        } else if (stmt.constant) throw new Diagnostic(stmt.span, "const array requires an initializer");
+        scopes[$-1][stmt.name] = binding;
+        destinations[stmt] = binding;
+    }
+
+    static void walkArray(Expr expression, size_t[] shape, scope void delegate(Expr) element) {
+        if (!shape.length) {
+            if (expression.kind == ExprKind.aggregate)
+                throw new Diagnostic(expression.span, "array initializer nesting does not match its shape");
+            element(expression);
+            return;
+        }
+        if (expression.kind != ExprKind.aggregate || expression.arguments.length != shape[0])
+            throw new Diagnostic(expression.span, "array initializer does not match its shape");
+        foreach (item; expression.arguments) walkArray(item, shape[1 .. $], element);
+    }
+
+    void validateArrayValue(Expr expression, Binding target) {
+        if (expression.kind == ExprKind.name) {
+            auto source = reads.get(expression, null);
+            if (source is null || source.dimensions != target.dimensions ||
+                source.type != target.type || source.valueWidth != target.valueWidth)
+                throw new Diagnostic(expression.span, "array value must have the same shape and element type");
+        } else walkArray(expression, target.dimensions, (item) {});
+    }
+
+    Number* arrayElement(Expr expression, Binding type, Shot shot) {
+        auto value = known(expression, shot);
+        if (type.type == Type.duration) {
+            if (value is null || !value.timing) throw new AnalysisUnavailable();
+            return value;
+        }
+        if (type.type == Type.float_ || type.type == Type.angle) {
+            if (value !is null && !value.timing && (type.valueWidth == 0 || type.valueWidth == 64))
+                return new Number(value.value, value.inPi, true);
+            auto numeric = numericValue(expression, shot);
+            if (!isFinite(numeric)) throw new AnalysisUnavailable();
+            if (type.valueWidth == 32) numeric = cast(float) numeric;
+            return new Number(Rational(0), false, true, false, 0, numeric);
+        }
+        return stored(type, value);
+    }
+
+    ArrayValue copyArray(Expr expression, Binding target, Shot shot) {
+        if (expression.kind == ExprKind.name) {
+            auto source = reads[expression];
+            auto value = arrayData(source, shot);
+            if (value is null) throw new AnalysisUnavailable();
+            value.needsCopy = true;
+            if (shot !is null && shot.exact !is null) {
+                if (target.cells > 4096) throw new AnalysisUnavailable();
+                foreach (i; 0 .. target.cells)
+                    shot.clock.copyBits([source.readySlot + i], [target.readySlot + i]);
+            }
+            return value;
+        }
+        if (shot !is null && shot.exact !is null && target.cells > 4096) throw new AnalysisUnavailable();
+        auto elements = appender!(Number*[])();
+        elements.reserve(target.cells);
+        walkArray(expression, target.dimensions, (item) {
+            auto index = elements.data.length;
+            elements.put(arrayElement(item, target, shot));
+            if (shot !is null && shot.exact !is null)
+                shot.clock.copyBits(guardBits(item, shot), [target.readySlot + index]);
+        });
+        return new ArrayValue(elements.data);
     }
 
     bool recognizedGate(string name) {
@@ -1511,12 +1719,24 @@ private class Frontend {
     size_t[] guardBits(Expr expression, Shot shot) {
         size_t[] result;
         if (expression is null) return result;
+        if (expression.kind == ExprKind.call && expression.text == "sizeof") return [];
         if (expression.kind == ExprKind.name || expression.kind == ExprKind.index) {
             auto binding = reads.get(expression.kind == ExprKind.name ? expression : expression.left, null);
-            if (binding is null || binding.immutableValue) return [];
+            if (binding is null) return [];
+            if (expression.kind == ExprKind.index) result ~= guardBits(expression.right, shot);
+            if (binding.immutableValue) return result;
+            if (binding.dimensions.length) {
+                if (expression.kind == ExprKind.index) {
+                    auto offset = elementAddress(axes(expression.right), binding, shot);
+                    return result ~ [binding.readySlot + offset];
+                }
+                if (binding.cells > 4096) throw new AnalysisUnavailable();
+                foreach (i; 0 .. binding.cells) result ~= binding.readySlot + i;
+                return result;
+            }
             if (expression.kind == ExprKind.index && binding.type == Type.bit) {
-                return [binding.readySlot + offsetOf(Reference(expression.span, expression.text, expression.right),
-                                                  binding, shot)];
+                return result ~ [binding.readySlot + offsetOf(
+                    Reference(expression.span, expression.text, expression.right), binding, shot)];
             }
             if (binding.size > 4096) throw new AnalysisUnavailable();
             foreach (i; 0 .. binding.size) result ~= binding.readySlot + i;
@@ -1906,6 +2126,7 @@ private class Frontend {
                         }
                         auto binding = destinations[stmt];
                         shot.values.remove(binding);
+                        shot.arrays.remove(binding);
                         shot.knownBits.remove(binding);
                         if (stmt.value !is null) store(stmt, shot);
                         else if (shot.simulation !is null && stmt.type == Type.bit) {
@@ -2078,6 +2299,10 @@ private class Frontend {
 
     void store(Statement stmt, Shot shot) {
         auto target = destinations[stmt];
+        if (target.dimensions.length) {
+            storeArray(stmt, target, shot);
+            return;
+        }
         auto value = known(stmt.value, shot);
         if (target.type == Type.duration || target.type == Type.stretch) {
             if (stmt.op == Op.assign && stmt.name != "=") {
@@ -2116,6 +2341,48 @@ private class Frontend {
         } else {
             shot.values[target] = stored(target, value);
             if (target.type == Type.bit) shot.knownBits[target] = (BigInt(1) << target.size) - 1;
+        }
+    }
+
+    void storeArray(Statement stmt, Binding array, Shot shot) {
+        if (stmt.target.index is null) {
+            shot.arrays[array] = copyArray(stmt.value, array, shot);
+            return;
+        }
+        auto subscripts = axes(stmt.target.index);
+        auto offset = elementAddress(subscripts, array, shot);
+        auto current = arrayData(array, shot);
+        if (shot.exact !is null && array.cells > 4096) throw new AnalysisUnavailable();
+        auto old = current is null ? null : current.elements[offset];
+        Number* next;
+        if (subscripts.length > array.dimensions.length) {
+            auto at = arrayIndex(subscripts[$-1], array.valueWidth, shot);
+            auto bit = known(stmt.value, shot);
+            if (old is null || bit is null || bit.inPi || bit.timing || !bit.value.isInteger() ||
+                (bit.value.numerator != 0 && bit.value.numerator != 1) || stmt.name != "=")
+                throw new AnalysisUnavailable();
+            auto mask = BigInt(1) << at;
+            auto raw = bit.value.isZero() ? old.value.numerator & ~mask : old.value.numerator | mask;
+            if (array.type == Type.int_) raw = signedPattern(raw, array.valueWidth);
+            next = stored(array, new Number(Rational(raw, BigInt(1))));
+        } else {
+            next = arrayElement(stmt.value, array, shot);
+            if (stmt.name != "=") {
+                if (old is null || isFinite(old.floating) || isFinite(next.floating)) throw new AnalysisUnavailable();
+                next = binary(stmt.span, stmt.name[0 .. $-1], old, next);
+                if (array.type != Type.float_ && array.type != Type.angle && array.type != Type.duration)
+                    next = stored(array, next);
+                if (next is null) throw new AnalysisUnavailable();
+            }
+        }
+
+        if (current is null) current = new ArrayValue(new Number*[](array.cells));
+        else if (current.needsCopy) current = new ArrayValue(current.elements.dup);
+        current.elements[offset] = next;
+        shot.arrays[array] = current;
+        if (shot.exact !is null) {
+            auto dependencies = guardBits(stmt.value, shot) ~ guardBits(stmt.target.index, shot);
+            shot.clock.copyBits(dependencies, [array.readySlot + offset]);
         }
     }
 

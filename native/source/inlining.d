@@ -150,10 +150,11 @@ private class Expander {
                 return format!"(%s %s %s)"(left, expression.text, right);
             case ExprKind.cast_:
                 return typeText(expression.castType, expression.castWidth, names) ~ "(" ~ expr(expression.left, names) ~ ")";
-            case ExprKind.set:
+            case ExprKind.set, ExprKind.aggregate, ExprKind.subscripts:
                 string[] set;
                 foreach (item; expression.arguments) set ~= expr(item, names);
-                return "{" ~ set.join(", ") ~ "}";
+                auto list = set.join(", ");
+                return expression.kind == ExprKind.subscripts ? list : "{" ~ list ~ "}";
             case ExprKind.range:
                 auto items = expression.arguments;
                 auto step = items[1] is null ? "" : expr(items[1], names) ~ ":";
@@ -215,8 +216,13 @@ private class Expander {
                     auto binding = top ? stmt.name : fresh();
                     auto qualifier = stmt.direction == Direction.input ? "input " :
                                      stmt.direction == Direction.output ? "output " : stmt.constant ? "const " : "";
-                    auto declaration = qualifier ~
-                        typeText(stmt.type, stmt.size, names) ~ " " ~ binding;
+                    auto type = typeText(stmt.type, stmt.size, names);
+                    if (stmt.dimensions.length) {
+                        string[] shape;
+                        foreach (dimension; stmt.dimensions) shape ~= expr(dimension, names);
+                        type = "array[" ~ type ~ ", " ~ shape.join(", ") ~ "]";
+                    }
+                    auto declaration = qualifier ~ type ~ " " ~ binding;
                     if (stmt.value !is null) declaration ~= " = " ~ value(stmt.value, names);
                     if (stmt.wires.length) declaration ~= " = measure " ~ refText(stmt.wires[0], names);
                     line(declaration ~ ";");
