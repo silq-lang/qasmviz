@@ -167,7 +167,7 @@ private struct ExternalArray {
 }
 
 private struct CalibrationSignature {
-    Statement definition;
+    Binding result;
     ExternalParameter[] parameters;
     Number*[] constants;
     size_t[] addresses;
@@ -2118,7 +2118,7 @@ private class Frontend {
 
     void registerCalibration(Statement stmt) {
         if (scopes.length != 1) throw new Diagnostic(stmt.span, "calibration definitions require global scope");
-        auto calibration = CalibrationSignature(stmt);
+        CalibrationSignature calibration;
         bool[string] declared;
         foreach (parameter; stmt.calibrationParameters) {
             if (parameter.pattern !is null) {
@@ -2151,7 +2151,7 @@ private class Frontend {
                 calibration.addresses ~= size_t.max;
             }
         }
-        if (stmt.returnsValue) scalarType(stmt.type, stmt.size, stmt.span);
+        if (stmt.returnsValue) calibration.result = scalarType(stmt.type, stmt.size, stmt.span);
         calibrated[stmt.name] ~= calibration;
         if (stmt.name == "measure" && stmt.returnsValue && stmt.wires.length == 1 &&
             !stmt.calibrationParameters.length) {
@@ -2161,28 +2161,43 @@ private class Frontend {
         }
     }
 
-    bool hasCalibration(string name, Expr[] arguments, Reference[] wires, bool returnsValue) {
-        bool matches(CalibrationSignature calibration) {
-            if (calibration.definition.returnsValue != returnsValue ||
+    CalibrationSignature*[] matchingCalibrations(string name, Expr[] arguments, Reference[] wires, bool returnsValue,
+                                                  bool preferSpecific = false) {
+        auto candidates = calibrated.get(name, []);
+        if (!candidates.length) return [];
+        Number*[] values;
+        foreach (arg; arguments) values ~= known(arg);
+        size_t[] physical;
+        foreach (wire; wires)
+            physical ~= wire.name.isPhysical ? cast(size_t)integerLiteral(wire.name[1 .. $], wire.span).toLong() : size_t.max;
+
+        bool samePattern(Number* pattern, Number* value) {
+            harmonizeDurations(pattern, value);
+            return pattern.timing == value.timing && pattern.complexValue == value.complexValue &&
+                (!pattern.complexValue || pattern.imaginary == value.imaginary) &&
+                (sameClassicalValue(pattern, value) || pattern.zero && value.zero);
+        }
+
+        bool matches(ref CalibrationSignature calibration, out bool settled) {
+            settled = true;
+            if ((calibration.result !is null) != returnsValue ||
                 calibration.parameters.length != arguments.length || calibration.addresses.length != wires.length) return false;
-            foreach (i, wire; wires) {
+            foreach (i, actual; physical) {
                 auto address = calibration.addresses[i];
-                if (address != size_t.max && wire.name.isPhysical && integerLiteral(wire.name[1 .. $], wire.span) != address)
-                    return false;
+                if (address == size_t.max) continue;
+                if (actual == size_t.max) settled = false;
+                else if (actual != address) return false;
             }
             foreach (i, argument; arguments) {
+                auto value = values[i];
                 if (auto pattern = calibration.constants[i]) {
-                    auto value = known(argument);
-                    if (value is null) continue;
-                    harmonizeDurations(pattern, value);
-                    if (pattern.timing != value.timing || pattern.complexValue != value.complexValue ||
-                        pattern.complexValue && pattern.imaginary != value.imaginary ||
-                        !sameClassicalValue(pattern, value) && !(pattern.zero && value.zero)) return false;
+                    if (value is null) settled = false;
+                    else if (!samePattern(pattern, value)) return false;
                 } else {
                     auto parameter = calibration.parameters[i];
                     try {
                         if (parameter.access != ArrayAccess.none) externArray(argument, parameter, null);
-                        else if (auto value = known(argument)) scalarValue(value, parameter.type);
+                        else if (value !is null) scalarValue(value, parameter.type);
                     } catch (Diagnostic) { return false; }
                     catch (AnalysisUnavailable) {
                         if (parameter.access == ArrayAccess.none) return false;
@@ -2191,15 +2206,50 @@ private class Frontend {
             }
             return true;
         }
-        return calibrated.get(name, []).canFind!matches;
+        bool moreSpecific(CalibrationSignature* child, CalibrationSignature* parent) {
+            bool tighter;
+            foreach (i, address; parent.addresses) {
+                auto narrowed = child.addresses[i];
+                if (address != size_t.max && narrowed != address) return false;
+                tighter |= address != narrowed;
+            }
+            foreach (i, pattern; parent.constants) {
+                auto narrowed = child.constants[i];
+                if (pattern !is null && (narrowed is null || !samePattern(pattern, narrowed))) return false;
+                tighter |= pattern is null && narrowed !is null;
+            }
+            return tighter;
+        }
+        CalibrationSignature*[] found, settled;
+        foreach (ref candidate; candidates) {
+            bool complete;
+            if (!matches(candidate, complete)) continue;
+            found ~= &candidate;
+            if (!preferSpecific) return found;
+            if (complete) settled ~= &candidate;
+        }
+        CalibrationSignature*[] selected;
+        foreach (candidate; found)
+            if (!settled.canFind!(other => other !is candidate && moreSpecific(other, candidate))) selected ~= candidate;
+        return selected;
     }
 
     void checkCalibrationResult(Statement stmt, ref Bound[string] counts) {
         auto call = stmt.quantumCall;
         foreach (operand; stmt.wires) operandWidth(operand, Type.qubit);
         foreach (argument; call.arguments) checkExpr(argument);
-        if (!hasCalibration(call.text, call.arguments, stmt.wires, true))
+        auto matches = matchingCalibrations(call.text, call.arguments, stmt.wires, true, true);
+        if (!matches.length)
             throw new Diagnostic(call.span, "undefined value-returning calibration " ~ call.text);
+        auto type = stmt.type;
+        if (stmt.op == Op.assign) {
+            auto target = destinations[stmt];
+            type = axes(stmt.target.index).length > target.dimensions.length && bitAddressable(target.type) ?
+                Type.bit : target.type;
+        }
+        foreach (match; matches)
+            if (type != match.result.type)
+                throw new Diagnostic(call.span, "assignment target must match its calibration return type");
         if (targeted || options.simulate)
             throw new Diagnostic(call.span, "calibration " ~ call.text ~ " requires its pulse backend");
         opaquePulses = result.dynamic = true;
@@ -4207,7 +4257,7 @@ private class Frontend {
         foreach (binding; parameters) if (!runtime.canFind(binding)) runtime ~= binding;
 
         if (pulseOnly) {
-            if (!hasCalibration(stmt.name, stmt.arguments, stmt.wires, false))
+            if (!matchingCalibrations(stmt.name, stmt.arguments, stmt.wires, false).length)
                 throw new Diagnostic(stmt.span, "no calibration matches " ~ stmt.name ~ " operands and parameters");
             if (targeted || options.simulate)
                 throw new Diagnostic(stmt.span, "gate " ~ stmt.name ~ " requires its pulse backend");

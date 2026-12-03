@@ -2498,6 +2498,25 @@ defcal capture(float duration_value) $1 -> complex[float[32]] { return acquire(d
         malformed = cli(HEADER + 'defcal pulse(angle) $0 {}', '--dump', check=False)
         self.assertIn('expected an identifier', malformed.stderr)
 
+    def test_calibration_result_type_uses_the_most_specific_matching_signature(self):
+        definitions = HEADER + """defcalgrammar "openpulse";
+defcal sample(angle theta) q -> bit { return capture_v1(q); }
+defcal sample(angle theta) $0 -> int[32] { return capture_v2(drive); }
+defcal sample(pi/2) $0 -> complex[float[32]] { return capture_v3(drive); }
+"""
+        source = definitions + """bit general = sample(pi/2) $7;
+int[32] selected = sample(pi/4) $0;
+complex[float[32]] iq = sample(pi/2) $0;
+int[32] flags; flags[3] = sample(pi/2) $7;
+"""
+        result = json.loads(cli(source, '--dump', '--cost', '--json').stdout)
+        self.assertEqual(result['qasm3'], source)
+        self.assertEqual(result['measurements'], {'lower': 4, 'upper': 4})
+        for invalid in ('bit general = sample(pi/4) $0;', 'int[32] wrong = sample(pi/2) $0;'):
+            failed = cli(definitions + invalid, '--dump', check=False)
+            self.assertEqual(failed.returncode, 2)
+            self.assertIn('must match its calibration return type', failed.stderr)
+
     def test_builtin_measure_preserves_calibrated_result_types_and_wire_addresses(self):
         calibrations = HEADER + """defcalgrammar "openpulse";
 defcal measure $3 -> complex[float[32]] { return capture_v2(drive); }
