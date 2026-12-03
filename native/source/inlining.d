@@ -8,18 +8,19 @@ import std.array : appender, join;
 import std.bigint : BigInt;
 import std.format : format;
 
-private bool needsExpansion(Statement[] statements) {
+private bool needsExpansion(Statement[] statements, bool legacyU) {
     foreach (stmt; statements) {
         if (stmt.op == Op.subroutine || stmt.op == Op.gateDef || stmt.modifiers.length ||
-            needsExpansion(stmt.body) || needsExpansion(stmt.alternative)) return true;
-        foreach (arm; stmt.cases) if (needsExpansion(arm.body)) return true;
+            (legacyU && stmt.op == Op.gate && stmt.name == "U") ||
+            needsExpansion(stmt.body, legacyU) || needsExpansion(stmt.alternative, legacyU)) return true;
+        foreach (arm; stmt.cases) if (needsExpansion(arm.body, legacyU)) return true;
     }
     return false;
 }
 
-Program expandDefinitions(Program program, size_t limit, size_t maxWidth) {
-    if (program.qasm2 || needsExpansion(program.statements))
-        return parse(new Expander(program, limit, maxWidth).run());
+Program expandDefinitions(Program program, size_t limit, size_t maxWidth, bool legacyU) {
+    if (program.qasm2 || needsExpansion(program.statements, legacyU))
+        return parse(new Expander(program, limit, maxWidth, legacyU).run());
     return program;
 }
 
@@ -65,6 +66,7 @@ private struct ReturnFrame {
 
 private class Expander {
     Program program;
+    bool legacyU;
     string prefix = "__qasmviz_";
     size_t nextName, limit, generated;
     size_t spareWidth, usedAncillas, ancillaInsert, remainingRegisters;
@@ -72,9 +74,10 @@ private class Expander {
     string[] callStack;
     typeof(appender!string()) source;
 
-    this(Program program, size_t limit, size_t maxWidth) {
+    this(Program program, size_t limit, size_t maxWidth, bool legacyU) {
         this.program = program;
         this.limit = limit;
+        this.legacyU = legacyU || program.qasm2;
         while (program.source.canFind(prefix)) prefix ~= "_";
         source = appender!string();
         if (maxWidth && !program.source.canFind('$')) setSpareWidth(maxWidth);
@@ -99,6 +102,7 @@ private class Expander {
 
     string run() {
         source.put(program.minorOne ? "OPENQASM 3.1;\n" : "OPENQASM 3.0;\n");
+        if (legacyU) line("include \"stdgates.inc\";");
         block(program.statements, null, ReturnFrame.init, true);
         auto result = source.data;
         if (!usedAncillas) return result;
@@ -201,8 +205,8 @@ private class Expander {
             spend(stmt.span);
             final switch (stmt.op) {
                 case Op.include:
-                    if (program.qasm2 && stmt.name == "\"qelib1.inc\"") line("include \"stdgates.inc\";");
-                    else line("include " ~ stmt.name ~ ";");
+                    if (!legacyU || (stmt.name != "\"qelib1.inc\"" && stmt.name != "\"stdgates.inc\""))
+                        line("include " ~ stmt.name ~ ";");
                     break;
                 case Op.subroutine, Op.gateDef:
                     if (!top || stmt.name in definitions || stmt.name in names)
@@ -558,6 +562,11 @@ private class Expander {
         if (definition !is null && definition.node.op == Op.extern_)
             throw new Diagnostic(stmt.span, "an extern cannot be used as a quantum gate");
         auto gateName = program.qasm2 && stmt.name == "cu1" ? "cp" : stmt.name;
+        if (gateName == "U" && legacyU) gateName = "u3";
+        if (program.qasm2 && gateName == "cu3") {
+            gateName = "cu";
+            arguments ~= "0";
+        }
         if (definition is null && (stmt.modifiers.length || controls.length > 1 || inverse)) {
             Signature spec;
             if (!signature(gateName, spec) || spec.wires != operands.length || spec.arguments != arguments.length)
@@ -601,7 +610,7 @@ private class Expander {
                 case "sxdg": name = "sx"; break;
                 case "u2":
                     args = ["-pi/2", negate(args[1]), negate(args[0])];
-                    name = "U";
+                    name = "u3";
                     break;
                 case "U", "u3", "cu3":
                     args = [negate(args[0]), negate(args[2]), negate(args[1])];
@@ -730,6 +739,7 @@ private class Expander {
                 if (name == "ry") writeGate("s", [], operands);
                 return;
             case "U", "u3", "u2":
+                if (name == "U") phaseWhenAll("(" ~ args[0] ~ ")/2", controls, span);
                 phaseWhenAll(args[$-1], controls ~ operands, span);
                 positiveControls("ry", name == "u2" ? ["pi/2"] : args[0 .. 1], operands, controls, span);
                 phaseWhenAll(args[$-2], controls ~ operands, span);

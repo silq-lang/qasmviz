@@ -263,6 +263,7 @@ struct Synthesis {
                 case "rx", "ry", "rz": controlledRotation(name, args[0], qs[0], qs[1]); break;
                 case "U", "u2", "u3":
                     auto theta = name == "u2" ? Angle(Rational(1) / Rational(2)) : args[0];
+                    if (name == "U") p(theta.half(), qs[0]);
                     controlledU(theta, args[$-2], args[$-1], qs[0], qs[1]);
                     break;
                 case "cx", "CX": ccx(qs[0], qs[1], qs[2]); break;
@@ -322,6 +323,7 @@ struct Synthesis {
                 p(lambda, qs[0]);
                 rotate("ry", theta, qs[0]);
                 p(phi, qs[0]);
+                if (name == "U") phase(theta.half());
                 break;
             case "cx", "CX": emit("cx", qs[0], qs[1]); break;
             case "cy":

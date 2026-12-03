@@ -144,7 +144,7 @@ private struct Rebase {
         if (angle == 0) return;
         switch (target.single) {
             case Single.u, Single.u3:
-                emit(target.single == Single.u ? "U" : "u3", [q], [0, 0, angle]);
+                emit("u3", [q], [0, 0, angle]);
                 phase(-angle / 2);
                 break;
             case Single.phxz: emit("phxz", [q], [0, 0, angle / pi]); break;
@@ -165,7 +165,7 @@ private struct Rebase {
         if (angle == 0) return;
         final switch (target.single) {
             case Single.u, Single.u3:
-                emit(target.single == Single.u ? "U" : "u3", [q], [angle, -pi/2, pi/2]);
+                emit("u3", [q], [angle, -pi/2, pi/2]);
                 break;
             case Single.rzRx: emit("rx", [q], [angle]); break;
             case Single.phxz: emit("phxz", [q], [0, angle / pi, 0]); break;
@@ -203,8 +203,7 @@ private struct Rebase {
 
     void one(Euler operation, Wire q) {
         if (target.single == Single.u || target.single == Single.u3) {
-            emit(target.single == Single.u ? "U" : "u3", [q],
-                 [operation.theta, operation.phi, operation.lambda]);
+            emit("u3", [q], [operation.theta, operation.phi, operation.lambda]);
             phase(operation.phase);
             return;
         }
@@ -227,7 +226,9 @@ private struct Rebase {
             case "rz": rz(args[0], q); return;
             case "rx": rx(args[0], q); return;
             case "ry": one(Euler(args[0], 0, 0, 0), q); return;
-            case "U", "u3": one(Euler(args[0], args[1], args[2], 0), q); return;
+            case "U", "u3":
+                one(Euler(args[0], args[1], args[2], name == "U" ? args[0] / 2 : 0), q);
+                return;
             case "u2": one(Euler(pi/2, args[0], args[1], 0), q); return;
             case "p", "u1": rz(args[0], q); phase(args[0] / 2); return;
             case "id":

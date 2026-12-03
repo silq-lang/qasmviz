@@ -102,6 +102,10 @@ Matrix unitary(string name, const(double)[] args = null) {
             auto phi = args[$-2], lambda = args[$-1];
             auto c = Complex64(cos(theta / 2), 0), s = Complex64(sin(theta / 2), 0);
             m.data[0 .. 4] = [c, -cis(lambda) * s, cis(phi) * s, cis(phi + lambda) * c];
+            if (name == "U") {
+                auto phase = cis(theta / 2);
+                foreach (ref value; m.data[0 .. 4]) value *= phase;
+            }
             return m;
         case "phasedx", "prx", "r":
             return unitary("rz", [args[1] * PI]) * unitary("rx", [args[0] * PI]) *

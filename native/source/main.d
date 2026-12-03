@@ -51,6 +51,7 @@ int main(string[] args) {
                         writeln("--clifford-t lowers supported operations to Clifford+T.");
                         writeln("--eps sets the error budget per approximated Rz rotation (default 1e-10).");
                         writeln("--input NAME=VALUE binds an OpenQASM input for simulation or specialization.");
+                        writeln("--legacy-u interprets OpenQASM 3 U with the OpenQASM 2 and Qiskit phase convention.");
                         writeln("Approximate synthesis: ", hasGridSynth ? "available" : "build with GRIDSYNTH=1");
                         writeln("FakeFez routing: ", hasFakeFez ? "available" : "build with FEZ=1");
                         return 0;
@@ -112,6 +113,7 @@ int main(string[] args) {
                     case "--no-cost": noCost = true; break;
                     case "--json": json = true; break;
                     case "--no-cancel-swaps": options.noCancelSwaps = true; break;
+                    case "--legacy-u": options.legacyU = true; break;
                     default: throw new Exception("unsupported option " ~ arg);
                 }
             } else paths ~= arg;

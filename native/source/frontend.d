@@ -167,7 +167,7 @@ private class Shot {
 }
 
 struct Options {
-    bool cliffordT, simulate, dump2, show, defaultShow, noCancelSwaps;
+    bool cliffordT, simulate, dump2, show, defaultShow, noCancelSwaps, legacyU;
     long folding = -1;
     CliffordBasis basis;
     NativeTarget hardware;
@@ -180,7 +180,8 @@ struct Options {
 }
 
 Result analyze(Program program, Options options) {
-    auto analysis = new Frontend(expandDefinitions(program, options.maxInlineStatements, options.maxWidth), options);
+    auto analysis = new Frontend(expandDefinitions(program, options.maxInlineStatements, options.maxWidth,
+                                                   options.legacyU), options);
     return analysis.run();
 }
 

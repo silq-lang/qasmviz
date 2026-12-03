@@ -77,7 +77,10 @@ final class Qasm2Writer {
                 case "h": gate("ch", wires, [], guard); break;
                 case "rx", "ry", "rz": gate("c" ~ name, wires, angles, guard); break;
                 case "swap": gate("cswap", wires, [], guard); break;
-                case "U", "u3": gate("cu3", wires, angles, guard); break;
+                case "U", "u3":
+                    gate("cu3", wires, angles, guard);
+                    if (name == "U") gate("u1", wires[0 .. 1], [angles[0] / 2], guard);
+                    break;
                 default: throw new Qasm2ExportError("unsupported controlled gate " ~ name);
             }
             if (open) gate("x", wires[0 .. 1], [], guard);
@@ -87,7 +90,10 @@ final class Qasm2Writer {
         switch (name) {
             case "gphase": phase(angles[0], guard); return;
             case "CX": name = "cx"; break;
-            case "U": name = "u3"; break;
+            case "U":
+                gate("u3", wires, angles, guard);
+                phase(angles[0] / 2, guard);
+                return;
             case "p": name = "u1"; break;
             case "cp": name = "cu1"; break;
             case "crx":

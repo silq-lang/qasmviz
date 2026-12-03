@@ -97,7 +97,7 @@ class OracleTests(unittest.TestCase):
         for circuit in circuits:
             with self.subTest(circuit=circuit):
                 source = header + circuit
-                out = subprocess.run([BINARY, '--clifford-t', '--dump'], input=source, text=True,
+                out = subprocess.run([BINARY, '--legacy-u', '--clifford-t', '--dump'], input=source, text=True,
                                      capture_output=True, check=True).stdout
                 np.testing.assert_allclose(Operator(parse(out)).data, Operator(parse(source)).data,
                                            atol=1e-12, rtol=0)
@@ -125,6 +125,40 @@ class OracleTests(unittest.TestCase):
                 # starts and ends in zero, regardless of the input state.
                 np.testing.assert_allclose(compiled[:16, :16], reference, atol=1e-12, rtol=0)
                 np.testing.assert_allclose(compiled[16:, :16], 0, atol=1e-12, rtol=0)
+
+    def test_openqasm3_u_phase_is_relative_when_controlled(self):
+        import json
+        from qiskit import QuantumCircuit, qasm2
+        from qiskit.quantum_info import Statevector
+
+        source = ('OPENQASM 3.0; include "stdgates.inc"; qubit[2] q; '
+                  'h q[0]; ctrl @ U(pi,0,pi) q[0],q[1];')
+        for convention in ([], ['--legacy-u']):
+            reference = QuantumCircuit(2)
+            reference.h(0)
+            if not convention:
+                reference.p(np.pi/2, 0)
+            reference.cx(0, 1)
+            for target in (['--clifford-t'], ['--cx-u'], ['--cz-rx']):
+                with self.subTest(convention=convention, target=target):
+                    result = subprocess.run([BINARY, *target, *convention, '--dump', '--dump2', '--run', '--json'],
+                                            input=source, text=True, capture_output=True, check=True)
+                    outputs = json.loads(result.stdout)
+                    matrix = Operator(reference).data
+                    np.testing.assert_allclose(Operator(parse(outputs['qasm3'])).data, matrix, rtol=0, atol=1e-12)
+                    np.testing.assert_allclose(Operator(qasm2.loads(outputs['qasm2'], strict=True)).data,
+                                               matrix, rtol=0, atol=1e-12)
+                    state = np.zeros(4, dtype=complex)
+                    for row in outputs['run']['statevector']:
+                        state[int(row['basis'][::-1], 2)] = complex(row['re'], row['im'])
+                    np.testing.assert_allclose(state, Statevector.from_instruction(reference).data, rtol=0, atol=1e-12)
+
+        v2 = 'OPENQASM 2.0; qreg q[1]; U(pi,0,pi) q[0];'
+        out = subprocess.run([BINARY, '--run', '--json'], input=v2, text=True,
+                             capture_output=True, check=True).stdout
+        [state] = json.loads(out)['statevector']
+        self.assertAlmostEqual(state['re'], 1)
+        self.assertAlmostEqual(state['im'], 0)
 
     def test_standard_controlled_gates_share_the_same_lowering_and_simulation(self):
         import json
@@ -163,7 +197,7 @@ class OracleTests(unittest.TestCase):
 
     def test_portable_and_superconducting_bases_preserve_unitaries(self):
         bases = {
-            'cx-u': {'cx', 'u'}, 'cx-sx': {'cx', 'rz', 'sx'},
+            'cx-u': {'cx', 'u3'}, 'cx-sx': {'cx', 'rz', 'sx'},
             'cz-sx': {'cz', 'rz', 'sx'}, 'ecr-sx': {'ecr', 'rz', 'sx'},
             'cx-rx': {'cx', 'rx', 'rz'}, 'cz-rx': {'cz', 'rx', 'rz'},
             'iswap-rx': {'iswap', 'rx', 'rz'}, 'rxx-rx': {'rxx', 'rx', 'rz'},
@@ -203,12 +237,12 @@ class OracleTests(unittest.TestCase):
             expected = Operator(parse(source)).data
             for target, names in bases.items():
                 with self.subTest(target=target, circuit=circuit):
-                    outcome = subprocess.run([BINARY, '--' + target, '--no-cancel-swaps', '--dump'], input=source,
+                    outcome = subprocess.run([BINARY, '--legacy-u', '--' + target, '--no-cancel-swaps', '--dump'], input=source,
                                              text=True, capture_output=True, check=True)
                     compiled = parse(outcome.stdout)
                     self.assertLessEqual(set(compiled.count_ops()), names)
                     np.testing.assert_allclose(Operator(compiled).data, expected, atol=1e-12, rtol=0)
-                    outcome = subprocess.run([BINARY, '--' + target, '--no-cancel-swaps', '--dump2'], input=source,
+                    outcome = subprocess.run([BINARY, '--legacy-u', '--' + target, '--no-cancel-swaps', '--dump2'], input=source,
                                              text=True, capture_output=True, check=True)
                     # OpenQASM 2 omits the circuit's overall phase.
                     self.assertTrue(Operator(qasm2.loads(outcome.stdout, strict=True)).equiv(Operator(expected)))
@@ -260,7 +294,7 @@ class OracleTests(unittest.TestCase):
         for gate in gates:
             with self.subTest(gate=gate):
                 source = 'OPENQASM 3.0; include "stdgates.inc"; qubit[3] q; ' + gate + ';'
-                outcome = subprocess.run([BINARY, '--clifford-t', '--no-cancel-swaps', '--dump'], input=source,
+                outcome = subprocess.run([BINARY, '--legacy-u', '--clifford-t', '--no-cancel-swaps', '--dump'], input=source,
                                          text=True, capture_output=True, check=True)
                 compiled = parse(outcome.stdout)
                 self.assertLessEqual(set(compiled.count_ops()), {'h', 's', 'sdg', 't', 'tdg', 'cx'})
