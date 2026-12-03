@@ -167,8 +167,9 @@ private class Expander {
                 block(expression.timingBody, names, ReturnFrame.init);
                 return "durationof({\n" ~ source.data ~ "})";
             case ExprKind.call:
-                if (expression.text in definitions)
-                    throw new Diagnostic(expression.span, "subroutine calls must be whole expressions, casts or negations");
+                if (auto definition = expression.text in definitions)
+                    if (definition.node.op != Op.extern_)
+                        throw new Diagnostic(expression.span, "subroutine calls must be whole expressions, casts or negations");
                 string[] args;
                 foreach (argument; expression.arguments) args ~= expr(argument, names);
                 return expression.text ~ "(" ~ args.join(", ") ~ ")";
@@ -208,6 +209,14 @@ private class Expander {
                         throw new Diagnostic(stmt.span, "definition must have a unique global name");
                     validateDefinition(stmt);
                     definitions[stmt.name] = Definition(stmt, names.dup);
+                    break;
+                case Op.extern_:
+                    if (!top || stmt.name in definitions || stmt.name in names)
+                        throw new Diagnostic(stmt.span, "extern requires a unique global name");
+                    definitions[stmt.name] = Definition(stmt, names.dup);
+                    goto case Op.grammar;
+                case Op.grammar, Op.cal, Op.defcal:
+                    line(program.source[stmt.span.begin .. stmt.span.end]);
                     break;
                 case Op.declare:
                     if (stmt.name in locals || top && stmt.name in definitions)
@@ -284,6 +293,12 @@ private class Expander {
                 case Op.gate: emitGate(stmt, names); break;
                 case Op.call:
                     auto definition = stmt.name in definitions;
+                    if (definition !is null && definition.node.op == Op.extern_) {
+                        string[] arguments;
+                        foreach (argument; stmt.arguments) arguments ~= value(argument, names);
+                        line(stmt.name ~ "(" ~ arguments.join(", ") ~ ");");
+                        break;
+                    }
                     if (definition is null || definition.node.op != Op.subroutine)
                         throw new Diagnostic(stmt.span, "unknown subroutine " ~ stmt.name);
                     expandSubroutine(stmt.span, *definition, stmt.arguments, names);
@@ -422,6 +437,7 @@ private class Expander {
     string value(Expr e, Name[string] names) {
         if (e.kind == ExprKind.call) {
             if (auto definition = e.text in definitions) {
+                if (definition.node.op == Op.extern_) return expr(e, names);
                 if (definition.node.op != Op.subroutine || !definition.node.returnsValue)
                     throw new Diagnostic(e.span, "expression requires a value-returning subroutine");
                 return expandSubroutine(e.span, *definition, e.arguments, names);
@@ -539,6 +555,8 @@ private class Expander {
         string[] arguments;
         foreach (arg; stmt.arguments) arguments ~= expr(arg, names);
         auto definition = stmt.name in definitions;
+        if (definition !is null && definition.node.op == Op.extern_)
+            throw new Diagnostic(stmt.span, "an extern cannot be used as a quantum gate");
         auto gateName = program.qasm2 && stmt.name == "cu1" ? "cp" : stmt.name;
         if (definition is null && (stmt.modifiers.length || controls.length > 1 || inverse)) {
             Signature spec;

@@ -39,6 +39,32 @@ private struct Lexer {
 
     Span location() const { return Span(cursor, cursor, line, column); }
 
+    size_t calibrationEnd(Span start) {
+        size_t depth = 1;
+        while (cursor < source.length) {
+            auto c = peek;
+            advance();
+            if (c == '"' || c == '\'') {
+                while (cursor < source.length) {
+                    auto quoted = peek;
+                    advance();
+                    if (quoted == c) break;
+                    if (quoted == '\\' && cursor < source.length) advance();
+                }
+            } else if (c == '/' && peek == '/') {
+                while (cursor < source.length && peek != '\n') advance();
+            } else if (c == '/' && peek == '*') {
+                advance();
+                while (cursor < source.length && !(peek == '*' && peek(1) == '/')) advance();
+                if (cursor == source.length) break;
+                advance();
+                advance();
+            } else if (c == '{') ++depth;
+            else if (c == '}' && --depth == 0) return cursor;
+        }
+        throw new Diagnostic(start, "unterminated calibration block");
+    }
+
     Token next() {
         while (cursor < source.length) {
             if (peek.isWhite) {
@@ -164,7 +190,7 @@ struct Formal {
     string name;
 }
 
-enum Op { include, declare, assign, measure, reset, barrier, gate, if_, block, for_, while_, break_, continue_, gateDef, subroutine, call, return_, alias_, switch_, delay, box, nop }
+enum Op { include, declare, assign, measure, reset, barrier, gate, if_, block, for_, while_, break_, continue_, gateDef, subroutine, call, return_, alias_, switch_, delay, box, nop, extern_, cal, defcal, grammar }
 struct SwitchArm {
     Expr[] labels;
     Statement[] body;
@@ -387,6 +413,48 @@ private struct Parser {
             result = new Statement(Op.include, span);
             if (next.kind != Kind.quoted) throw new Diagnostic(next.span, "expected an include path");
             result.name = take().text;
+        } else if (accept("defcalgrammar")) {
+            result = new Statement(Op.grammar, span);
+            if (next.kind != Kind.quoted) throw new Diagnostic(next.span, "expected a calibration language name");
+            result.name = take().text;
+        } else if (accept("cal") || accept("defcal")) {
+            const definition = previous.text == "defcal";
+            result = new Statement(definition ? Op.defcal : Op.cal, span);
+            if (definition) {
+                result.name = identifier().text;
+                while (next.text != "{") {
+                    if (next.kind == Kind.eof || next.text == ";")
+                        throw new Diagnostic(next.span, "expected a calibration block");
+                    take();
+                }
+            }
+            if (next.text != "{") throw new Diagnostic(next.span, "expected a calibration block");
+            result.span.end = lexer.calibrationEnd(next.span);
+            previous = Token(Kind.symbol, "}", Span(result.span.end - 1, result.span.end, lexer.line, lexer.column - 1));
+            next = lexer.next();
+            return result;
+        } else if (accept("extern")) {
+            result = new Statement(Op.extern_, span);
+            result.name = identifier().text;
+            require("(");
+            if (next.text != ")") {
+                do {
+                    auto keyword = identifier();
+                    Formal argument;
+                    if (!readType(keyword.text, argument.type) || argument.type == Type.qubit)
+                        throw new Diagnostic(keyword.span, "expected a classical extern argument type");
+                    argument.width = width();
+                    result.formals ~= argument;
+                } while (accept(","));
+            }
+            require(")");
+            if (accept("->")) {
+                auto keyword = identifier();
+                if (!readType(keyword.text, result.type) || result.type == Type.qubit)
+                    throw new Diagnostic(keyword.span, "expected a classical extern return type");
+                result.size = width();
+                result.returnsValue = true;
+            }
         } else if (accept("def") || accept("gate")) {
             const gate = previous.text == "gate";
             result = new Statement(gate ? Op.gateDef : Op.subroutine, span);

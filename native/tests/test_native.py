@@ -535,6 +535,30 @@ delay[durationof({ x q[0]; })] q[0];
         failure = cli(HEADER + 'qubit q; delay[-0.01ns] q;', check=False)
         self.assertIn('nonnegative duration', failure.stderr)
 
+    def test_extern_declarations_are_preserved_and_bounds_stay_conservative(self):
+        source = HEADER + """extern choose(int[16]) -> bool;
+def pick(int v) -> bool { return choose(v); }
+qubit q; bool take = pick(3); if (take) { t q; }"""
+        report = json.loads(cli(source, '--clifford-t', '--dump', '--cost', '--json').stdout)
+        self.assertIn('extern choose(int[16]) -> bool;', report['qasm3'])
+        self.assertEqual(report['t-count'], {'lower': 0, 'upper': 1})
+        self.assertIn('requires a host implementation', cli(source, '--run', check=False).stderr)
+
+    def test_calibration_bodies_are_preserved_as_opaque_source(self):
+        source = HEADER + """defcalgrammar "openpulse";
+defcal calibrated_x $0 {
+    play(drive, waveform({0.1, 0.2}));
+    // A brace in this comment is not the end of the body: }
+}
+calibrated_x $0;
+"""
+        report = json.loads(cli(source, '--dump', '--cost', '--json').stdout)
+        self.assertEqual(report['qasm3'], source)
+        self.assertEqual(report['gate-counts']['calibrated_x'], {'lower': 1, 'upper': 1})
+        self.assertIsNone(report['t-count']['upper'])
+        self.assertIn('requires its pulse backend', cli(source, '--clifford-t', '--dump', check=False).stderr)
+        self.assertIn('unterminated calibration', cli(HEADER + 'cal { play(signal);', check=False).stderr)
+
     def test_subroutines_borrow_register_views_and_return_measurement_registers(self):
         source = HEADER + """const int pairSize = 2;
 def readPair(qubit[pairSize] wires) -> bit[2] {

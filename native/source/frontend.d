@@ -189,6 +189,8 @@ private class Frontend {
     Options options;
     Approximation approximation;
     bool stdgates, addedGates;
+    bool opaquePulses;
+    string calibrationLanguage;
     size_t includeEnd;
     bool[string] definitionsNeeded;
     CliffordBasis canonical;
@@ -214,6 +216,8 @@ private class Frontend {
     size_t[][Statement] effectSets;
     size_t[BigInt][Statement] switchLabels;
     Induction[Statement] inductions;
+    Statement[string] externs;
+    bool[string] calibrated;
     bool[string] localNames;
 
 
@@ -278,7 +282,7 @@ private class Frontend {
         if (options.hardware.layout !is null) result.width = options.hardware.layout.width;
         if (result.width == 1) singleWireBounds();
         if (result.width <= 65_536) analyzeDepth();
-        if (result.dynamic && result.width <= 8 && !options.hardware.flag.length) analyzeExpectations();
+        if (result.dynamic && result.width <= 8 && !options.hardware.flag.length && !opaquePulses) analyzeExpectations();
         if (options.simulate) result.run = simulate();
         auto buffer = appender!string;
         if (!program.headerEnd) buffer.put(program.minorOne ? "OPENQASM 3.1;\n" : "OPENQASM 3.0;\n");
@@ -497,6 +501,12 @@ private class Frontend {
         if (expression.kind == ExprKind.cast_ && (expression.castType == Type.qubit ||
             expression.castType == Type.duration || expression.castType == Type.stretch))
             throw new Diagnostic(expression.span, "invalid classical cast to " ~ typeName(expression.castType));
+        if (expression.kind == ExprKind.call) {
+            if (auto foreign = expression.text in externs) {
+                if (expression.arguments.length != foreign.formals.length || !foreign.returnsValue)
+                    throw new Diagnostic(expression.span, "extern expression requires its declared arguments and a return value");
+            }
+        }
         foreach (i, arg; expression.arguments)
             checkExpr(arg, expression.kind == ExprKind.call && expression.text == "sizeof" && i == 0 ? null : runtime);
         checkExpr(expression.left, runtime);
@@ -575,6 +585,11 @@ private class Frontend {
                 auto pattern = whole.angleWidth ? angleBits(whole) : whole.value.numerator;
                 return new Number(Rational(((pattern >> value.toLong()) & 1) == 1));
             case ExprKind.call:
+                if (e.text in externs) {
+                    if (shot !is null && shot.simulation !is null)
+                        throw new Diagnostic(e.span, "extern " ~ e.text ~ " requires a host implementation");
+                    return null;
+                }
                 if (e.text == "sizeof") return arraySize(e, shot);
                 auto bitwise = bitBuiltin(e, shot);
                 return bitwise is null ? floatingNumber(mathematical(e, shot)) : bitwise;
@@ -1196,7 +1211,9 @@ private class Frontend {
             case ExprKind.binary:
                 return ["+", "-", "*", "/", "%", "**", "&", "|", "^", "<<", ">>"].canFind(value.text) &&
                     integerExpression(value.left) && integerExpression(value.right);
-            case ExprKind.call: return value.text == "popcount" || value.text == "sizeof";
+            case ExprKind.call:
+                if (auto foreign = value.text in externs) return foreign.returnsValue && integerType(foreign.type);
+                return value.text == "popcount" || value.text == "sizeof";
             default: return false;
         }
     }
@@ -1249,6 +1266,36 @@ private class Frontend {
                         throw new Diagnostic(stmt.span, "expected a single global stdgates.inc include");
                     stdgates = true;
                     includeEnd = stmt.span.end;
+                    break;
+                case Op.grammar:
+                    if (scopes.length != 1 || calibrationLanguage.length)
+                        throw new Diagnostic(stmt.span, "defcalgrammar requires one global declaration");
+                    calibrationLanguage = stmt.name;
+                    break;
+                case Op.defcal:
+                    if (scopes.length != 1) throw new Diagnostic(stmt.span, "calibration definitions require global scope");
+                    calibrated[stmt.name] = true;
+                    break;
+                case Op.cal:
+                    if (targeted || options.simulate)
+                        throw new Diagnostic(stmt.span, "executing or lowering a calibration block requires a pulse backend");
+                    opaquePulses = true;
+                    add(counts, "t-count", 0);
+                    counts["t-count"].unknownUpper = true;
+                    break;
+                case Op.extern_:
+                    if (scopes.length != 1 || stmt.name in externs || lookup(stmt.name) !is null || recognizedGate(stmt.name))
+                        throw new Diagnostic(stmt.span, "extern requires a unique global name");
+                    foreach (argument; stmt.formals) checkExpr(argument.width);
+                    checkExpr(stmt.size);
+                    externs[stmt.name] = stmt;
+                    break;
+                case Op.call:
+                    auto foreign = externs.get(stmt.name, null);
+                    if (foreign is null || foreign.formals.length != stmt.arguments.length)
+                        throw new Diagnostic(stmt.span, "unresolved call or invalid extern arguments");
+                    foreach (argument; stmt.arguments) checkExpr(argument);
+                    result.dynamic = true;
                     break;
                 case Op.declare: declare(stmt, counts); break;
                 case Op.alias_: aliasDeclaration(stmt); break;
@@ -1311,7 +1358,7 @@ private class Frontend {
                 case Op.for_, Op.while_:
                     loop(stmt, counts);
                     break;
-                case Op.gateDef, Op.subroutine, Op.call, Op.return_:
+                case Op.gateDef, Op.subroutine, Op.return_:
                     throw new Diagnostic(stmt.span, "unresolved user-defined operation");
                 case Op.break_, Op.continue_:
                     if (!loopDepth) throw new Diagnostic(stmt.span, "loop control requires an enclosing loop");
@@ -1542,7 +1589,8 @@ private class Frontend {
     }
 
     void declare(Statement stmt, ref Bound[string] counts) {
-        if (stmt.name in scopes[$-1] || ((stdgates || targeted) && recognizedGate(stmt.name)))
+        if (stmt.name in scopes[$-1] || scopes.length == 1 && stmt.name in externs ||
+            ((stdgates || targeted) && recognizedGate(stmt.name)))
             throw new Diagnostic(stmt.span, "duplicate declaration of " ~ stmt.name);
         if (stmt.direction != Direction.local && (scopes.length != 1 || stmt.type == Type.qubit))
             throw new Diagnostic(stmt.span, "input and output require global classical declarations");
@@ -1761,9 +1809,17 @@ private class Frontend {
 
     void gate(Statement stmt, ref Bound[string] counts) {
         Signature spec;
-        if (!signature(stmt.name, spec) || lookup(stmt.name) !is null ||
-            (!stdgates && stmt.name != "U" && stmt.name != "gphase"))
+        auto standard = signature(stmt.name, spec);
+        auto pulseOnly = !standard && (stmt.name in calibrated) !is null;
+        if (pulseOnly && (targeted || options.simulate))
+            throw new Diagnostic(stmt.span, "gate " ~ stmt.name ~ " requires its pulse backend");
+        if ((!standard && !pulseOnly) || lookup(stmt.name) !is null ||
+            (!pulseOnly && !stdgates && stmt.name != "U" && stmt.name != "gphase"))
             throw new Diagnostic(stmt.span, format!"unsupported or undefined gate '%s'"(stmt.name));
+        if (pulseOnly) {
+            spec = Signature(stmt.wires.length, stmt.arguments.length);
+            opaquePulses = true;
+        }
         const controlled = stmt.modifier == "ctrl" || stmt.modifier == "negctrl";
         if (stmt.modifier.length && !controlled)
             throw new Diagnostic(stmt.span, "only one ctrl or negctrl modifier is supported");
@@ -2173,7 +2229,7 @@ private class Frontend {
             spendSchedule();
             ScheduleNode node;
             switch (stmt.op) {
-                case Op.include, Op.alias_, Op.nop: break;
+                case Op.include, Op.alias_, Op.nop, Op.extern_, Op.grammar, Op.defcal: break;
                 case Op.declare:
                     if (!stmt.wires.length) {
                         if (!stmt.constant && (stmt.type == Type.bit || stmt.type == Type.bool_))
@@ -2374,7 +2430,7 @@ private class Frontend {
                 result.staticDetails = report.fields;
                 if (basis.virtualZ) result.depthBounds["depth"] = Bound(report.pulseDepth, report.pulseDepth);
             }
-            if (result.dynamic && result.width < 64) {
+            if (result.dynamic && result.width < 64 && !opaquePulses) {
                 auto budget = new ProofBudget(2048 + min(program.source.length, 500_000) * 24);
                 auto streamed = analyzeFeedback(nodes, budget);
                 attachFeedbackCounts(streamed);
@@ -2499,7 +2555,7 @@ private class Frontend {
                     continue;
                 }
                 final switch (stmt.op) {
-                    case Op.include, Op.alias_, Op.nop: break;
+                    case Op.include, Op.alias_, Op.nop, Op.extern_, Op.grammar, Op.defcal: break;
                     case Op.barrier:
                         if (shot.exact !is null) shot.clock.apply(Layer(affected(stmt)));
                         break;
@@ -2564,7 +2620,11 @@ private class Frontend {
                     case Op.for_, Op.while_:
                         next ~= executeLoop(stmt, shot);
                         continue;
-                    case Op.gateDef, Op.subroutine, Op.call, Op.return_:
+                    case Op.call:
+                        if (shot.simulation !is null)
+                            throw new Diagnostic(stmt.span, "extern " ~ stmt.name ~ " requires a host implementation");
+                        throw new AnalysisUnavailable();
+                    case Op.gateDef, Op.subroutine, Op.return_, Op.cal:
                         throw new AnalysisUnavailable();
                     case Op.break_:
                         shot.flow = Flow.break_;
@@ -3188,6 +3248,10 @@ private class Frontend {
             final switch (stmt.op) {
                 case Op.include, Op.alias_, Op.nop:
                     break;
+                case Op.extern_, Op.call:
+                    throw new Qasm2ExportError("OpenQASM 2 cannot represent extern declarations or calls");
+                case Op.grammar, Op.cal, Op.defcal:
+                    throw new Qasm2ExportError("OpenQASM 2 cannot represent calibrations");
                 case Op.delay, Op.box:
                     throw new Qasm2ExportError("OpenQASM 2 cannot represent timing constraints");
                 case Op.switch_:
@@ -3280,7 +3344,7 @@ private class Frontend {
                     throw new Qasm2ExportError("OpenQASM 2 cannot express dynamic loops or loop exits");
                 case Op.assign:
                     throw new Qasm2ExportError("OpenQASM 2 cannot express classical assignments");
-                case Op.gateDef, Op.subroutine, Op.call, Op.return_:
+                case Op.gateDef, Op.subroutine, Op.return_:
                     throw new Qasm2ExportError("unresolved source definition");
             }
         }
