@@ -763,6 +763,21 @@ for int i in [1:128] { if (m) { t q[i]; } }
         failure = cli(bad, '--clifford-t', '--dump', check=False)
         self.assertRegex(failure.stderr, r'index (?:is )?out of range')
 
+    def test_affine_loop_operands_stay_symbolic_when_they_are_in_range_and_distinct(self):
+        source = HEADER + """qubit[128] q;
+for int i in [0:63] { t q[2*i]; cx q[2*i],q[2*i+1]; }
+for int i in [0:63] { x q[-i-1]; }
+"""
+        result = json.loads(cli(source, '--clifford-t', '--max-loop-variants=1', '--dump', '--cost', '--json').stdout)
+        self.assertNotIn('if (', result['qasm3'])
+        self.assertEqual(result['t-count'], {'lower': 64, 'upper': 64})
+        self.assertEqual(result['cx-count'], {'lower': 64, 'upper': 64})
+        overlap = HEADER + 'qubit[16] q; for int i in [0:7] { cx q[i],q[i-16]; }'
+        broken = cli(overlap, '--clifford-t', '--dump', check=False)
+        self.assertIn('overlapping gate operands', broken.stderr)
+        overflow = source.replace('for int i in [0:63]', 'for int[7] i in [0:63]', 1)
+        self.assertIn('register index must resolve to an integer', cli(overflow, '--clifford-t', check=False).stderr)
+
     def test_loop_guards_limit_indices_in_their_respective_arms(self):
         source = HEADER + """qubit[3] q;
 for int i in [5:-1:-5] {

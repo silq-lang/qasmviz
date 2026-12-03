@@ -3792,20 +3792,78 @@ private class Frontend {
         return !sharedRange.length || !vector;
     }
 
-    bool loopAddressInRange(Reference operand, Binding iterator) {
-        auto subscript = operand.index;
+    bool affineSignedIndex(Expr expression, Binding iterator, out bool depends) {
+        if (expression.kind == ExprKind.name && reads.get(expression, null) is iterator) {
+            depends = true;
+            return iterator.type == Type.int_;
+        }
+        if (expression.kind == ExprKind.unary && expression.text == "-")
+            return affineSignedIndex(expression.left, iterator, depends);
+        if (expression.kind == ExprKind.binary && ["+", "-", "*"].canFind(expression.text)) {
+            bool left, right;
+            if (!affineSignedIndex(expression.left, iterator, left) ||
+                !affineSignedIndex(expression.right, iterator, right)) return false;
+            depends = left || right;
+            return expression.text != "*" || !left || !right;
+        }
+        auto value = known(expression);
+        return exactInteger(value) && !value.unsignedInt;
+    }
+
+    bool loopOperandsInRange(Reference[] operands_, Binding iterator) {
         auto domain = iterator.domain;
-        if (subscript is null || subscript.kind != ExprKind.name || reads.get(subscript, null) != iterator ||
-            !iterator.iterator || !integerType(iterator.type) || !domain.known || !domain.complete ||
+        if (!iterator.iterator || !integerType(iterator.type) || !domain.known || !domain.complete ||
             !domain.length || domain.values.length) return false;
-        auto last = domain.first + domain.step * (domain.length - 1);
-        auto width = BigInt(requireBinding(operand).size);
-        return min(domain.first, last) >= -width && max(domain.first, last) < width;
+        auto start = new Shot(), end = new Shot();
+        setIteration(start, iterator, domain, 0, operands_[0].span);
+        setIteration(end, iterator, domain, domain.length - 1, operands_[0].span);
+        struct Address {
+            Binding root;
+            BigInt first, last;
+        }
+        Address[] previous;
+        foreach (operand; operands_) {
+            auto root = requireBinding(operand);
+            auto width = BigInt(root.size);
+            Address address = Address(root, BigInt(0), BigInt(0));
+            if (auto index = operand.index) {
+                bool depends;
+                auto direct = index.kind == ExprKind.name && reads.get(index, null) is iterator;
+                if (!direct && !affineSignedIndex(index, iterator, depends)) return false;
+                // Signed affine intermediates have extrema at the endpoints.
+                // Evaluation at both endpoints also checks width and overflow.
+                auto first = known(index, start), last = known(index, end);
+                if (!root.array || !exactInteger(first) || !exactInteger(last)) return false;
+                address.first = first.value.numerator;
+                address.last = last.value.numerator;
+                if (min(address.first, address.last) < -width || max(address.first, address.last) >= width)
+                    return false;
+            } else if (root.size != 1) return false;
+            foreach (other; previous) {
+                if (other.root !is root) {
+                    if (other.root.wireView.length || root.wireView.length ||
+                        (root.first < other.root.first + other.root.size && other.root.first < root.first + root.size))
+                        return false;
+                    continue;
+                }
+                auto first = address.first - other.first;
+                auto last = address.last - other.last;
+                auto step = domain.length == 1 ? BigInt(0) : (last - first) / (domain.length - 1);
+                foreach (shift; [BigInt(0), -width, width]) {
+                    // Equal normalized addresses can differ by one register
+                    // width before negative indices are normalized.
+                    if (shift >= min(first, last) && shift <= max(first, last) &&
+                        (step == 0 || (shift - first) % step == 0)) return false;
+                }
+            }
+            previous ~= address;
+        }
+        return true;
     }
 
     string specialize(Statement stmt, Binding[] runtime, Binding[] parameters, ref Bound[string] counts) {
-        if (!options.hardware.isFez && !parameters.length && runtime.length == 1 &&
-            stmt.wires.length == 1 && loopAddressInRange(stmt.wires[0], runtime[0]))
+        if (!options.hardware.isFez && !parameters.length && runtime.length == 1 && stmt.wires.length &&
+            loopOperandsInRange(stmt.wires, runtime[0]))
             return lower(stmt, counts, true);
 
         GateDomain[] plan(Binding[] inputs) {
