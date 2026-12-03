@@ -4,6 +4,7 @@ import approximation : Approximation;
 import basis_facts : diagonal;
 import feedback : FeedbackResult, analyzeFeedback;
 import basis : CliffordBasis, cliffordDefinitions, cliffordNames, nonstandardCliffords;
+import classical : bitPattern, digits, integerLiteral, integerPower, popcount, signedPattern;
 import drawing : Drawing, DrawingUnavailable;
 import exact : ArithmeticLimit, Rational;
 import inlining : expandDefinitions;
@@ -80,6 +81,7 @@ private struct Number {
     bool unsignedInt;
     size_t integerWidth;
     double floating;
+    bool bits;
 }
 
 private struct Domain {
@@ -171,6 +173,7 @@ private class Frontend {
     Edit[] edits;
     Result result;
     Binding[Expr] reads;
+    size_t[Expr] castWidths;
     Binding[Statement] destinations;
     Binding[size_t] operands;
     Wire[][size_t] selections;
@@ -324,7 +327,8 @@ private class Frontend {
             auto binding = lookup(expression.text);
             if (binding is null) {
                 if (expression.text == "pi" || expression.text == "π" ||
-                    expression.text == "tau" || expression.text == "τ" || expression.text == "euler") return;
+                    expression.text == "tau" || expression.text == "τ" ||
+                    expression.text == "euler" || expression.text == "ℇ") return;
                 throw new Diagnostic(expression.span, format!"undeclared identifier '%s'"(expression.text));
             }
             reads[expression] = binding;
@@ -338,23 +342,21 @@ private class Frontend {
         checkExpr(expression.left, runtime);
         checkExpr(expression.right, runtime);
         checkExpr(expression.castWidth, runtime);
+        if (expression.castWidth !is null) {
+            auto width = integer(expression.castWidth, "cast width must be a constant integer");
+            if (width <= 0 || width > 4096) throw new Diagnostic(expression.castWidth.span, "cast width is out of range");
+            castWidths[expression] = cast(size_t) width;
+        }
     }
 
     Number* known(Expr e, Shot shot = null) {
         if (e is null) return null;
         final switch (e.kind) {
             case ExprKind.integer:
-                auto digits = e.text.replace("_", "");
-                if (digits.length > 256) throw new Diagnostic(e.span, "constant integer exceeds 256 digits");
-                return new Number(Rational(BigInt(digits), BigInt(1)));
+                return new Number(Rational(integerLiteral(e.text, e.span), BigInt(1)));
             case ExprKind.bits:
-                if (!e.text.length || e.text.length > 4096) throw new Diagnostic(e.span, "invalid bit string width");
-                BigInt value = BigInt(0);
-                foreach (bit; e.text) {
-                    if (bit != '0' && bit != '1') throw new Diagnostic(e.span, "expected a bit string");
-                    value = (value << 1) + cast(int)(bit == '1');
-                }
-                return new Number(Rational(value, BigInt(1)), false, false, true, e.text.length);
+                return new Number(Rational(digits(e.text, 2, e.span), BigInt(1)), false, false, true,
+                    e.text.replace("_", "").length, double.nan, true);
             case ExprKind.boolean:
                 return new Number(Rational(e.text == "true" ? 1 : 0));
             case ExprKind.decimal:
@@ -401,7 +403,8 @@ private class Frontend {
                 } else whole = known(e.left, shot);
                 if (whole is null) return null;
                 return new Number(Rational(((whole.value.numerator >> value.toLong()) & 1) == 1));
-            case ExprKind.call, ExprKind.range, ExprKind.set:
+            case ExprKind.call: return bitBuiltin(e, shot);
+            case ExprKind.range, ExprKind.set:
                 return null;
             case ExprKind.unary:
                 auto a = known(e.left, shot);
@@ -412,23 +415,15 @@ private class Frontend {
                                 a.value.numerator == -(BigInt(1) << (a.integerWidth - 1)))) return null;
                         return new Number(-a.value, a.inPi, a.fractional, false, a.integerWidth);
                     case "!": return new Number(Rational(a.value.isZero() ? 1 : 0));
+                    case "~":
+                        if (a.inPi || a.fractional || !a.integerWidth) return null;
+                        auto flipped = a.unsignedInt ? bitPattern(~a.value.numerator, a.integerWidth) : ~a.value.numerator;
+                        return new Number(Rational(flipped, BigInt(1)), false, false, a.unsignedInt,
+                                          a.integerWidth, double.nan, a.bits);
                     default: return null;
                 }
             case ExprKind.cast_:
-                auto a = known(e.left, shot);
-                if (a is null || e.castWidth !is null) return null;
-                switch (e.castType) {
-                    case Type.bit, Type.bool_:
-                        return new Number(Rational(a.value.isZero() ? 0 : 1));
-                    case Type.int_, Type.uint_:
-                        if (a.inPi) return null;
-                        if (e.castType == Type.uint_ && a.value.numerator < 0) return null;
-                        return new Number(Rational(a.value.numerator / a.value.denominator, BigInt(1)),
-                                          false, false, e.castType == Type.uint_, shot is null ? 0 : 64);
-                    case Type.float_, Type.angle:
-                        return new Number(a.value, a.inPi, true);
-                    default: return null;
-                }
+                return castValue(e, shot);
             case ExprKind.binary:
                 auto a = known(e.left, shot);
                 if (a is null) return null;
@@ -441,16 +436,75 @@ private class Frontend {
         assert(0);
     }
 
+    Number* bitBuiltin(Expr call, Shot shot) {
+        auto name = call.text;
+        auto arity = name == "popcount" ? 1 : name == "rotl" || name == "rotr" || name == "mod" ? 2 : 0;
+        if (!arity) return null;
+        if (call.arguments.length != arity) throw new Diagnostic(call.span, "incorrect argument count for " ~ name);
+        auto a = known(call.arguments[0], shot);
+        if (a is null || a.inPi || a.fractional) return null;
+        if (name == "popcount") {
+            if (a.value.numerator < 0) return null;
+            return new Number(Rational(cast(long)popcount(a.value.numerator)), false, false, true);
+        }
+        auto b = known(call.arguments[1], shot);
+        if (b is null || b.inPi || b.fractional) return null;
+        if (name == "mod") return binary(call.span, "%", a, b);
+        if (!a.unsignedInt || !a.integerWidth) return null;
+        auto width = cast(long) a.integerWidth;
+        auto distance = b.value.numerator % width;
+        if (name == "rotr") distance = -distance;
+        if (distance < 0) distance += width;
+        auto value = a.value.numerator;
+        auto rotated = bitPattern((value << distance) | (value >> (width - distance)), a.integerWidth);
+        return new Number(Rational(rotated, BigInt(1)), false, false, true, a.integerWidth, double.nan, a.bits);
+    }
+
+    Number* castValue(Expr expression, Shot shot) {
+        auto a = known(expression.left, shot);
+        auto width = castWidths.get(expression, 0);
+        auto type = expression.castType;
+        if (a is null) {
+            if (type != Type.int_ && type != Type.uint_ && type != Type.bool_) return null;
+            import std.math : trunc;
+            auto number = trunc(numericValue(expression.left, shot));
+            if (!isFinite(number) || abs(number) >= 9007199254740992.0) return null;
+            if (type == Type.bool_)
+                return new Number(Rational(numericValue(expression.left, shot) != 0 ? 1 : 0));
+            a = new Number(Rational(cast(long)number));
+        }
+        switch (type) {
+            case Type.bool_: return new Number(Rational(!a.value.isZero()));
+            case Type.bit:
+                if (!width) return new Number(Rational(!a.value.isZero()), false, false, true, 1);
+                if (a.inPi || a.fractional || a.integerWidth && a.integerWidth != width) return null;
+                return new Number(Rational(bitPattern(a.value.numerator, width), BigInt(1)),
+                                  false, false, true, width, double.nan, true);
+            case Type.int_, Type.uint_:
+                if (a.inPi) return null;
+                if (width && a.bits && width != a.integerWidth) return null;
+                auto raw = a.value.numerator / a.value.denominator;
+                auto unsigned = type == Type.uint_;
+                if (width) raw = unsigned ? bitPattern(raw, width) : signedPattern(raw, width);
+                else if (unsigned && raw < 0) return null;
+                return new Number(Rational(raw, BigInt(1)), false, false, unsigned, width);
+            case Type.float_, Type.angle:
+                if (width && !(type == Type.float_ && width == 64)) return null;
+                return new Number(a.value, a.inPi, true);
+            default: return null;
+        }
+    }
+
     static Number* binary(Span span, string operation, Number* a, Number* b) {
     auto sameUnit = a.inPi == b.inPi || a.value.isZero() || b.value.isZero();
     auto pi = (a.inPi && !a.value.isZero()) || (b.inPi && !b.value.isZero());
     auto fractional = a.fractional || b.fractional;
-    if (a.unsignedInt != b.unsignedInt &&
+    if (operation != "<<" && operation != ">>" && a.unsignedInt != b.unsignedInt &&
             (a.value.numerator < 0 || b.value.numerator < 0)) return null;
     if (a.integerWidth || b.integerWidth) {
         if (!a.inPi && !b.inPi && !a.fractional && !b.fractional &&
             (operation == "+" || operation == "-" || operation == "*" || operation == "/" ||
-             operation == "%" || operation == "&" || operation == "|" || operation == "^" ||
+             operation == "%" || operation == "**" || operation == "&" || operation == "|" || operation == "^" ||
              operation == "<<" || operation == ">>"))
             return integerOperation(span, operation, a, b);
     }
@@ -466,6 +520,13 @@ private class Frontend {
             if (!fractional)
                 return new Number(Rational(a.value.numerator / b.value.numerator, BigInt(1)));
             return new Number(a.value / b.value, pi, true);
+        case "%":
+            if (pi || fractional) return null;
+            if (b.value.isZero()) throw new Diagnostic(span, "division by zero");
+            return new Number(Rational(a.value.numerator % b.value.numerator, BigInt(1)));
+        case "**":
+            if (pi || fractional || b.value.numerator < 0) return null;
+            return new Number(Rational(integerPower(a.value.numerator, b.value.numerator), BigInt(1)));
         case "==": if (!sameUnit) return null; test = a.value == b.value; break;
         case "!=": if (!sameUnit) return null; test = a.value != b.value; break;
         case "<": if (!sameUnit) return null; test = a.value < b.value; break;
@@ -480,15 +541,21 @@ private class Frontend {
 
     static Number* integerOperation(Span span, string operation, Number* a, Number* b) {
         auto x = a.value.numerator, y = b.value.numerator;
-        auto width = max(a.integerWidth, b.integerWidth);
-        if (!a.integerWidth || !b.integerWidth) width = max(width, 64);
+        const shift = operation == "<<" || operation == ">>";
+        auto width = shift ? a.integerWidth : max(a.integerWidth, b.integerWidth);
+        if (!width) return null;
         if (width > 4096) return null;
-        const signed = !a.unsignedInt && !b.unsignedInt;
+        const signed = shift || !b.integerWidth ? !a.unsignedInt :
+                       !a.integerWidth ? !b.unsignedInt : !a.unsignedInt && !b.unsignedInt;
         BigInt value;
         switch (operation) {
             case "+": value = x + y; break;
             case "-": value = x - y; break;
             case "*": value = x * y; break;
+            case "**":
+                if (y < 0) return null;
+                value = integerPower(x, y, signed ? 0 : width);
+                break;
             case "/", "%":
                 if (y == 0) throw new Diagnostic(span, "division by zero");
                 value = operation == "/" ? x / y : x % y;
@@ -497,14 +564,18 @@ private class Frontend {
             case "|": value = x | y; break;
             case "^": value = x ^ y; break;
             case "<<", ">>":
-                if (y < 0 || y >= width) return null;
-                value = operation == "<<" ? x << y.toLong() : x >> y.toLong();
+                if (y < 0) return null;
+                if (y >= width) value = BigInt(operation == ">>" && signed && x < 0 ? -1 : 0);
+                else value = operation == "<<" ? x << y.toLong() : x >> y.toLong();
                 break;
             default: assert(0);
         }
-        auto upper = BigInt(1) << (width - signed);
-        if (value < (signed ? -upper : BigInt(0)) || value >= upper) return null;
-        return new Number(Rational(value, BigInt(1)), false, false, !signed, width);
+        if (signed) {
+            auto upper = BigInt(1) << (width - 1);
+            if (value < -upper || value >= upper) return null;
+        } else value = bitPattern(value, width);
+        return new Number(Rational(value, BigInt(1)), false, false, !signed, width,
+                          double.nan, shift ? a.bits : a.bits || b.bits);
     }
 
     double numericValue(Expr expression, Shot shot = null) {
@@ -527,12 +598,16 @@ private class Frontend {
                     }
                     return binding.numeric;
                 }
-                if (expression.text == "euler") return 2.718281828459045;
+                if (expression.text == "euler" || expression.text == "ℇ") return 2.718281828459045;
                 return double.nan;
             case ExprKind.unary:
                 return expression.text == "-" ? -numericValue(expression.left, shot) : double.nan;
             case ExprKind.cast_:
-                return expression.castType == Type.float_ ? numericValue(expression.left, shot) : double.nan;
+                if (expression.castType != Type.float_) return double.nan;
+                auto numerical = numericValue(expression.left, shot);
+                return castWidths.get(expression, 64) == 32 ? cast(float) numerical : numerical;
+            case ExprKind.call:
+                return mathematical(expression, shot);
             case ExprKind.binary:
                 auto a = numericValue(expression.left, shot);
                 auto b = numericValue(expression.right, shot);
@@ -541,10 +616,34 @@ private class Frontend {
                     case "-": return a - b;
                     case "*": return a * b;
                     case "/": return a / b;
+                    case "%": return a % b;
+                    case "**": return a ^^ b;
                     default: return double.nan;
                 }
             default:
                 return double.nan;
+        }
+    }
+
+    double mathematical(Expr expression, Shot shot) {
+        import std.math : acos, asin, atan, ceil, cos, exp, floor, log, sin, sqrt, tan;
+        auto count = expression.text == "mod" ? 2 : 1;
+        if (expression.arguments.length != count) return double.nan;
+        auto x = numericValue(expression.arguments[0], shot);
+        switch (expression.text) {
+            case "arccos": return acos(x);
+            case "arcsin": return asin(x);
+            case "arctan": return atan(x);
+            case "ceiling": return ceil(x);
+            case "cos": return cos(x);
+            case "exp": return exp(x);
+            case "floor": return floor(x);
+            case "log": return log(x);
+            case "mod": return x % numericValue(expression.arguments[1], shot);
+            case "sin": return sin(x);
+            case "sqrt": return sqrt(x);
+            case "tan": return tan(x);
+            default: return double.nan;
         }
     }
 
@@ -915,7 +1014,7 @@ private class Frontend {
         } else {
             binding.readySlot = readySlots;
             readySlots += binding.type == Type.bit ? binding.size : 1;
-            if (stmt.type == Type.bit) {
+            if (stmt.type == Type.bit && !stmt.constant) {
                 binding.first = result.clbits;
                 result.clbits += binding.size;
                 if (options.simulate && result.clbits > 4096) throw new Diagnostic(stmt.span, "simulation classical width exceeds 4096 bits");
@@ -953,9 +1052,12 @@ private class Frontend {
                 } else if (binding.value !is null && stmt.type == Type.bool_) {
                     binding.value = new Number(Rational(!binding.value.value.isZero()));
                 } else if (binding.value !is null && stmt.type == Type.bit) {
-                    if (binding.array || binding.value.inPi || !binding.value.value.isInteger() ||
-                        binding.value.value.numerator < 0 || binding.value.value.numerator > 1)
+                    auto value = binding.value;
+                    if (value.inPi || value.fractional || !value.value.isInteger() || binding.size > 4096 ||
+                        value.value.numerator < 0 || value.value.numerator >= (BigInt(1) << binding.size) ||
+                        (binding.array && (!value.bits || value.integerWidth != binding.size)))
                         throw new Diagnostic(stmt.span, "unsupported const bit initializer");
+                    binding.value = new Number(value.value, false, false, true, binding.size, double.nan, binding.array);
                 }
             }
         }
@@ -1135,7 +1237,11 @@ private class Frontend {
                 auto radians = numericValue(arg, shot);
                 if (!isFinite(radians))
                     throw new SynthesisError(arg.span, "expected a finite constant rotation angle");
-                angles ~= Angle(radians);
+                double step = cast(double) PI / 4;
+                auto turns = round(radians / step);
+                if (abs(turns) <= 1_000_000 && radians == turns * step)
+                    angles ~= Angle(Rational(cast(long) turns) / Rational(4));
+                else angles ~= Angle(radians);
             }
         }
         return angles;
@@ -1587,7 +1693,8 @@ private class Frontend {
                         shot.knownBits.remove(binding);
                         if (stmt.value !is null) store(stmt, shot);
                         else if (shot.simulation !is null && stmt.type == Type.bit) {
-                            shot.values[binding] = new Number(Rational(0));
+                            shot.values[binding] = new Number(Rational(0), false, false, true, binding.size,
+                                                              double.nan, binding.array);
                             shot.knownBits[binding] = (BigInt(1) << binding.size) - 1;
                         }
                         break;
@@ -1737,12 +1844,12 @@ private class Frontend {
             case Type.bit:
                 if (destination.size > 4096) break;
                 if (raw >= 0 && raw < (BigInt(1) << destination.size))
-                    return new Number(value.value, false, false, true, destination.size);
+                    return new Number(value.value, false, false, true, destination.size, double.nan, destination.array);
                 break;
             case Type.int_, Type.uint_:
                 if (value.fractional) break;
                 auto width = destination.valueWidth ? destination.valueWidth : 64;
-                if (width > 64) break;
+                if (width > 4096) break;
                 const signed = destination.type == Type.int_;
                 auto upper = BigInt(1) << (width - signed);
                 if (raw >= (signed ? -upper : BigInt(0)) && raw < upper)
@@ -1803,7 +1910,8 @@ private class Frontend {
         auto existing = shot.values.get(target, null);
         auto raw = existing is null ? BigInt(0) : existing.value.numerator;
         raw = value ? raw | mask : raw & ~mask;
-        shot.values[target] = new Number(Rational(raw, BigInt(1)), false, false, true, target.size);
+        shot.values[target] = new Number(Rational(raw, BigInt(1)), false, false, true,
+                                         target.size, double.nan, target.array);
         shot.knownBits[target] = shot.knownBits.get(target, BigInt(0)) | mask;
     }
 

@@ -118,6 +118,37 @@ if (c == 1) { cx q[{1, 5}], q[{2, 3}]; }"""
             with self.subTest(statements=statements):
                 self.assertIn(message, cli(HEADER + 'qubit[4] q; ' + statements, check=False).stderr)
 
+    def test_sized_bit_arithmetic_in_measurement_feedback(self):
+        program = HEADER + """qubit[2] q; bit m;
+const bit[4] mask = "01_00";
+uint[8] overflow = 0XfF; overflow += 1;
+int[4] signed_bits = int[4](bit[4](uint[4](0o17)));
+bit[4] word = "1001";
+word <<= 1;
+word |= mask;
+word = rotl(word, -1);
+x q[0]; m = measure q[0]; reset q[0];
+if (m && int[4](word) == 3 && popcount(~word) == 2 && overflow == 0 && signed_bits == -1) {
+    x q[1];
+}"""
+        out = json.loads(cli(program, '--clifford-t', '--run', '--cost', '--json').stdout)
+        self.assertEqual([state['basis'] for state in out['run']['statevector']], ['01'])
+        self.assertEqual(out['run']['clbits'], '0011' + '1')
+        self.assertEqual(out['expected-counts']['gate-count']['denominator'], 1)
+
+    def test_numeric_literals_and_constant_functions_specialize_angles(self):
+        source = HEADER + """qubit q;
+const int wide = 0b0010 ** 3 ** 2;
+const int precedence = -2 ** 2;
+if (wide == 512 && precedence == -4 && mod(13, 5) == 3) {
+    rx(4 * arctan(1.0)) q;
+}"""
+        result = json.loads(cli(source, '--clifford-t', '--run', '--dump', '--json').stdout)
+        self.assertNotIn('rx(', result['qasm3'])
+        self.assertEqual([entry['basis'] for entry in result['run']['statevector']], ['1'])
+        bad = cli(HEADER + 'qubit[0b102] q;', check=False)
+        self.assertIn('invalid digit in base 2', bad.stderr)
+
     def test_counted_loops_keep_feedback_and_specialize_only_quantum_operations(self):
         source = HEADER + """qubit[3] q; bit[3] m;
 for int i in [2:-1:0] { p((i+1)*pi/4) q[i]; m[i] = measure q[i]; }

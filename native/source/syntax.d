@@ -66,6 +66,12 @@ private struct Lexer {
             kind = Kind.word;
             do advance();
             while (peek.isAlpha || peek.isDigit || peek == '_' || peek >= 0x80);
+        } else if (c == '0' && (peek(1) == 'b' || peek(1) == 'B' || peek(1) == 'o' ||
+                               peek(1) == 'x' || peek(1) == 'X')) {
+            kind = Kind.integer;
+            advance();
+            advance();
+            while (peek.isDigit || peek.isAlpha || peek == '_') advance();
         } else if (c.isDigit || (c == '.' && peek(1).isDigit)) {
             kind = Kind.integer;
             while (peek.isDigit || peek == '_') advance();
@@ -97,7 +103,11 @@ private struct Lexer {
                           c == '-' || c == '*' || c == '/' || c == '%' || c == '&' ||
                           c == '|' || c == '^') && peek == '=') ||
                         ((c == '&' || c == '|' || c == '<' || c == '>' || c == '*' || c == '+') && peek == c) ||
-                        (c == '-' && peek == '>')) advance();
+                        (c == '-' && peek == '>')) {
+                        auto doubled = peek == c && (c == '<' || c == '>' || c == '*');
+                        advance();
+                        if (doubled && peek == '=') advance();
+                    }
                     break;
                 default:
                     throw new Diagnostic(span, format!"unexpected character %s"(c));
@@ -477,7 +487,8 @@ private struct Parser {
             auto head = reference();
             if (next.text == "=" || next.text == "+=" || next.text == "-=" ||
                 next.text == "*=" || next.text == "/=" || next.text == "%=" ||
-                next.text == "&=" || next.text == "|=" || next.text == "^=") {
+                next.text == "&=" || next.text == "|=" || next.text == "^=" ||
+                next.text == "<<=" || next.text == ">>=" || next.text == "**=") {
                 auto op = take();
                 if (op.text == "=" && accept("measure")) {
                     result = new Statement(Op.measure, span);
@@ -565,7 +576,7 @@ private struct Parser {
             if (power < minimum) return left;
             auto op = take();
             auto span = left.span;
-            auto right = expression(power + 1);
+            auto right = expression(op.text == "**" ? power : power + 1);
             span.end = previous.span.end;
             left = new Expr(ExprKind.binary, span, op.text, left, right);
         }
@@ -583,6 +594,7 @@ private struct Parser {
             case "<<", ">>": return 8;
             case "+", "-": return 9;
             case "*", "/", "%": return 10;
+            case "**": return 11;
             default: return 0;
         }
     }
