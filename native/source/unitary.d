@@ -243,9 +243,12 @@ Euler euler(Matrix matrix) {
     return Euler(theta, arg(matrix.at(1, 0)) - phase, arg(-matrix.at(0, 1)) - phase, phase);
 }
 
-/// Transform the two eigenphases of a U(2) matrix and retain its eigenvectors.
-Matrix transformEigenphases(Matrix matrix, scope double delegate(double) transform) {
-    if (matrix.size > 2) return transformDenseEigenphases(matrix, transform);
+private struct QubitEigenphases {
+    double first, second;
+    double x, y, z, axisLength;
+}
+
+private QubitEigenphases qubitEigenphases(Matrix matrix) {
     assert(matrix.size == 2);
     auto phase = arg(matrix.at(0, 0) * matrix.at(1, 1) - matrix.at(0, 1) * matrix.at(1, 0)) / 2;
     auto scale = cis(-phase);
@@ -256,18 +259,50 @@ Matrix transformEigenphases(Matrix matrix, scope double delegate(double) transfo
     // The norm of the skew part resolves small eigenphase separations
     // more accurately than taking acos of the real trace alone.
     auto angle = cast(double)atan2(axisLength, (a.re + d.re) / 2);
-    auto minus = cis(transform(phase - angle)), plus = cis(transform(phase + angle));
+    return QubitEigenphases(phase - angle, phase + angle, x, y, z, axisLength);
+}
+
+/// Columns of the returned unitary diagonalize the input matrix in phase order.
+Matrix qubitEigenbasis(Matrix matrix, out double[2] phases) {
+    auto spectrum = qubitEigenphases(matrix);
+    phases[0] = spectrum.first;
+    phases[1] = spectrum.axisLength == 0 ? spectrum.first : spectrum.second;
+    if (spectrum.axisLength == 0) return Matrix.identity(2);
+    auto x = spectrum.x / spectrum.axisLength, y = spectrum.y / spectrum.axisLength;
+    auto z = spectrum.z / spectrum.axisLength;
+    // Normalize the larger column of the first eigenphase's projector.
+    Complex64 first, second;
+    if (z >= 0) {
+        first = Complex64(1 + z, 0);
+        second = Complex64(x, y);
+    } else {
+        first = Complex64(x, -y);
+        second = Complex64(1 - z, 0);
+    }
+    auto norm = hypot(abs(first), abs(second));
+    first /= norm;
+    second /= norm;
+    auto basis = Matrix(2);
+    basis.data[0 .. 4] = [first, Complex64(-second.re, second.im), second, Complex64(first.re, -first.im)];
+    return basis;
+}
+
+/// Transform the eigenphases of a unitary matrix and retain its eigenvectors.
+Matrix transformEigenphases(Matrix matrix, scope double delegate(double) transform) {
+    if (matrix.size > 2) return transformDenseEigenphases(matrix, transform);
+    auto spectrum = qubitEigenphases(matrix);
+    auto minus = cis(transform(spectrum.first)), plus = cis(transform(spectrum.second));
     auto result = Matrix(2);
-    if (axisLength == 0) {
+    if (spectrum.axisLength == 0) {
         result.at(0, 0) = result.at(1, 1) = minus;
         return result;
     }
     auto center = (minus + plus) / 2;
     auto difference = (minus - plus) / 2;
-    result.at(0, 0) = center + difference * (z / axisLength);
-    result.at(1, 1) = center - difference * (z / axisLength);
-    result.at(0, 1) = difference * Complex64(x / axisLength, -y / axisLength);
-    result.at(1, 0) = difference * Complex64(x / axisLength, y / axisLength);
+    result.at(0, 0) = center + difference * (spectrum.z / spectrum.axisLength);
+    result.at(1, 1) = center - difference * (spectrum.z / spectrum.axisLength);
+    result.at(0, 1) = difference * Complex64(spectrum.x / spectrum.axisLength, -spectrum.y / spectrum.axisLength);
+    result.at(1, 0) = difference * Complex64(spectrum.x / spectrum.axisLength, spectrum.y / spectrum.axisLength);
     return result;
 }
 

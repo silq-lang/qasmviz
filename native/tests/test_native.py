@@ -1821,7 +1821,7 @@ t q[2*int(a) + int(b)];
         compact = cli(varying_angle, '--clifford-t', '--max-loop-variants=3', '--dump').stdout
         self.assertIn('if (__qasmviz_rotation_', compact)
         power = source.replace('t q[2*int(a) + int(b)]',
-                               'pow(float[64](1+2*int(a)+int(b))/3) @ U(pi/3,0,0) q[2]')
+                               'pow(float[64](1+2*int(a)+int(b))/3) @ U((1+int(a))*pi/3,0,0) q[2]')
         failed = cli(power, '--clifford-t', '--max-loop-variants=3', '--dump', check=False)
         self.assertIn('--max-loop-variants', failed.stderr)
 
@@ -1950,6 +1950,25 @@ pow(int(m)/2.0) @ x q[1];"""
         self.assertEqual(set(state), {'10', '11'})
         self.assertAlmostEqual(state['10'], (1+1j)/2)
         self.assertAlmostEqual(state['11'], (1-1j)/2)
+
+    def test_continuous_powers_of_fixed_one_qubit_gates_lower_with_their_phases(self):
+        if 'Approximate synthesis: available' not in cli('', '--help').stdout:
+            self.skipTest('GridSynth submodule build is disabled')
+        source = HEADER + """input float[64] exponent; qubit[2] q; h q;
+pow(exponent) @ U(0.71,-0.23,0.4) q[1];
+negctrl @ pow(exponent) @ U(0.93,0.4,-0.7) q[0],q[1];
+"""
+        lowered = cli(source, '--clifford-t', '--eps=1e-5', '--max-loop-variants=1', '--dump').stdout
+        self.assertNotIn('pow(', lowered)
+        self.assertIn('if (__qasmviz_rotation_', lowered)
+        for exponent in ('0.45', '-0.52', '17.6', '1e250'):
+            run = ('--input=exponent=' + exponent, '--run', '--json')
+            raw = {v['basis']: complex(v['re'], v['im'])
+                   for v in json.loads(cli(source, *run).stdout)['statevector']}
+            actual = {v['basis']: complex(v['re'], v['im'])
+                      for v in json.loads(cli(lowered, *run).stdout)['statevector']}
+            for basis in raw.keys() | actual.keys():
+                self.assertAlmostEqual(raw.get(basis, 0), actual.get(basis, 0), delta=2e-5)
 
     def test_fractional_euler_powers_specialize_a_classical_exponent(self):
         source = HEADER + """qubit[2] q; x q[0]; bit m = measure q[0];

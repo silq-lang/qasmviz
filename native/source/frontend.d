@@ -23,7 +23,7 @@ import probability : AnalysisUnavailable, ExactVector, ProofBudget, Quadratic;
 import routing : FezLayout;
 import static_costs : staticCosts;
 import timing_constraints : Constraint, minimize;
-import unitary : Complex64, EigenphaseError, Matrix, cis, controlled, euler, eulerGate, fitsUnitary,
+import unitary : Complex64, EigenphaseError, Matrix, cis, controlled, euler, eulerGate, fitsUnitary, qubitEigenbasis,
                  piLiteral, poweredMatrixGate, transformEigenphases, unitary, withPhase;
 import std.complex : arg;
 import std.algorithm : canFind, max, min, sort;
@@ -4905,14 +4905,99 @@ private class Frontend {
         return selector;
     }
 
+    void openRotationBlock(ref typeof(appender!string()) source, Statement stmt) {
+        if (stmt.size is null) {
+            source.put("{\n");
+            return;
+        }
+        auto size = program.source[stmt.size.span.begin .. stmt.size.span.end];
+        string[] addresses;
+        foreach (wire; stmt.wires) addresses ~= program.source[wire.span.begin .. wire.span.end];
+        source.put("box[" ~ size ~ "] {\nbarrier " ~ addresses.join(", ") ~ ";\n");
+    }
+
+    bool capturePoweredRotation(Statement stmt) {
+        if (stmt.modifiers.length != 1 || stmt.modifiers[0].name != "pow" ||
+            stmt.arguments.canFind!(arg => known(arg) is null)) return false;
+        auto exponent = stmt.modifiers[0].parameter;
+        if (gateScalar(exponent) != GateScalar.floating || known(exponent) !is null || !symbolicOperands(stmt))
+            return false;
+        auto name = canonicalName(stmt.name);
+        auto arguments = gateAngles(stmt);
+        Matrix base;
+        if (auto custom = stmt.name in poweredDefinitions) {
+            if (custom.wires.length != 1) return false;
+            try { base = gateMatrix(*custom, arguments, new ProofBudget(options.maxInlineStatements)); }
+            catch (AnalysisUnavailable) { return false; }
+            if (base.at(0, 1) == Complex64(0, 0) && base.at(1, 0) == Complex64(0, 0)) return false;
+        } else {
+            if (!eulerGate(name) && name != "cu") return false;
+            // The regular lowering retains exact symbolic phases for these
+            // diagonal gates. Preserve that path instead of rounding them.
+            if (name != "u2" && arguments[0].exact && arguments[0].turnsOfPi.isInteger() &&
+                arguments[0].turnsOfPi.numerator % 2 == 0) return false;
+            double[] radians;
+            foreach (argument; arguments) radians ~= argument.numeric();
+            base = name == "cu" ? withPhase(unitary("u3", radians[0 .. 3]), radians[3]) : unitary(name, radians);
+        }
+        double[2] phases;
+        auto basis = qubitEigenbasis(base, phases);
+        auto replacement = appender!string;
+        openRotationBlock(replacement, stmt);
+        auto sample = rotationTemporary() ~ "power";
+        replacement.put(format!"float[64] %s = float[64](%s);\n"(
+            sample, program.source[exponent.span.begin .. exponent.span.end]));
+
+        size_t[] temporary;
+        scope(exit) foreach (offset; temporary) selections.remove(offset);
+        auto operands = planGateOperands(stmt, true, temporary);
+        const controlled = stmt.modifier.length != 0;
+        const epsilon = options.epsilon / 4;
+        replacement.put(operands.loop);
+        foreach (lane; 0 .. operands.copies) {
+            auto wires = operands.lane;
+            if (!wires.length) foreach (operand; stmt.wires) wires ~= wireAt(operand, lane);
+            auto target = wires[$-1 .. $];
+            void fixedGate(string gate, Angle[] args, Wire[] operands) {
+                auto synthesis = Synthesis([], stmt.span, rotationApproximation(options.epsilon / 16));
+                synthesis.lower(gate, "", args, operands);
+                writeRotationPrimitives(replacement, stmt.span, synthesis.operations);
+            }
+            void changeBasis(Matrix matrix) {
+                auto angles = euler(matrix);
+                fixedGate("u3", [angleFromRadians(angles.theta), angleFromRadians(angles.phi),
+                                 angleFromRadians(angles.lambda)], target);
+                fixedGate("gphase", [angleFromRadians(angles.phase)], []);
+            }
+            if (stmt.modifier == "negctrl") fixedGate("x", [], wires[0 .. 1]);
+            changeBasis(basis.conjugateTranspose());
+            foreach (i, phase; phases) {
+                auto principal = principalPhase(phase);
+                if (principal == 0) continue;
+                auto argument = format!"(%.17g) * %s"(principal, sample);
+                if (controlled && i == 0) fixedGate("x", [], target);
+                writeSelectedRotation(replacement, stmt.span, controlled ? "cp" : "gphase",
+                    controlled ? "" : i == 0 ? "negctrl" : "ctrl", wires, 2, epsilon, argument);
+                if (controlled && i == 0) fixedGate("x", [], target);
+            }
+            changeBasis(basis);
+            if (stmt.modifier == "negctrl") fixedGate("x", [], wires[0 .. 1]);
+        }
+        if (operands.loop.length) replacement.put("}\n}\n");
+        replacement.put("}");
+        rotationEdits ~= Edit(stmt.span, replacement.data);
+        return true;
+    }
+
     bool captureAngleRotation(Statement stmt) {
         auto name = canonicalName(stmt.name);
+        if (stmt.modifiers.length) return capturePoweredRotation(stmt);
         const euler = ["U", "u2", "u3", "cu", "cu3"].canFind(name) &&
             (!stmt.modifier.length || ["U", "u2", "u3"].canFind(name));
         const axial = ["p", "u1", "rx", "ry", "rz", "cp", "cu1", "crx", "cry", "crz",
                        "rxx", "ryy", "rzz", "gphase"].canFind(name) &&
             (!stmt.modifier.length || ["p", "u1", "rx", "ry", "rz", "rxx", "ryy", "rzz", "gphase"].canFind(name));
-        if (stmt.modifiers.length || !stmt.wires.length || !euler && !axial)
+        if (!stmt.wires.length || !euler && !axial)
             return false;
         auto argument = stmt.arguments[0];
         const fixed = !euler && gateScalar(argument) == GateScalar.exactAngle ? fixedAngleWidth(argument) : 0;
@@ -4935,12 +5020,7 @@ private class Frontend {
         scope(exit) foreach (offset; temporary) selections.remove(offset);
         auto operands = planGateOperands(stmt, true, temporary);
         auto replacement = appender!string;
-        if (stmt.size !is null) {
-            auto size = program.source[stmt.size.span.begin .. stmt.size.span.end];
-            string[] addresses;
-            foreach (wire; stmt.wires) addresses ~= program.source[wire.span.begin .. wire.span.end];
-            replacement.put("box[" ~ size ~ "] {\nbarrier " ~ addresses.join(", ") ~ ";\n");
-        } else replacement.put("{\n");
+        openRotationBlock(replacement, stmt);
         string selector;
         RotationParameter[] values;
         if (euler) values = captureEulerArguments(replacement, stmt, name, angles);
@@ -5207,7 +5287,7 @@ private class Frontend {
         }
     }
 
-    GateArguments gateArguments(Statement stmt, Shot shot = null, ProofBudget matrixBudget = null) {
+    Angle[] gateAngles(Statement stmt, Shot shot = null) {
         Angle[] angles;
         const customGate = stmt.name in poweredDefinitions;
         foreach (i, arg; stmt.arguments) {
@@ -5227,6 +5307,11 @@ private class Frontend {
             // before they reach an operation with a known period.
             angles ~= customGate is null ? angle.reduced(rotationPeriod(stmt.name, i)) : angle;
         }
+        return angles;
+    }
+
+    GateArguments gateArguments(Statement stmt, Shot shot = null, ProofBudget matrixBudget = null) {
+        auto angles = gateAngles(stmt, shot);
         if (!stmt.modifiers.length) return GateArguments(angles);
         Matrix base;
         if (auto custom = stmt.name in poweredDefinitions) {
@@ -5355,10 +5440,7 @@ private class Frontend {
                     if (wrapped <= -fraction.denominator) wrapped += 2 * fraction.denominator;
                     phase = Angle(Rational(wrapped, fraction.denominator) * *exponent.exact);
                 } else {
-                    enum pi = cast(double)PI;
-                    auto principal = remainder(phase.numeric(), 2 * pi);
-                    if (principal <= -pi) principal = pi;
-                    auto lifted = principal * exponent.value;
+                    auto lifted = principalPhase(phase.numeric()) * exponent.value;
                     if (!isFinite(lifted)) throw new SynthesisError(mod.span, "gate power angle is out of range");
                     phase = Angle(lifted);
                 }
@@ -5367,6 +5449,12 @@ private class Frontend {
         }
 
         return &transform;
+    }
+
+    static double principalPhase(double phase) {
+        enum pi = cast(double)PI;
+        auto principal = remainder(phase, 2 * pi);
+        return principal <= -pi ? pi : principal;
     }
 
     Angle[] poweredEuler(Statement stmt, Angle[] angles, Matrix baseMatrix, scope Angle delegate(Angle) transform) {
