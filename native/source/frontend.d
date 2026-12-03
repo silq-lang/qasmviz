@@ -196,6 +196,19 @@ private struct DyadicAngle {
     size_t width;
 }
 
+private struct RotationParameter {
+    Angle constant;
+    string runtime;
+    size_t bits;
+    int period;
+
+    RotationParameter half() const {
+        if (bits) return RotationParameter(Angle.init, runtime, bits, period / 2);
+        if (runtime.length) return RotationParameter(Angle.init, "(" ~ runtime ~ ")/2");
+        return RotationParameter(constant.half());
+    }
+}
+
 private struct IntegerComparison {
     Binding variable;
     Number* limit;
@@ -4290,37 +4303,75 @@ private class Frontend {
         }
     }
 
-    void writeEulerRotation(ref typeof(appender!string()) source, Statement stmt, string name, Wire[] wires) {
-        struct Parameter {
-            Angle constant;
-            string runtime;
-            Parameter half() const {
-                return runtime.length ? Parameter(Angle.init, "(" ~ runtime ~ ")/2") : Parameter(constant.half());
-            }
+    size_t fixedAngleWidth(Expr expression) {
+        if (expression.kind == ExprKind.cast_)
+            return expression.castType == Type.angle && !expression.castDimensions.length ?
+                castWidths.get(expression, 0) : 0;
+        if (expression.kind == ExprKind.name || expression.kind == ExprKind.index) {
+            auto source = arraySource(expression);
+            if (source !is null && source.type == Type.angle &&
+                (expression.kind == ExprKind.name ? !source.dimensions.length :
+                 axes(expression.right).length == source.dimensions.length &&
+                 !axes(expression.right).canFind!slice && symbolicIndex(expression)))
+                return source.valueWidth;
         }
-        Parameter[] values;
-        foreach (argument; stmt.arguments) {
+        if (expression.kind == ExprKind.unary && ["-", "~"].canFind(expression.text))
+            return fixedAngleWidth(expression.left);
+        if (expression.kind == ExprKind.binary) {
+            if (["<<", ">>"].canFind(expression.text)) return fixedAngleWidth(expression.left);
+            if (["+", "-", "&", "|", "^"].canFind(expression.text))
+                return max(fixedAngleWidth(expression.left), fixedAngleWidth(expression.right));
+        }
+        return 0;
+    }
+
+    string writeFixedSelector(ref typeof(appender!string()) source, Expr expression, size_t width) {
+        if (expression.kind == ExprKind.name) return expression.text;
+        auto selector = rotationTemporary() ~ "angle";
+        auto value = program.source[expression.span.begin .. expression.span.end];
+        source.put(format!"angle[%s] %s = %s;\n"(width, selector, value));
+        return selector;
+    }
+
+    RotationParameter[] captureEulerArguments(ref typeof(appender!string()) source, Statement stmt, string name,
+                                               DyadicAngle[] dyadics) {
+        RotationParameter[] values;
+        foreach (i, argument; stmt.arguments) {
             if (auto number = known(argument)) {
-                values ~= Parameter(number.inPi || number.zero ? Angle(number.value) : angleFromRadians(asDouble(number)));
+                values ~= RotationParameter(number.inPi || number.zero ? Angle(number.value) : angleFromRadians(asDouble(number)));
+            } else if (auto width = fixedAngleWidth(argument)) {
+                values ~= RotationParameter(Angle.init, writeFixedSelector(source, argument, width), width, 2);
+            } else if (dyadics[i].width) {
+                auto period = i == 0 && name != "u2" ? 4 : 2;
+                values ~= RotationParameter(Angle.init, writeDyadicSelector(source, dyadics[i], period),
+                                            dyadics[i].width, period);
             } else {
                 auto variable = rotationTemporary() ~ "argument";
                 auto expression = program.source[argument.span.begin .. argument.span.end];
                 source.put(format!"float[64] %s = float[64](%s);\n"(variable, expression));
-                values ~= Parameter(Angle.init, variable);
+                values ~= RotationParameter(Angle.init, variable);
             }
         }
-        auto theta = name == "u2" ? Parameter(Angle(Rational(1) / Rational(2))) : values[0];
+        return values;
+    }
+
+    void writeEulerRotation(ref typeof(appender!string()) source, Statement stmt, string name, Wire[] wires,
+                            RotationParameter[] values) {
+        auto theta = name == "u2" ? RotationParameter(Angle(Rational(1) / Rational(2))) : values[0];
         auto phi = values[name == "u2" ? 0 : 1], lambda = values[name == "u2" ? 1 : 2];
         const controlled = wires.length == 2;
         const epsilon = options.epsilon / 4;
 
-        void emit(string gate, Parameter value, Wire[] operands, int period = 2) {
+        void emit(string gate, RotationParameter value, Wire[] operands, int period = 2) {
             if (value.runtime.length) {
-                if (gate == "gphase") source.put("gphase(" ~ value.runtime ~ ");\n");
+                if (value.bits)
+                    writeSelectedRotation(source, stmt.span, gate, "", operands, value.period, epsilon,
+                                          value.runtime, value.bits);
+                else if (gate == "gphase") source.put("gphase(" ~ value.runtime ~ ");\n");
                 else writeSelectedRotation(source, stmt.span, gate, "", operands, period, epsilon, value.runtime);
             } else {
                 auto synthesis = Synthesis([], stmt.span, rotationApproximation(epsilon));
-                synthesis.lower(gate, "", [value.constant], operands);
+                synthesis.lower(gate, "", [value.constant.reduced(period)], operands);
                 writeRotationPrimitives(source, stmt.span, synthesis.operations);
             }
         }
@@ -4418,18 +4469,20 @@ private class Frontend {
         if (stmt.modifiers.length || !stmt.wires.length || !euler && !axial)
             return false;
         auto argument = stmt.arguments[0];
-        auto input = argument.kind == ExprKind.name ? reads.get(argument, null) : null;
-        const fixed = !euler && input !is null && input.type == Type.angle && input.valueWidth && input.valueWidth <= 4096;
+        const fixed = !euler && gateScalar(argument) == GateScalar.exactAngle ? fixedAngleWidth(argument) : 0;
         auto period = fixed ? 2 : rotationPeriod(name);
         auto dyadic = axial && !fixed ? dyadicAngle(argument, period) : DyadicAngle.init;
+        DyadicAngle[] dyadics;
         if (!fixed && !dyadic.width) {
-            bool continuous;
-            foreach (value; stmt.arguments) {
+            bool selectable;
+            foreach (i, value; stmt.arguments) {
                 auto scalar = gateScalar(value);
                 if (scalar == GateScalar.invalid || scalar == GateScalar.complex_) return false;
-                continuous |= scalar == GateScalar.floating && known(value) is null;
+                if (euler) dyadics ~= dyadicAngle(value, i == 0 && name != "u2" ? 4 : 2);
+                selectable |= known(value) is null && (scalar == GateScalar.floating ||
+                    euler && (fixedAngleWidth(value) || dyadics[i].width));
             }
-            if (!continuous) return false;
+            if (!selectable) return false;
         }
         if (!symbolicOperands(stmt)) return false;
         size_t[] temporary;
@@ -4442,16 +4495,20 @@ private class Frontend {
             foreach (wire; stmt.wires) addresses ~= program.source[wire.span.begin .. wire.span.end];
             replacement.put("box[" ~ size ~ "] {\nbarrier " ~ addresses.join(", ") ~ ";\n");
         } else replacement.put("{\n");
-        auto selector = fixed ? input.name : program.source[argument.span.begin .. argument.span.end];
-        if (dyadic.width) selector = writeDyadicSelector(replacement, dyadic, period);
+        string selector;
+        RotationParameter[] values;
+        if (euler) values = captureEulerArguments(replacement, stmt, name, dyadics);
+        else if (fixed) selector = writeFixedSelector(replacement, argument, fixed);
+        else if (dyadic.width) selector = writeDyadicSelector(replacement, dyadic, period);
+        else selector = program.source[argument.span.begin .. argument.span.end];
         replacement.put(operands.loop);
         foreach (lane; 0 .. operands.copies) {
             Wire[] wires;
             foreach (operand; stmt.wires) wires ~= wireAt(operand, lane);
-            if (euler) writeEulerRotation(replacement, stmt, name, wires);
+            if (euler) writeEulerRotation(replacement, stmt, name, wires, values);
             else {
                 writeSelectedRotation(replacement, stmt.span, name, stmt.modifier, wires, period,
-                                      options.epsilon, selector, fixed ? input.valueWidth : dyadic.width);
+                                      options.epsilon, selector, fixed ? fixed : dyadic.width);
             }
         }
         if (operands.loop.length) replacement.put("}\n}\n");
@@ -4517,7 +4574,7 @@ private class Frontend {
             auto inner = gateScalar(expression.left);
             if (expression.text == "-") return inner;
             if (inner != GateScalar.invalid && expression.text == "!") return GateScalar.integral;
-            if (inner == GateScalar.integral && expression.text == "~") return inner;
+            if ((inner == GateScalar.integral || inner == GateScalar.exactAngle) && expression.text == "~") return inner;
             return GateScalar.invalid;
         }
         if (expression.kind != ExprKind.binary) return GateScalar.invalid;
@@ -4526,8 +4583,11 @@ private class Frontend {
         if (expression.text == "**") return gatePower(left, right, expression.right);
         if (["+", "-", "*", "/", "%"].canFind(expression.text)) return max(left, right);
         if (["==", "!=", "<", "<=", ">", ">=", "&&", "||"].canFind(expression.text)) return GateScalar.integral;
-        if (["&", "|", "^", "<<", ">>"].canFind(expression.text) && left == GateScalar.integral && right == left)
-            return left;
+        if (["<<", ">>"].canFind(expression.text) && right == GateScalar.integral &&
+            (left == GateScalar.integral || left == GateScalar.exactAngle)) return left;
+        if (["&", "|", "^"].canFind(expression.text) &&
+            (left == GateScalar.integral || left == GateScalar.exactAngle) &&
+            (right == GateScalar.integral || right == GateScalar.exactAngle)) return max(left, right);
         return GateScalar.invalid;
     }
 

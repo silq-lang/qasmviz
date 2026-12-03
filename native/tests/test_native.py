@@ -172,6 +172,24 @@ p(a*pi/2 + b*b*pi/4) q;
                     self.assertEqual(a['basis'], b['basis'])
                     self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), delta=3e-5)
 
+    def test_fixed_point_and_integer_euler_gates_lower_without_approximate_synthesis(self):
+        source = HEADER + """input angle[2] turn; input int[128] n; qubit[2] q; h q;
+array[angle[2], 2] offsets = {pi/2, -pi/2};
+U(n*n*pi/4, offsets[n % 2], -turn) q[1];
+ctrl @ U(turn, pi, -turn) q[0],q[1];
+"""
+        lowered = cli(source, '--clifford-t', '--max-loop-variants=1', '--dump').stdout
+        self.assertIn('angle[2] __qasmviz_rotation_', lowered)
+        self.assertIn('turn[0]', lowered)
+        self.assertIn('uint[4](int(n*n))', lowered)
+        for turn in ('0', 'pi/2', 'pi', '3*pi/2'):
+            run = ('--input=turn=' + turn, '--input=n=9', '--run', '--json')
+            raw = json.loads(cli(source, *run).stdout)['statevector']
+            actual = json.loads(cli(lowered, *run).stdout)['statevector']
+            for a, b in zip(raw, actual, strict=True):
+                self.assertEqual(a['basis'], b['basis'])
+                self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']))
+
     def test_runtime_clifford_t_rotations_broadcast_on_fixed_and_runtime_ranges(self):
         if 'Approximate synthesis: available' not in cli('', '--help').stdout:
             self.skipTest('GridSynth submodule build is disabled')
