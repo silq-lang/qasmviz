@@ -840,6 +840,25 @@ t q[2*int(a) + int(b)];
         failed = cli(varying_angle, '--clifford-t', '--max-loop-variants=3', '--dump', check=False)
         self.assertIn('--max-loop-variants', failed.stderr)
 
+    def test_portable_targets_lower_one_symbolic_broadcast_range_to_a_loop(self):
+        source = HEADER + """input int first; input int last; input int stride;
+qubit[7] q; x q[0];
+x q[first:stride:last];
+ctrl @ s q[0], q[first:stride:last];
+"""
+        report = json.loads(cli(source, '--clifford-t', '--dump', '--cost', '--json').stdout)
+        self.assertIn('for int ', report['qasm3'])
+        self.assertEqual(report['t-count'], {'lower': 3, 'upper': 21})
+        for first, last, stride in ((1, 6, 2), (-2, 1, -2)):
+            with self.subTest(stride=stride):
+                inputs = ('--input', f'first={first}', '--input', f'last={last}', '--input', f'stride={stride}')
+                raw = json.loads(cli(source, *inputs, '--run', '--json').stdout)
+                compiled = json.loads(cli(report['qasm3'], *inputs, '--run', '--json').stdout)
+                [expected] = raw['statevector']
+                [actual] = compiled['statevector']
+                self.assertEqual(actual['basis'], expected['basis'])
+                self.assertAlmostEqual(complex(actual['re'], actual['im']), complex(expected['re'], expected['im']))
+
     def test_transpilation_tracks_small_result_sets_in_wide_classical_variables(self):
         source = HEADER + """qubit[4] q; h q[0]; bit m = measure q[0];
 int[64] address = 1;

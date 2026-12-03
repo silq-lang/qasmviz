@@ -241,6 +241,7 @@ private class Frontend {
     bool inferGateValues;
     ValueDomains[] branchValues;
     string calibrationLanguage;
+    string rangeIndexPrefix;
     size_t includeEnd;
     bool[string] definitionsNeeded;
     CliffordBasis canonical;
@@ -2766,7 +2767,7 @@ private class Frontend {
         string replacement;
         try {
             if (!runtime.length) {
-                replacement = lower(stmt, loweredCounts);
+                replacement = lower(stmt, loweredCounts, targeted && !options.hardware.isFez && symbolicOperands(stmt));
             } else {
                 result.dynamic = true;
                 replacement = specialize(stmt, runtime, parameters, loweredCounts);
@@ -2808,6 +2809,19 @@ private class Frontend {
         return symbolicIndex(expression.left) && symbolicIndex(expression.right);
     }
 
+    bool symbolicOperands(Statement stmt) {
+        size_t ranges;
+        bool vector;
+        foreach (operand; stmt.wires) {
+            if (!symbolicIndex(operand.index)) return false;
+            if (auto selected = operand.span.begin in selections) vector |= selected.length > 1;
+            else if (slice(operand.index)) {
+                if (operand.index.kind != ExprKind.range || ++ranges > 1) return false;
+            } else if (operand.index is null) vector |= requireBinding(operand).size > 1;
+        }
+        return !ranges || !vector;
+    }
+
     string specialize(Statement stmt, Binding[] runtime, Binding[] parameters, ref Bound[string] counts) {
         GateDomain[] plan(Binding[] inputs) {
             GateDomain[] domains;
@@ -2831,8 +2845,7 @@ private class Frontend {
             domains = plan(runtime);
             if (!domains.length) return "";
         } catch (SynthesisError exc) {
-            if (!targeted || options.hardware.isFez || runtime.length == parameters.length ||
-                stmt.wires.canFind!(wire => slice(wire.index) && wire.span.begin !in selections || !symbolicIndex(wire.index)))
+            if (!targeted || options.hardware.isFez || runtime.length == parameters.length || !symbolicOperands(stmt))
                 throw exc;
             // The portable gate identities also hold on a runtime-selected
             // wire. Only values that change the operation need specialization.
@@ -3074,11 +3087,36 @@ private class Frontend {
         }
     }
 
+    string rangeLoop(Reference operand, size_t width, string index) {
+        auto parts = operand.index.arguments;
+        auto first = index ~ "_first", step = index ~ "_step", last = index ~ "_last";
+        string text(Expr item) { return program.source[item.span.begin .. item.span.end]; }
+        auto opening = appender!string();
+        opening.put("{\nint " ~ step ~ " = " ~ (parts[1] is null ? "1" : "int(" ~ text(parts[1]) ~ ")") ~ ";\n");
+        void endpoint(string name, Expr expression, size_t forward, size_t backward) {
+            if (expression is null) {
+                opening.put(format!"int %s = %s;\nif (%s < 0) { %s = %s; }\n"(name, forward, step, name, backward));
+            } else {
+                opening.put(format!"int %s = int(%s);\nif (%s < 0) { %s += %s; }\n"(name, text(expression), name, name, width));
+            }
+        }
+        endpoint(first, parts[0], 0, width - 1);
+        endpoint(last, parts[2], width - 1, 0);
+        opening.put(format!"for int %s in [%s:%s:%s] {\n"(index, first, step, last));
+        return opening.data;
+    }
+
     string lower(Statement stmt, ref Bound[string] counts, bool symbolic = false) {
         size_t[] temporary;
         scope(exit) foreach (offset; temporary) selections.remove(offset);
         size_t[string] symbols;
         size_t copies = 1;
+        size_t maximum = 1;
+        string loop;
+        void useSymbol(size_t offset, string name) {
+            if (name !in symbols) symbols[name] = size_t.max - symbols.length;
+            selections[offset] = [Wire(symbols[name], name)];
+        }
         foreach (operand; stmt.wires) {
             auto offset = operand.span.begin;
             auto binding = requireBinding(operand);
@@ -3087,16 +3125,23 @@ private class Frontend {
                 if (offset !in selections) {
                     try {
                         selections[offset] = selectedWires(operand, binding, null);
-                        temporary ~= offset;
                     } catch (AnalysisUnavailable) {
-                        throw new SynthesisError(operand.span, "gate selection needs finite classical indices");
+                        if (!symbolic || operand.index.kind != ExprKind.range || loop.length)
+                            throw new SynthesisError(operand.span, "gate selection needs finite classical indices");
+                        if (!rangeIndexPrefix.length) {
+                            rangeIndexPrefix = "__qasmviz_lane_";
+                            while (program.source.canFind(rangeIndexPrefix)) rangeIndexPrefix ~= "_";
+                        }
+                        auto index = format!"%s%s"(rangeIndexPrefix, offset);
+                        loop = rangeLoop(operand, binding.size, index);
+                        maximum = binding.size;
+                        useSymbol(offset, operand.name ~ "[" ~ index ~ "]");
                     }
+                    temporary ~= offset;
                 }
                 width = selections[offset].length;
             } else if (symbolic && operand.index !is null && known(operand.index) is null) {
-                auto name = program.source[offset .. operand.span.end];
-                if (name !in symbols) symbols[name] = size_t.max - symbols.length;
-                selections[offset] = [Wire(symbols[name], name)];
+                useSymbol(offset, program.source[offset .. operand.span.end]);
                 temporary ~= offset;
             }
             if (width != 1) {
@@ -3139,7 +3184,12 @@ private class Frontend {
                 }
             }
         }
-        return replacement.data;
+        if (!loop.length) return replacement.data;
+        foreach (ref bound; counts) {
+            if (bound.upper > ulong.max / maximum) bound.unknownUpper = true;
+            else bound.upper *= maximum;
+        }
+        return loop ~ replacement.data ~ "}\n}\n";
     }
 
     static JSONValue fraction(Quadratic value) {
