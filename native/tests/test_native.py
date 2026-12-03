@@ -322,6 +322,21 @@ if (flags[2] && flags[3]) { x last; }
             self.assertEqual([entry['basis'] for entry in report['run']['statevector']], ['000000'])
             self.assertEqual(json.loads(cli(report['qasm3'], '--run', '--json').stdout), report['run'])
 
+    def test_runtime_range_alias_snapshots_bounds_stride_and_scalar_projections(self):
+        source = HEADER + """qubit[6] q;
+int lo=1; int hi=4; int stride=2;
+let selected = q[lo:stride:hi];
+lo=0; hi=5; stride=1;
+x selected;
+int i=-1; let last = selected[i]; reset last;
+output bit observed; observed = measure selected[0];
+"""
+        for flags in ([], ['--clifford-t']):
+            result = json.loads(cli(source, *flags, '--run', '--dump', '--json').stdout)
+            self.assertEqual([entry['basis'] for entry in result['run']['statevector']], ['010000'])
+            self.assertEqual(result['run']['outputs'], {'observed': 1})
+            self.assertEqual(json.loads(cli(result['qasm3'], '--run', '--json').stdout), result['run'])
+
     def test_classical_aliases_share_the_original_measurement_storage(self):
         preparation = HEADER + """qubit[3] q; bit[2] pair; bit separate;
 let flags = pair[1] ++ separate;

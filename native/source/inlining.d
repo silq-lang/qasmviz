@@ -19,8 +19,8 @@ private bool needsExpansion(Statement[] statements, bool legacyU) {
         if (stmt.op == Op.alias_ && stmt.wires.length == 1) {
             auto index = stmt.wires[0].index;
             if (scalarIndex(index) && index.kind != ExprKind.integer ||
-                index !is null && index.kind == ExprKind.set &&
-                index.arguments.canFind!(item => item.kind != ExprKind.integer)) return true;
+                index !is null && (index.kind == ExprKind.set || index.kind == ExprKind.range) &&
+                index.arguments.canFind!(item => item !is null && item.kind != ExprKind.integer)) return true;
         }
         if (stmt.op == Op.subroutine || stmt.op == Op.gateDef || stmt.modifiers.length ||
             (legacyU && stmt.op == Op.gate && stmt.name == "U") ||
@@ -74,6 +74,11 @@ private struct Name {
     string[] capturedArrayIndices;
     string[] capturedRegisterIndices;
     size_t capturedRegisterWidth;
+    CapturedRange capturedRange;
+}
+
+private struct CapturedRange {
+    string first, step, last, length;
 }
 
 private struct QubitRegion {
@@ -312,6 +317,17 @@ private class Expander {
     string selected(string name, Expr index, Span span, Name[string] names, bool runtime = false, bool snapshot = false) {
         auto actual = visibleName(name, span, names);
         if (actual.arrayView.length) return renderArrayView(actual, index, span, names, runtime, snapshot);
+        if (actual.capturedRange.first.length) {
+            auto range = actual.capturedRange;
+            if (index is null) return format!"%s[%s:%s:%s]"(actual.text, range.first, range.step, range.last);
+            if (scalarIndex(index))
+                return actual.text ~ "[" ~ capturedRangeIndex(actual, expr(index, names, runtime, snapshot)) ~ "]";
+            if (index.kind != ExprKind.set)
+                throw new Diagnostic(span, "a runtime register range supports scalar and index-set projections");
+            string[] selected;
+            foreach (item; index.arguments) selected ~= capturedRangeIndex(actual, expr(item, names, runtime, snapshot));
+            return actual.text ~ "[{" ~ selected.join(", ") ~ "}]";
+        }
         if (actual.capturedRegisterIndices.length) {
             if (scalarIndex(index))
                 return actual.text ~ "[" ~ capturedRegisterIndex(actual, index, names, runtime, snapshot) ~ "]";
@@ -414,7 +430,7 @@ private class Expander {
                     if (stmt.name in locals || top && stmt.name in definitions)
                         throw new Diagnostic(stmt.span, "duplicate declaration of " ~ stmt.name);
                     locals[stmt.name] = true;
-                    if (captureSetAlias(stmt, names) || captureScalarAlias(stmt, names)) break;
+                    if (captureRangeAlias(stmt, names) || captureSetAlias(stmt, names) || captureScalarAlias(stmt, names)) break;
                     auto binding = top ? stmt.name : fresh();
                     annotate(stmt);
                     line("let " ~ binding ~ " = " ~ wires(stmt.wires, names).join(" ++ ") ~ ";");
@@ -593,25 +609,86 @@ private class Expander {
             return true;
         }
         if ((base.type != Type.qubit && base.type != Type.bit) || !base.register || !scalarIndex(operand.index) ||
-            !base.capturedRegisterIndices.length && integerConstant(operand.index, names) !is null) return false;
+            !base.capturedRange.first.length && !base.capturedRegisterIndices.length &&
+            integerConstant(operand.index, names) !is null) return false;
         // A reference must retain its selected element after the index variable changes.
+        string address() {
+            if (base.capturedRange.first.length) return capturedRangeIndex(base, value(operand.index, names));
+            if (base.capturedRegisterIndices.length) return capturedRegisterIndex(base, operand.index, names, true, false);
+            return value(operand.index, names);
+        }
         auto snapshot = fresh();
         if (stmt.annotations.length) {
             line("int " ~ snapshot ~ ";");
             annotate(stmt);
             line("{");
-            auto index = base.capturedRegisterIndices.length ?
-                capturedRegisterIndex(base, operand.index, names, true, false) : value(operand.index, names);
-            line(snapshot ~ " = " ~ index ~ ";");
+            line(snapshot ~ " = " ~ address() ~ ";");
             line("}");
         } else {
-            auto index = base.capturedRegisterIndices.length ?
-                capturedRegisterIndex(base, operand.index, names, true, false) : value(operand.index, names);
-            line("int " ~ snapshot ~ " = " ~ index ~ ";");
+            line("int " ~ snapshot ~ " = " ~ address() ~ ";");
         }
         auto alias_ = Name(base.text ~ "[" ~ snapshot ~ "]", base.type, false, true);
         alias_.scalarSelection = true;
         names[stmt.name] = alias_;
+        return true;
+    }
+
+    static string capturedRangeIndex(Name view, string raw) {
+        auto range = view.capturedRange;
+        auto index = "int(" ~ raw ~ ")";
+        auto normalized = format!"(%s + %s*int(%s < 0))"(index, range.length, index);
+        auto valid = format!"int(0 <= %s && %s < %s)"(normalized, normalized, range.length);
+        return format!"((%s + %s*%s)*%s + %s*(1-%s))"(range.first, range.step, normalized, valid,
+                                                     view.capturedRegisterWidth, valid);
+    }
+
+    bool captureRangeAlias(Statement stmt, ref Name[string] names) {
+        if (stmt.wires.length != 1) return false;
+        auto operand = stmt.wires[0];
+        auto base = names.get(operand.name, Name.init);
+        auto index = operand.index;
+        if (index is null && base.capturedRange.first.length) {
+            if (stmt.annotations.length) {
+                annotate(stmt);
+                line("{}");
+            }
+            names[stmt.name] = base;
+            return true;
+        }
+        if (!base.register || !base.extent || base.capturedRegisterIndices.length ||
+            index is null || index.kind != ExprKind.range ||
+            !index.arguments.canFind!(item => item !is null && integerConstant(item, names) is null))
+            return false;
+        auto range = CapturedRange(fresh(), fresh(), fresh(), fresh());
+        auto names_ = [range.first, range.step, range.last, range.length];
+        if (stmt.annotations.length) {
+            foreach (name; names_) line("int " ~ name ~ ";");
+            annotate(stmt);
+            line("{");
+        }
+        auto type = stmt.annotations.length ? "" : "int ";
+        auto defaults = ["0", "1", format!"%s"(base.extent - 1)];
+        foreach (i, part; index.arguments) {
+            auto initializer = part is null ? defaults[i] : value(part, names);
+            line(type ~ names_[i] ~ " = " ~ initializer ~ ";");
+        }
+        auto extent = format!"%s"(base.extent);
+        auto end = defaults[2];
+        if (index.arguments[0] is null) line(range.first ~ " = " ~ end ~ "*int(" ~ range.step ~ " < 0);");
+        else line(range.first ~ " += " ~ extent ~ "*int(" ~ range.first ~ " < 0);");
+        if (index.arguments[2] is null) line(range.last ~ " = " ~ end ~ "*int(" ~ range.step ~ " >= 0);");
+        else line(range.last ~ " += " ~ extent ~ "*int(" ~ range.last ~ " < 0);");
+        line(type ~ range.length ~ " = (" ~ range.last ~ " - " ~ range.first ~ ")/" ~ range.step ~ " + 1;");
+        auto invalid = format!"(%s < 0 || %s >= %s || %s < 0 || %s >= %s || (%s > 0 && %s > %s) || (%s < 0 && %s < %s))"(
+            range.first, range.first, extent, range.last, range.last, extent,
+            range.step, range.first, range.last, range.step, range.first, range.last);
+        line(range.length ~ " *= 1-int" ~ invalid ~ ";");
+        if (stmt.annotations.length) line("}");
+        base.capturedRegisterWidth = base.extent;
+        base.capturedRange = range;
+        base.extent = 0;
+        base.qubits = [];
+        names[stmt.name] = base;
         return true;
     }
 
