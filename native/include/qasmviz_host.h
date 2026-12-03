@@ -31,13 +31,16 @@ int qasmviz_host_call_v1(const char *name, const char *arguments,
                         const char **reply, size_t *reply_size);
 
 /*
- * Optional ideal simulation model for a pulse-only gate. context is a JSON
- * object containing grammar, the selected defcal source in definition,
+ * Optional ideal simulation model for a pulse-only gate or readout. context
+ * is a JSON object containing kind (gate or readout), grammar, the selected defcal source in definition,
  * qubits in operand order, arguments encoded as above, and duration or null.
  *
  * Return a JSON object with unitary set to null for identity or to a square
  * matrix of complex values. The first quantum operand is the low bit of
- * matrix indices. The status and reply buffer follow the extern convention.
+ * matrix indices. For a readout include a measurement object with operand
+ * (a zero-based operand index) and zero and one (the two typed results).
+ * A named value-returning calibration can instead return a constant result.
+ * The status and reply buffer follow the extern convention.
  */
 int qasmviz_pulse_call_v1(const char *name, const char *context,
                          const char **reply, size_t *reply_size);

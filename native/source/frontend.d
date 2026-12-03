@@ -438,7 +438,7 @@ private class Frontend {
     bool[Statement] pulseGates;
     Statement anyMeasureCalibration;
     Statement[size_t] physicalMeasureCalibrations;
-    bool[Statement] calibratedMeasurements;
+    Statement[Statement] calibratedMeasurements;
     PoweredDefinition[string] poweredDefinitions;
     ParametricGate[][Statement] parametricGates;
     bool[string] localNames;
@@ -2106,10 +2106,10 @@ private class Frontend {
         auto pulse = operand.name.isPhysical ?
             physicalMeasureCalibrations.get(requireBinding(operand).first, anyMeasureCalibration) : anyMeasureCalibration;
         if (pulse !is null) {
-            if (targeted || options.simulate)
+            if (targeted || options.simulate && (options.host is null || !options.host.supportsPulses()))
                 throw new Diagnostic(stmt.span, "calibrated measurement requires its pulse backend");
             opaquePulses = result.dynamic = true;
-            calibratedMeasurements[stmt] = true;
+            calibratedMeasurements[stmt] = pulse;
             add(counts, "t-count", Bound(0, 0, true));
             if (!target.name.length) return measured;
             auto binding = requireBinding(target);
@@ -2315,7 +2315,12 @@ private class Frontend {
 
     void checkCalibrationResult(Statement stmt, ref Bound[string] counts) {
         auto call = stmt.quantumCall;
-        foreach (operand; stmt.wires) operandWidth(operand, Type.qubit);
+        Bound copies = Bound(1, 1);
+        foreach (operand; stmt.wires) {
+            auto width = operandWidth(operand, Type.qubit);
+            copies.lower = max(copies.lower, width.lower);
+            copies.upper = max(copies.upper, width.upper);
+        }
         foreach (argument; call.arguments) checkExpr(argument);
         auto matches = matchingCalibrations(call.text, call.arguments, stmt.wires, true, true);
         if (!matches.length)
@@ -2329,10 +2334,10 @@ private class Frontend {
         foreach (match; matches)
             if (type != match.result.type)
                 throw new Diagnostic(call.span, "assignment target must match its calibration return type");
-        if (targeted || options.simulate)
+        if (targeted || options.simulate && (options.host is null || !options.host.supportsPulses()))
             throw new Diagnostic(call.span, "calibration " ~ call.text ~ " requires its pulse backend");
         opaquePulses = result.dynamic = true;
-        add(counts, "measurements", 1);
+        add(counts, "measurements", copies);
         add(counts, "t-count", 0);
         counts["t-count"].unknownUpper = true;
     }
@@ -6614,7 +6619,11 @@ private class Frontend {
                     continue;
                 }
                 executionBudget.spend(1);
-                if (stmt.quantumCall !is null || stmt in calibratedMeasurements) throw new AnalysisUnavailable();
+                if (stmt.quantumCall !is null || stmt in calibratedMeasurements) {
+                    simulatePulseReadout(stmt, shot);
+                    next ~= shot;
+                    continue;
+                }
                 final switch (stmt.op) {
                     case Op.include, Op.nop, Op.extern_, Op.grammar, Op.defcal, Op.pragma_, Op.gateDef: break;
                     case Op.alias_: captureRuntimeAlias(stmt, shot); break;
@@ -6848,13 +6857,13 @@ private class Frontend {
         throw new AnalysisUnavailable();
     }
 
-    void store(Statement stmt, Shot shot) {
+    void store(Statement stmt, Shot shot, Number* supplied = null) {
         auto target = destinations[stmt];
         if (target.dimensions.length) {
-            storeArray(stmt, target, shot);
+            storeArray(stmt, target, shot, supplied);
             return;
         }
-        auto value = known(stmt.value, shot);
+        auto value = supplied is null ? known(stmt.value, shot) : supplied;
         if (target.bitView.length || target.type == Type.bit && target.runtimeAliasParts.length) {
             storeBitView(stmt, target, value, shot);
             return;
@@ -6984,7 +6993,7 @@ private class Frontend {
         return stored(target, new Number(Rational(raw, BigInt(1))));
     }
 
-    void storeArray(Statement stmt, Binding array, Shot shot) {
+    void storeArray(Statement stmt, Binding array, Shot shot, Number* supplied = null) {
         if (stmt.target.index is null) {
             shot.arrays[array] = copyArray(stmt.value, array, shot);
             return;
@@ -7031,8 +7040,8 @@ private class Frontend {
                 next = elementWithBit(array, old, arrayIndex(index, array.valueWidth, shot), known(stmt.value, shot));
             }
         } else {
-            next = arrayElement(stmt.value, array, shot);
-            if (stmt.name != "=") {
+            next = supplied is null ? arrayElement(stmt.value, array, shot) : scalarValue(supplied, array);
+            if (stmt.op == Op.assign && stmt.name != "=") {
                 if (old is null) throw new AnalysisUnavailable();
                 next = binary(stmt.span, stmt.name[0 .. $-1], old, next);
                 if (array.type == Type.angle) next = asAngle(next, array.valueWidth);
@@ -7257,28 +7266,97 @@ private class Frontend {
         return matrix;
     }
 
+    CalibrationSignature* runtimeCalibration(string name, Expr[] arguments, Statement stmt, Shot shot, bool readout) {
+        if (auto chosen = stmt in calibratedMeasurements)
+            foreach (ref candidate; calibrated[name])
+                if (candidate.definition is *chosen) return &candidate;
+        auto matches = matchingCalibrations(name, arguments, stmt.wires, readout, true, shot);
+        if (!matches.length) throw new Diagnostic(stmt.span, "no runtime calibration matches " ~ name);
+        if (matches.length != 1) throw new Diagnostic(stmt.span, "ambiguous runtime calibration for " ~ name);
+        return matches[0];
+    }
+
+    JSONValue requestPulse(string name, CalibrationSignature* calibration, JSONValue arguments,
+                           size_t[] indices, Number* requestedDuration) {
+        auto span = calibration.definition.span;
+        return options.host.callPulse(name, JSONValue([
+            "kind": JSONValue(calibration.result is null ? "gate" : "readout"),
+            "grammar": calibrationLanguage.length ? JSONValue(calibrationLanguage[1 .. $-1]) : JSONValue(null),
+            "definition": JSONValue(program.source[span.begin .. span.end]),
+            "arguments": arguments,
+            "qubits": JSONValue(indices),
+            "duration": scalarOutput(Type.duration, requestedDuration),
+        ]));
+    }
+
     void simulatePulseGate(Statement stmt, Shot shot) {
         if (shot.simulation is null) throw new AnalysisUnavailable();
-        auto matches = matchingCalibrations(stmt.name, stmt.arguments, stmt.wires, false, true, shot);
-        if (!matches.length) throw new Diagnostic(stmt.span, "no runtime calibration matches " ~ stmt.name);
-        if (matches.length != 1) throw new Diagnostic(stmt.span, "ambiguous runtime calibration for " ~ stmt.name);
-        auto calibration = matches[0];
-        auto span = calibration.definition.span;
+        auto calibration = runtimeCalibration(stmt.name, stmt.arguments, stmt, shot, false);
         try {
-            auto context = [
-                "grammar": calibrationLanguage.length ? JSONValue(calibrationLanguage[1 .. $-1]) : JSONValue(null),
-                "definition": JSONValue(program.source[span.begin .. span.end]),
-                "arguments": pulseArguments(stmt.arguments, calibration, shot),
-                "duration": scalarOutput(Type.duration, known(stmt.size, shot)),
-            ];
+            auto arguments = pulseArguments(stmt.arguments, calibration, shot);
+            auto requested = known(stmt.size, shot);
             visitGate(stmt, shot, (indices, wires) {
-                context["qubits"] = JSONValue(indices);
-                auto reply = options.host.callPulse(stmt.name, JSONValue(context));
+                auto reply = requestPulse(stmt.name, calibration, arguments, indices, requested);
                 auto matrix = pulseUnitary(reply, indices.length, stmt.span);
                 if (matrix.size) shot.simulation.gate(matrix, indices, "");
             });
         } catch (Diagnostic error) { throw error; }
         catch (Exception error) { throw new Diagnostic(stmt.span, "pulse model " ~ stmt.name ~ ": " ~ error.msg); }
+    }
+
+    void simulatePulseReadout(Statement stmt, Shot shot) {
+        if (shot.simulation is null) throw new AnalysisUnavailable();
+        auto call = stmt.quantumCall;
+        auto name = call is null ? "measure" : call.text;
+        auto expressions = call is null ? [] : call.arguments;
+        auto calibration = runtimeCalibration(name, expressions, stmt, shot, true);
+        auto target = destinations.get(stmt, null);
+        try {
+            auto arguments = pulseArguments(expressions, calibration, shot);
+            size_t[][] lanes;
+            visitGate(stmt, shot, (indices, wires) { lanes ~= indices; });
+            auto type = calibration.result;
+            auto bits = type.type == Type.bit ? type.size : 0;
+            if (!bits && lanes.length != 1)
+                throw new Diagnostic(stmt.span, "non-bit calibration results require one set of operands");
+            auto fields = bits && target !is null ? measurementLanes(stmt, target, shot, lanes.length * bits) : [];
+            if (stmt.op == Op.declare && target !is null) {
+                shot.values.remove(target);
+                shot.knownBits.remove(target);
+            }
+            const compoundBits = bits && stmt.op == Op.assign && stmt.name != "=";
+            auto packed = BigInt(0);
+            foreach (lane, indices; lanes) {
+                auto reply = requestPulse(name, calibration, arguments, indices, null);
+                auto matrix = pulseUnitary(reply, indices.length, stmt.span);
+                Number* value;
+                if (auto readout = "measurement" in reply.object) {
+                    auto index = externInteger((*readout)["operand"]);
+                    if (index < 0 || index >= indices.length)
+                        throw new Diagnostic(stmt.span, "pulse measurement operand is out of range");
+                    auto zero = externResult(type, (*readout)["zero"], stmt.span);
+                    auto one = externResult(type, (*readout)["one"], stmt.span);
+                    if (matrix.size) shot.simulation.gate(matrix, indices, "");
+                    value = shot.simulation.measure(indices[cast(size_t)index.toLong()]) ? one : zero;
+                } else {
+                    if (call is null) throw new Diagnostic(stmt.span, "a measure calibration needs a pulse measurement model");
+                    value = externResult(type, reply["result"], stmt.span);
+                    if (matrix.size) shot.simulation.gate(matrix, indices, "");
+                }
+                if (target is null) continue;
+                if (compoundBits) packed |= value.value.numerator << (lane * bits);
+                else if (bits) {
+                    foreach (i; 0 .. bits) {
+                        auto bit = ((value.value.numerator >> i) & 1) != 0;
+                        writeMeasurementBit(target, fields[lane * bits + i], bit, shot);
+                    }
+                } else store(stmt, shot, value);
+            }
+            if (compoundBits)
+                store(stmt, shot, new Number(Rational(packed, BigInt(1)), false, false, true, lanes.length * bits,
+                                              double.nan, lanes.length * bits > 1));
+        } catch (Diagnostic error) { throw error; }
+        catch (Exception error) { throw new Diagnostic(stmt.span, "pulse model " ~ name ~ ": " ~ error.msg); }
     }
 
     void simulateGate(Statement stmt, Shot shot) {
@@ -7913,6 +7991,8 @@ private class Frontend {
                 foreach (bit; offsets) lanes ~= ReadoutLane(bit, cell);
             }
         } else if (target.type == Type.bit) {
+            if (stmt.target.index is null && bitExtent(target, shot) != width)
+                throw new Diagnostic(stmt.span, "measurement needs a writable bit target of the same width");
             foreach (bit; readoutOffsets(stmt.target, target, shot)) lanes ~= ReadoutLane(bit);
         } else {
             if (target.valueWidth > 4096) throw new AnalysisUnavailable();

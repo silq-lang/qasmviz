@@ -2732,6 +2732,43 @@ bit observed; pulse_gate(turn) $0; observed = measure $0;
             failed = cli(definitions + 'bad_gate $0;', host, '--run', check=False)
             self.assertIn('pulse model matrix is not unitary', failed.stderr)
 
+    def test_host_pulse_models_return_typed_readouts_and_feed_back(self):
+        if not which('cc'):
+            self.skipTest('C compiler required for a test pulse library')
+        plugin = r'''
+#include "qasmviz_host.h"
+#include <string.h>
+int qasmviz_pulse_call_v1(const char *name, const char *context, const char **reply, size_t *size) {
+    static const char iq[] = "{\"unitary\":null,\"measurement\":{\"operand\":0,"
+                              "\"zero\":{\"re\":1,\"im\":-0.5},\"one\":{\"re\":1,\"im\":0.5}}}";
+    static const char bit[] = "{\"unitary\":null,\"measurement\":{\"operand\":0,\"zero\":0,\"one\":1}}";
+    static const char constant[] = "{\"unitary\":null,\"result\":7}";
+    if (strcmp(name, "measure")) *reply = constant;
+    else *reply = strstr(context, "iq_capture") ? iq : bit;
+    *size = strlen(*reply);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            host = host_option(directory, plugin)
+            source = HEADER + """defcalgrammar "openpulse";
+defcal measure $0 -> complex[float[32]] { return iq_capture(); }
+defcal read_score $0 -> int[16] { return 7; }
+output complex[float[32]] signal; output int[16] score;
+x $0; signal = measure $0; score = read_score $0;
+if (imag(signal)>0.0 && score==7) { x $1; }
+"""
+            reply = cli(source, host, '--run', '--json', check=False)
+            self.assertEqual(reply.returncode, 0, reply.stderr)
+            report = json.loads(reply.stdout)
+            self.assertEqual(report['outputs'], {'signal': {'re': 1, 'im': 0.5}, 'score': 7})
+            self.assertEqual(report['statevector'][0]['basis'], '11')
+            broadcast = HEADER + """defcal measure q -> bit { return bit_capture(q); }
+qubit[2] q; output bit[2] outcome; x q[0]; outcome = measure q;
+"""
+            report = json.loads(cli(broadcast, host, '--run', '--json').stdout)
+            self.assertEqual(report['outputs'], {'outcome': '01'})
+
     def test_builtin_measure_preserves_calibrated_result_types_and_wire_addresses(self):
         calibrations = HEADER + """defcalgrammar "openpulse";
 defcal measure $3 -> complex[float[32]] { return capture_v2(drive); }
