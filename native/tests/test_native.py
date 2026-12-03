@@ -41,6 +41,18 @@ readout = measure q; score = 10 + int[2](readout); marked = flip;
         self.assertEqual(bound['t-count'], {'lower': 0, 'upper': 0})
         self.assertIn('undeclared input', cli(source, '--input=other=1', check=False).stderr)
 
+    def test_quantum_array_declarations_are_equivalent_to_registers(self):
+        body = """const int width_ = 2;
+def flip(qubit[2] wires) { x wires; }
+array[qubit, width_] q; flip(q);
+bit[2] b = measure q;"""
+        direct = body.replace('array[qubit, width_] q', 'qubit[width_] q')
+        output = json.loads(cli(HEADER + body, '--clifford-t', '--dump2', '--run', '--cost', '--json').stdout)
+        expected = json.loads(cli(HEADER + direct, '--clifford-t', '--dump2', '--run', '--cost', '--json').stdout)
+        self.assertEqual(output, expected)
+        invalid = cli(HEADER + 'array[qubit,2,2] q;', check=False)
+        self.assertIn('one register dimension', invalid.stderr)
+
     def test_array_inputs_specialize_gates_and_outputs_preserve_shape(self):
         source = HEADER + """input array[int[8], 2, 2] data;
 output array[int[8], 2, 2] result;

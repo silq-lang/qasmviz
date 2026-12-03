@@ -726,6 +726,12 @@ private struct Parser {
                 cast_.span.begin = span.begin;
                 return expressionStatement(span, expressionTail(cast_, 1));
             }
+            if (array && result.type == Type.qubit) {
+                if (result.size !is null || result.dimensions.length != 1)
+                    throw new Diagnostic(keyword.span, "a qubit array requires one register dimension");
+                result.size = result.dimensions[0];
+                result.dimensions = null;
+            }
             auto name = identifier();
             result.name = name.text;
             if (accept("=")) {
