@@ -22,11 +22,13 @@ private bool needsExpansion(Statement[] statements, bool legacyU, bool[string] e
         return expression.arguments.canFind!(argument => callsExtern(argument));
     }
     foreach (stmt; statements) {
-        if (stmt.op == Op.alias_ && stmt.wires.length == 1) {
-            auto index = stmt.wires[0].index;
-            if (scalarIndex(index) && index.kind != ExprKind.integer ||
-                index !is null && (index.kind == ExprKind.set || index.kind == ExprKind.range) &&
-                index.arguments.canFind!(item => item !is null && item.kind != ExprKind.integer)) return true;
+        if (stmt.op == Op.alias_) {
+            foreach (operand; stmt.wires) {
+                auto index = operand.index;
+                if (scalarIndex(index) && index.kind != ExprKind.integer ||
+                    index !is null && (index.kind == ExprKind.set || index.kind == ExprKind.range) &&
+                    index.arguments.canFind!(item => item !is null && item.kind != ExprKind.integer)) return true;
+            }
         }
         if (stmt.op == Op.subroutine || stmt.op == Op.gateDef || stmt.modifiers.length ||
             stmt.modifier.length && stmt.wires.length > 2 ||
@@ -451,7 +453,8 @@ private class Expander {
                     if (stmt.name in locals || top && stmt.name in definitions)
                         throw new Diagnostic(stmt.span, "duplicate declaration of " ~ stmt.name);
                     locals[stmt.name] = true;
-                    if (captureRangeAlias(stmt, names) || captureSetAlias(stmt, names) || captureScalarAlias(stmt, names)) break;
+                    if (captureConcatAlias(stmt, names) || captureRangeAlias(stmt, names) ||
+                        captureSetAlias(stmt, names) || captureScalarAlias(stmt, names)) break;
                     auto binding = top ? stmt.name : fresh();
                     annotate(stmt);
                     line("let " ~ binding ~ " = " ~ wires(stmt.wires, names).join(" ++ ") ~ ";");
@@ -797,6 +800,108 @@ private class Expander {
         base.extent = captured.length;
         base.qubits = [];
         names[stmt.name] = base;
+        return true;
+    }
+
+    bool captureConcatAlias(Statement stmt, ref Name[string] names) {
+        if (stmt.wires.length < 2) return false;
+        auto type = names.get(stmt.wires[0].name, Name.init).type;
+        if (type != Type.bit && type != Type.qubit) return false;
+        struct Part {
+            Name base;
+            Reference operand;
+            size_t offset, rootWidth;
+        }
+        Part[] parts;
+        size_t[string] offsets;
+        string[] roots;
+        size_t width, entries;
+        bool capture;
+        foreach (operand; stmt.wires) {
+            auto base = names.get(operand.name, Name.init);
+            if (!base.text.length || base.type != type || base.arrayShape.length || base.scalarSelection ||
+                base.capturedRange.first.length || operand.index !is null && !base.register) return false;
+            auto count = selectedExtent(operand, names);
+            if (!count) return false;
+            auto rootWidth = base.capturedRegisterIndices.length ? base.capturedRegisterWidth :
+                             base.register ? base.extent : 1;
+            if (!rootWidth) return false;
+            if (base.text !in offsets) {
+                offsets[base.text] = width;
+                roots ~= base.text;
+                width += rootWidth;
+            }
+            entries += count;
+            auto index = operand.index;
+            capture |= base.capturedRegisterIndices.length != 0 ||
+                scalarIndex(index) && integerConstant(index, names) is null ||
+                index !is null && index.kind == ExprKind.set &&
+                index.arguments.canFind!(item => integerConstant(item, names) is null);
+            parts ~= Part(base, operand, offsets[base.text], rootWidth);
+        }
+        if (!capture) return false;
+        if (width > 1_000_000) throw new Diagnostic(stmt.span, "alias exceeds one million entries");
+        countExpansion(stmt.span, entries);
+        auto root = fresh();
+        line("let " ~ root ~ " = " ~ roots.join(" ++ ") ~ ";");
+
+        string[] selected, annotated;
+        if (stmt.annotations.length) {
+            foreach (_; 0 .. entries) {
+                auto slot = fresh();
+                annotated ~= slot;
+                line("int " ~ slot ~ ";");
+            }
+            annotate(stmt);
+            line("{");
+        }
+        void append(string address, bool constant) {
+            if (annotated.length) {
+                auto slot = annotated[selected.length];
+                line(slot ~ " = " ~ address ~ ";");
+                selected ~= slot;
+            } else if (constant) selected ~= address;
+            else {
+                auto slot = fresh();
+                line("int " ~ slot ~ " = " ~ address ~ ";");
+                selected ~= slot;
+            }
+        }
+        void runtimeAddress(Part part, string expression) {
+            auto captured = fresh();
+            line("int " ~ captured ~ " = " ~ expression ~ ";");
+            auto span = CapturedRange(format!"%s"(part.offset), "1", "", format!"%s"(part.rootWidth));
+            append(capturedRangeIndex(span, width, captured), false);
+        }
+        foreach (part; parts) {
+            auto base = part.base;
+            auto index = part.operand.index;
+            if (index is null || index.kind == ExprKind.range) {
+                auto extent = base.register ? base.extent : 1;
+                auto positions = index is null ? IndexSpan(0, 1, extent) : staticArraySpan(index, extent, names);
+                foreach (i; 0 .. positions.length) {
+                    auto ordinal = positions.at(i);
+                    if (base.capturedRegisterIndices.length) runtimeAddress(part, base.capturedRegisterIndices[ordinal]);
+                    else append(format!"%s"(part.offset + ordinal), true);
+                }
+                continue;
+            }
+            if (index.kind != ExprKind.set && !scalarIndex(index))
+                throw new Diagnostic(index.span, "expected a register index or selection");
+            foreach (item; index.kind == ExprKind.set ? index.arguments : [index]) {
+                if (base.capturedRegisterIndices.length)
+                    runtimeAddress(part, capturedRegisterIndex(base, item, names, true, false));
+                else if (auto constant = integerConstant(item, names))
+                    append(format!"%s"(part.offset + normalizedIndex(*constant, base.extent, item.span)), true);
+                else runtimeAddress(part, value(item, names));
+            }
+        }
+        if (annotated.length) line("}");
+        auto alias_ = Name(root, type, true);
+        alias_.extent = selected.length;
+        alias_.capturedRegisterIndices = selected;
+        alias_.capturedRegisterWidth = width;
+        names[stmt.name] = alias_;
         return true;
     }
 

@@ -144,6 +144,25 @@ bit[2] b = measure q;"""
         invalid = cli(HEADER + 'array[qubit,2,2] q;', check=False)
         self.assertIn('one register dimension', invalid.stderr)
 
+    def test_concatenated_aliases_capture_dynamic_qubit_and_bit_indices(self):
+        source = HEADER + """qubit[2] a; qubit[2] b;
+x a[0]; bit pick = measure a[0];
+let selected = a[int(pick)] ++ b[0];
+pick = false;
+x selected;
+output bit[2] left; output bit[2] right;
+pick = measure a[0];
+let destination = left[int(pick)] ++ right[0];
+pick = false;
+measure a -> destination;
+"""
+        result = json.loads(cli(source, '--clifford-t', '--run', '--dump', '--json').stdout)
+        self.assertEqual(result['run']['statevector'][0]['basis'], '1110')
+        self.assertEqual(result['run']['outputs'], {'left': '10', 'right': '01'})
+        self.assertEqual(json.loads(cli(result['qasm3'], '--run', '--json').stdout), result['run'])
+        invalid = source.replace('a[int(pick)]', 'a[2+int(pick)]')
+        self.assertIn('index out of range', cli(invalid, '--run', check=False).stderr)
+
     def test_sparse_simulation_keeps_high_bits_and_controlled_phases(self):
         source = HEADER + """qubit[130] q;
 x q[129]; cx q[129],q[63];
