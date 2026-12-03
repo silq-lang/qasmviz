@@ -875,6 +875,19 @@ t q[2*int(a) + int(b)];
         failed = cli(varying_angle, '--clifford-t', '--max-loop-variants=3', '--dump', check=False)
         self.assertIn('--max-loop-variants', failed.stderr)
 
+    def test_portable_gate_broadcasts_keep_symbolic_index_set_order(self):
+        source = HEADER + """input int a; input int b; qubit[5] q;
+x q[a]; cx q[{a,b}], q[{4,3}];
+"""
+        report = json.loads(cli(source, '--clifford-t', '--dump', '--cost', '--json').stdout)
+        self.assertEqual(report['cx-count'], {'lower': 2, 'upper': 2})
+        for a, b, expected in ((1, 2, '01001'), (2, 1, '00101')):
+            compiled = json.loads(cli(report['qasm3'], '--run', '--input', f'a={a}', '--input', f'b={b}',
+                                      '--json').stdout)
+            self.assertEqual([entry['basis'] for entry in compiled['statevector']], [expected])
+        overlapping = HEADER + 'input int i; qubit[4] q; cx q[{0,i}], q[0];'
+        self.assertIn('overlapping gate operands', cli(overlapping, '--clifford-t', check=False).stderr)
+
     def test_portable_targets_lower_one_symbolic_broadcast_range_to_a_loop(self):
         source = HEADER + """input int first; input int last; input int stride;
 qubit[7] q; x q[0];

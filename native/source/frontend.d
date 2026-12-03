@@ -3030,7 +3030,8 @@ private class Frontend {
             if (!symbolicIndex(operand.index)) return false;
             if (auto selected = operand.span.begin in selections) vector |= selected.length > 1;
             else if (slice(operand.index)) {
-                if (operand.index.kind != ExprKind.range || ++ranges > 1) return false;
+                if (operand.index.kind == ExprKind.set) vector |= operand.index.arguments.length > 1;
+                else if (++ranges > 1) return false;
             } else if (operand.index is null) vector |= requireBinding(operand).size > 1;
         }
         return !ranges || !vector;
@@ -3400,9 +3401,25 @@ private class Frontend {
         size_t copies = 1;
         size_t maximum = 1;
         string loop;
-        void useSymbol(size_t offset, string name) {
+        Wire symbolicWire(string name) {
             if (name !in symbols) symbols[name] = size_t.max - symbols.length;
-            selections[offset] = [Wire(symbols[name], name)];
+            return Wire(symbols[name], name);
+        }
+        Wire[] symbolicSet(Reference operand, Binding binding) {
+            Wire[] selected;
+            bool[size_t] used;
+            foreach (item; operand.index.arguments) {
+                Wire wire;
+                try { wire = boundWire(binding, arrayIndex(item, binding.size, null)); }
+                catch (AnalysisUnavailable) {
+                    auto index = program.source[item.span.begin .. item.span.end];
+                    wire = symbolicWire(operand.name ~ "[" ~ index ~ "]");
+                }
+                if (wire.id in used) throw new Diagnostic(item.span, "duplicate index in bit or qubit selection");
+                used[wire.id] = true;
+                selected ~= wire;
+            }
+            return selected;
         }
         foreach (operand; stmt.wires) {
             auto offset = operand.span.begin;
@@ -3413,22 +3430,25 @@ private class Frontend {
                     try {
                         selections[offset] = selectedWires(operand, binding, null);
                     } catch (AnalysisUnavailable) {
-                        if (!symbolic || operand.index.kind != ExprKind.range || loop.length)
+                        if (!symbolic || loop.length && operand.index.kind == ExprKind.range)
                             throw new SynthesisError(operand.span, "gate selection needs finite classical indices");
-                        if (!rangeIndexPrefix.length) {
-                            rangeIndexPrefix = "__qasmviz_lane_";
-                            while (program.source.canFind(rangeIndexPrefix)) rangeIndexPrefix ~= "_";
+                        if (operand.index.kind == ExprKind.set) selections[offset] = symbolicSet(operand, binding);
+                        else {
+                            if (!rangeIndexPrefix.length) {
+                                rangeIndexPrefix = "__qasmviz_lane_";
+                                while (program.source.canFind(rangeIndexPrefix)) rangeIndexPrefix ~= "_";
+                            }
+                            auto index = format!"%s%s"(rangeIndexPrefix, offset);
+                            loop = rangeLoop(operand, binding.size, index);
+                            maximum = binding.size;
+                            selections[offset] = [symbolicWire(operand.name ~ "[" ~ index ~ "]")];
                         }
-                        auto index = format!"%s%s"(rangeIndexPrefix, offset);
-                        loop = rangeLoop(operand, binding.size, index);
-                        maximum = binding.size;
-                        useSymbol(offset, operand.name ~ "[" ~ index ~ "]");
                     }
                     temporary ~= offset;
                 }
                 width = selections[offset].length;
             } else if (symbolic && operand.index !is null && known(operand.index) is null) {
-                useSymbol(offset, program.source[offset .. operand.span.end]);
+                selections[offset] = [symbolicWire(program.source[offset .. operand.span.end])];
                 temporary ~= offset;
             }
             if (width != 1) {
