@@ -41,6 +41,18 @@ readout = measure q; score = 10 + int[2](readout); marked = flip;
         self.assertEqual(bound['t-count'], {'lower': 0, 'upper': 0})
         self.assertIn('undeclared input', cli(source, '--input=other=1', check=False).stderr)
 
+    def test_width_budget_enables_exact_multi_control_with_clean_ancillas(self):
+        source = HEADER + """qubit[5] q; bit b;
+x q[0]; x q[1]; x q[2]; b = measure q[0];
+if (b) { ctrl(3) @ x q[0],q[1],q[2],q[3]; }"""
+        report = json.loads(cli(source, '--width=6', '--clifford-t', '--opt=0',
+                                '--dump', '--run', '--cost', '--json').stdout)
+        self.assertIn('qubit[1] __qasmviz_scratch;', report['qasm3'])
+        self.assertEqual(report['width'], 6)
+        self.assertEqual(report['t-count'], {'lower': 0, 'upper': 21})
+        self.assertEqual([entry['basis'] for entry in report['run']['statevector']], ['111100'])
+        self.assertEqual(json.loads(cli(report['qasm3'], '--run', '--json').stdout)['statevector'][0]['basis'], '111100')
+
     def test_nested_relative_includes_produce_self_contained_qasm(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

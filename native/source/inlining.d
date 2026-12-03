@@ -17,8 +17,9 @@ private bool needsExpansion(Statement[] statements) {
     return false;
 }
 
-Program expandDefinitions(Program program, size_t limit) {
-    if (program.qasm2 || needsExpansion(program.statements)) return parse(new Expander(program, limit).run());
+Program expandDefinitions(Program program, size_t limit, size_t maxWidth) {
+    if (program.qasm2 || needsExpansion(program.statements))
+        return parse(new Expander(program, limit, maxWidth).run());
     return program;
 }
 
@@ -45,6 +46,7 @@ private struct Name {
 private struct Control {
     string wire;
     bool negative;
+    bool vector;
 }
 
 private struct Definition {
@@ -62,21 +64,52 @@ private class Expander {
     Program program;
     string prefix = "__qasmviz_";
     size_t nextName, limit, generated;
+    size_t spareWidth, usedAncillas, ancillaInsert, remainingRegisters;
     Definition[string] definitions;
     string[] callStack;
     typeof(appender!string()) source;
 
-    this(Program program, size_t limit) {
+    this(Program program, size_t limit, size_t maxWidth) {
         this.program = program;
         this.limit = limit;
         while (program.source.canFind(prefix)) prefix ~= "_";
         source = appender!string();
+        if (maxWidth) setSpareWidth(maxWidth);
+    }
+
+    void setSpareWidth(size_t maxWidth) {
+        Name[string] names;
+        size_t width;
+        foreach (stmt; program.statements) {
+            if (stmt.op != Op.declare) continue;
+            if (stmt.type == Type.qubit) {
+                ++remainingRegisters;
+                auto size = stmt.size is null ? new BigInt(1) : integerConstant(stmt.size, names);
+                if (size is null || *size <= 0 || *size > maxWidth - width) return;
+                width += cast(size_t)size.toLong();
+            } else if (stmt.constant && (stmt.type == Type.int_ || stmt.type == Type.uint_)) {
+                names[stmt.name].constantInteger = integerConstant(stmt.value, names);
+            }
+        }
+        spareWidth = maxWidth - width;
     }
 
     string run() {
         source.put(program.minorOne ? "OPENQASM 3.1;\n" : "OPENQASM 3.0;\n");
         block(program.statements, null, ReturnFrame.init, true);
-        return source.data;
+        auto result = source.data;
+        if (!usedAncillas) return result;
+        return result[0 .. ancillaInsert] ~ format!"qubit[%s] %s;\n"(usedAncillas, ancillaName) ~ result[ancillaInsert .. $];
+    }
+
+    string ancillaName() const { return prefix ~ "scratch"; }
+
+    string ancilla(size_t index) const { return format!"%s[%s]"(ancillaName, index); }
+
+    bool reserveAncillas(size_t count) {
+        if (remainingRegisters || count > spareWidth) return false;
+        if (count > usedAncillas) usedAncillas = count;
+        return true;
     }
 
     string fresh() { return format!"%s%s"(prefix, nextName++); }
@@ -177,6 +210,8 @@ private class Expander {
                     if (stmt.value !is null) declaration ~= " = " ~ value(stmt.value, names);
                     if (stmt.wires.length) declaration ~= " = measure " ~ refText(stmt.wires[0], names);
                     line(declaration ~ ";");
+                    if (top && stmt.type == Type.qubit && remainingRegisters && --remainingRegisters == 0)
+                        ancillaInsert = source.data.length;
                     names[stmt.name] = Name(binding, stmt.type, stmt.size !is null, false,
                                             stmt.constant || stmt.direction == Direction.input);
                     if (stmt.constant && (stmt.type == Type.int_ || stmt.type == Type.uint_))
@@ -395,6 +430,11 @@ private class Expander {
         return value.toLong();
     }
 
+    static bool vectorOperand(Reference operand, Name[string] names) {
+        if (operand.index is null) return names.get(operand.name, Name.init).register;
+        return operand.index.kind == ExprKind.range || operand.index.kind == ExprKind.set;
+    }
+
     void emitGate(Statement stmt, Name[string] names, Control[] inherited = null, bool inverse = false) {
         auto controls = inherited.dup;
         size_t first;
@@ -414,7 +454,8 @@ private class Expander {
                     if (count <= 0 || cast(ulong)count > stmt.wires.length - first)
                         throw new Diagnostic(modifier.span, "invalid number of control operands");
                     foreach (operand; stmt.wires[first .. first + count])
-                        controls ~= Control(refText(operand, names), modifier.name == "negctrl");
+                        controls ~= Control(refText(operand, names), modifier.name == "negctrl",
+                                            vectorOperand(operand, names));
                     first += count;
                     break;
                 default: assert(0);
@@ -433,6 +474,13 @@ private class Expander {
             Signature spec;
             if (!signature(gateName, spec) || spec.wires != operands.length || spec.arguments != arguments.length)
                 throw new Diagnostic(stmt.span, "invalid modified gate signature for " ~ gateName);
+        }
+        if (controls.length > 1) {
+            foreach (control; controls)
+                if (control.vector) throw new Diagnostic(stmt.span, "multi-controlled gates need scalar operands");
+            foreach (operand; operands)
+                if (vectorOperand(operand, names))
+                    throw new Diagnostic(operand.span, "multi-controlled gates need scalar operands");
         }
         foreach (_; 0 .. repetitions) {
             if (stmt.modifiers.length && ++generated > limit)
@@ -486,33 +534,159 @@ private class Expander {
             auto control = controls[0];
             writeGate(name, args, [control.wire] ~ operands, control.negative ? "negctrl" : "ctrl");
         } else {
-            if (controls.length != 2 || !["x", "z", "p", "u1", "gphase"].canFind(name))
-                throw new Diagnostic(span, "unsupported multi-controlled gate " ~ name);
-            auto both = [controls[0].wire, controls[1].wire];
-            foreach (control; controls) if (control.negative) writeGate("x", [], [control.wire]);
-            if (name == "gphase") {
-                writeGate("cp", args, both);
-            } else if (name == "x" || name == "z") {
-                if (name == "z") writeGate("h", [], operands);
-                writeGate("ccx", [], both ~ operands);
-                if (name == "z") writeGate("h", [], operands);
-            } else {
-                // A controlled phase on three bits is a phase on their
-                // pairwise parities, plus a phase on the third-order parity.
-                auto angle = "(" ~ args[0] ~ ")/4";
-                auto all = both ~ operands;
-                foreach (wire; all) writeGate("p", [angle], [wire]);
-                foreach (i; 0 .. all.length)
-                    foreach (j; i + 1 .. all.length) {
-                        writeGate("cx", [], [all[i], all[j]]);
-                        writeGate("p", ["-(" ~ angle ~ ")"], [all[j]]);
-                        writeGate("cx", [], [all[i], all[j]]);
-                    }
-                foreach (wire; both) writeGate("cx", [], [wire] ~ operands);
-                writeGate("p", [angle], operands);
-                foreach_reverse (wire; both) writeGate("cx", [], [wire] ~ operands);
+            string[] positive;
+            foreach (control; controls) {
+                if (positive.canFind(control.wire) || operands.canFind(control.wire))
+                    throw new Diagnostic(span, "overlapping control and target operands");
+                positive ~= control.wire;
+                if (control.negative) writeGate("x", [], [control.wire]);
             }
+            positiveControls(name, args, operands, positive, span);
             foreach_reverse (control; controls) if (control.negative) writeGate("x", [], [control.wire]);
+        }
+    }
+
+    void countExpansion(Span span, size_t amount) {
+        if (amount > limit - generated) throw new Diagnostic(span, "gate modifier expansion exceeds --max-inline-statements");
+        generated += amount;
+    }
+
+    /// Compute a conjunction on a clean ancilla, let a gate consume it as a
+    /// control, then reverse the computation.
+    void conjunction(string[] controls, Span span, scope void delegate(string) controlledGate) {
+        countExpansion(span, 2 * (controls.length - 1));
+        writeGate("ccx", [], controls[0 .. 2] ~ [ancilla(0)]);
+        foreach (i; 2 .. controls.length) writeGate("ccx", [], [ancilla(i-2), controls[i], ancilla(i-1)]);
+        controlledGate(ancilla(controls.length - 2));
+        foreach_reverse (i; 2 .. controls.length) writeGate("ccx", [], [ancilla(i-2), controls[i], ancilla(i-1)]);
+        writeGate("ccx", [], controls[0 .. 2] ~ [ancilla(0)]);
+    }
+
+    void phaseWhenAll(string angle, string[] wires, Span span) {
+        if (wires.length == 1) { writeGate("p", [angle], wires); return; }
+        if (wires.length == 2) { writeGate("cp", [angle], wires); return; }
+        if (reserveAncillas(wires.length - 2)) {
+            conjunction(wires[0 .. $-1], span, (control) => writeGate("cp", [angle], [control, wires[$-1]]));
+            return;
+        }
+        if (wires.length > 10)
+            throw new Diagnostic(span, "large multi-controlled phases require clean ancillas via --width");
+        // For Boolean bits, their product is the alternating sum of nonempty
+        // subset parities divided by 2^(n-1).
+        auto unit = format!"(%s)/%s"(angle, 1UL << (wires.length - 1));
+        foreach (subset; 1UL .. (1UL << wires.length)) {
+            import core.bitop : bsr, popcnt;
+            auto target = bsr(subset);
+            auto size = popcnt(subset);
+            countExpansion(span, 2 * size - 1);
+            foreach (i; 0 .. target)
+                if (subset & (1UL << i)) writeGate("cx", [], [wires[i], wires[target]]);
+            auto phase = size & 1 ? unit : "-(" ~ unit ~ ")";
+            writeGate("p", [phase], [wires[target]]);
+            foreach_reverse (i; 0 .. target)
+                if (subset & (1UL << i)) writeGate("cx", [], [wires[i], wires[target]]);
+        }
+    }
+
+    void positiveControls(string name, string[] args, string[] operands, string[] controls, Span span) {
+        switch (name) {
+            case "id": return;
+            case "x", "y", "z":
+                auto toffoli = controls.length == 2 || reserveAncillas(controls.length - 2);
+                if (name == "y") writeGate("sdg", [], operands);
+                auto conjugate = toffoli ? name == "z" : name != "z";
+                if (conjugate) writeGate("h", [], operands);
+                if (controls.length == 2) {
+                    writeGate("ccx", [], controls ~ operands);
+                } else if (toffoli) {
+                    conjunction(controls[0 .. $-1], span,
+                                (control) => writeGate("ccx", [], [control, controls[$-1]] ~ operands));
+                } else {
+                    phaseWhenAll("pi", controls ~ operands, span);
+                }
+                if (conjugate) writeGate("h", [], operands);
+                if (name == "y") writeGate("s", [], operands);
+                return;
+            case "gphase": phaseWhenAll(args[0], controls, span); return;
+            case "p", "u1": phaseWhenAll(args[0], controls ~ operands, span); return;
+            case "cp", "cu1": phaseWhenAll(args[0], controls ~ operands, span); return;
+            case "s", "sdg", "t", "tdg":
+                auto angle = name == "s" ? "pi/2" : name == "sdg" ? "-pi/2" : name == "t" ? "pi/4" : "-pi/4";
+                phaseWhenAll(angle, controls ~ operands, span);
+                return;
+            case "sx", "sxdg":
+                writeGate("h", [], operands);
+                phaseWhenAll(name == "sx" ? "pi/2" : "-pi/2", controls ~ operands, span);
+                writeGate("h", [], operands);
+                return;
+            case "cx", "cy", "cz", "ch", "crx", "cry", "crz":
+                positiveControls(name[1 .. $], args, operands[1 .. $], controls ~ operands[0 .. 1], span);
+                return;
+            case "ccx":
+                positiveControls("x", args, operands[2 .. $], controls ~ operands[0 .. 2], span);
+                return;
+            case "h":
+                writeGate("ry", ["-pi/4"], operands);
+                positiveControls("z", [], operands, controls, span);
+                writeGate("ry", ["pi/4"], operands);
+                return;
+            case "rx", "ry", "rz":
+                if (name == "ry") writeGate("sdg", [], operands);
+                if (name != "rz") writeGate("h", [], operands);
+                phaseWhenAll("-(" ~ args[0] ~ ")/2", controls, span);
+                phaseWhenAll(args[0], controls ~ operands, span);
+                if (name != "rz") writeGate("h", [], operands);
+                if (name == "ry") writeGate("s", [], operands);
+                return;
+            case "U", "u3", "u2":
+                phaseWhenAll(args[$-1], controls ~ operands, span);
+                positiveControls("ry", name == "u2" ? ["pi/2"] : args[0 .. 1], operands, controls, span);
+                phaseWhenAll(args[$-2], controls ~ operands, span);
+                return;
+            case "cu", "cu3":
+                auto condition = controls ~ operands[0 .. 1];
+                if (name == "cu") phaseWhenAll(args[3], condition, span);
+                positiveControls("u3", args[0 .. 3], operands[1 .. 2], condition, span);
+                return;
+            case "rzz", "rxx", "ryy":
+                if (name == "ryy") foreach (wire; operands) writeGate("sdg", [], [wire]);
+                if (name != "rzz") foreach (wire; operands) writeGate("h", [], [wire]);
+                writeGate("cx", [], operands);
+                positiveControls("rz", args, operands[1 .. 2], controls, span);
+                writeGate("cx", [], operands);
+                if (name != "rzz") foreach (wire; operands) writeGate("h", [], [wire]);
+                if (name == "ryy") foreach (wire; operands) writeGate("s", [], [wire]);
+                return;
+            case "swap":
+                writeGate("cx", [], [operands[1], operands[0]]);
+                positiveControls("x", [], operands[1 .. 2], controls ~ operands[0 .. 1], span);
+                writeGate("cx", [], [operands[1], operands[0]]);
+                return;
+            case "cswap":
+                positiveControls("swap", [], operands[1 .. $], controls ~ operands[0 .. 1], span);
+                return;
+            case "dcx":
+                positiveControls("cx", [], operands, controls, span);
+                positiveControls("cx", [], [operands[1], operands[0]], controls, span);
+                return;
+            case "iswap":
+                foreach (i; 0 .. 2) positiveControls("s", [], operands[i .. i+1], controls, span);
+                positiveControls("cz", [], operands, controls, span);
+                positiveControls("swap", [], operands, controls, span);
+                return;
+            case "ecr":
+                phaseWhenAll("-pi/4", controls, span);
+                positiveControls("s", [], operands[0 .. 1], controls, span);
+                positiveControls("sx", [], operands[1 .. 2], controls, span);
+                positiveControls("cx", [], operands, controls, span);
+                positiveControls("x", [], operands[0 .. 1], controls, span);
+                return;
+            default:
+                if (reserveAncillas(controls.length - 1)) {
+                    conjunction(controls, span, (wire) => writeGate(name, args, [wire] ~ operands, "ctrl"));
+                    return;
+                }
+                throw new Diagnostic(span, "multi-controlled " ~ name ~ " needs clean ancillas via --width");
         }
     }
 

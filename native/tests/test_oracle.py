@@ -103,6 +103,21 @@ class OracleTests(unittest.TestCase):
         self.assertNotIn('t q[1]', out)
         np.testing.assert_allclose(Operator(parse(out)).data, Operator(parse(source)).data, atol=1e-12, rtol=0)
 
+    def test_multi_controlled_rotations_and_clean_ancillas_preserve_unitaries(self):
+        source = ('OPENQASM 3.0; include "stdgates.inc"; qubit[4] q; '
+                  'ctrl(3) @ x q[0],q[1],q[2],q[3]; '
+                  'negctrl @ ctrl(2) @ ry(0.37) q[1],q[0],q[3],q[2];')
+        reference = Operator(parse(source)).data
+        for flags in ([], ['--width=5'], ['--width=6', '--cx-rx']):
+            with self.subTest(flags=flags):
+                output = subprocess.run([BINARY, *flags, '--dump'], input=source,
+                                        text=True, capture_output=True, check=True).stdout
+                compiled = Operator(parse(output)).data
+                # Logical qubits keep their addresses. Every borrowed qubit
+                # starts and ends in zero, regardless of the input state.
+                np.testing.assert_allclose(compiled[:16, :16], reference, atol=1e-12, rtol=0)
+                np.testing.assert_allclose(compiled[16:, :16], 0, atol=1e-12, rtol=0)
+
     def test_standard_controlled_gates_share_the_same_lowering_and_simulation(self):
         import json
         from qiskit import qasm2

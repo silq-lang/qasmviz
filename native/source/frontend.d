@@ -149,7 +149,7 @@ struct Options {
 }
 
 Result analyze(Program program, Options options) {
-    auto analysis = new Frontend(expandDefinitions(program, options.maxInlineStatements), options);
+    auto analysis = new Frontend(expandDefinitions(program, options.maxInlineStatements, options.maxWidth), options);
     return analysis.run();
 }
 
