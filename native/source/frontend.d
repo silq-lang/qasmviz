@@ -404,11 +404,13 @@ private class Frontend {
         }
         logicalWidth = result.width;
         if (options.hardware.layout !is null) result.width = options.hardware.layout.width;
-        if (result.width == 1 || canTerminate) countBasedDepthBounds();
+        if (result.width == 1 || canTerminate) countBasedDepthBounds(result.width == 1);
         analyzeDepth();
-        if (result.dynamic && !options.hardware.flag.length && !opaquePulses && needsExpectationProof() &&
-            (result.width <= ExactVector.maxQubits || smallQuantumFootprint()))
-            analyzeExpectations();
+        if (result.dynamic && !options.hardware.flag.length && !opaquePulses && needsExpectationProof()) {
+            auto footprint = result.width <= ExactVector.maxQubits ? size_t.max : quantumFootprint();
+            if (result.width <= ExactVector.maxQubits || footprint <= ExactVector.maxQubits)
+                analyzeExpectations(footprint);
+        }
         if (options.simulate) result.run = simulate();
         auto buffer = appender!string;
         if (!program.headerEnd) buffer.put(program.minorOne ? "OPENQASM 3.1;\n" : "OPENQASM 3.0;\n");
@@ -3794,7 +3796,7 @@ private class Frontend {
                           "denominator": integer(value.rational.denominator)]);
     }
 
-    void countBasedDepthBounds() {
+    void countBasedDepthBounds(bool serial) {
         auto total = Bound.init;
         foreach (name; ["gate-count", "measurements", "resets", "delays"]) {
             auto bound = result.counts.get(name, Bound.init);
@@ -3804,8 +3806,9 @@ private class Frontend {
         }
         auto t = result.counts.get("t-count", Bound.init);
         auto two = result.counts.get("2q-count", Bound.init);
-        if (result.width != 1) total.lower = t.lower = two.lower = 0;
-        result.depthBounds = ["depth": total, "t-depth": t, "2q-depth": two];
+        if (!serial) total.lower = t.lower = two.lower = 0;
+        foreach (name, bound; ["depth": total, "t-depth": t, "2q-depth": two])
+            if (name !in result.depthBounds) result.depthBounds[name] = bound;
     }
 
     static immutable depthNames = ["depth", "t-depth", "2q-depth"];
@@ -4403,7 +4406,7 @@ private class Frontend {
         return false;
     }
 
-    bool smallQuantumFootprint() {
+    size_t quantumFootprint() {
         auto statics = new Shot();
         bool[size_t] used;
         bool inspect(Statement[] statements) {
@@ -4428,27 +4431,30 @@ private class Frontend {
             }
             return true;
         }
-        try { return inspect(program.statements); }
-        catch (AnalysisUnavailable) { return false; }
-        catch (ArithmeticLimit) { return false; }
-        catch (Diagnostic) { return false; }
+        try { return inspect(program.statements) ? used.length : size_t.max; }
+        catch (AnalysisUnavailable) { return size_t.max; }
+        catch (ArithmeticLimit) { return size_t.max; }
+        catch (Diagnostic) { return size_t.max; }
     }
 
-    void analyzeExpectations() {
+    void analyzeExpectations(size_t footprint) {
         auto initial = new Shot();
         executionBudget = new ProofBudget(sourceWork(2048, 24));
         initial.exact = new ExactVector(executionBudget);
         Shot[] paths;
         try {
             paths = execute(program.statements, [initial]);
-            const retryDepthUnknown = result.width != 1 && paths.canFind!(path => path.retryCosts.length != 0);
+            const retried = paths.canFind!(path => path.retryCosts.length != 0);
+            if (retried && result.width > 1 && footprint == size_t.max) footprint = quantumFootprint();
+            const serial = result.width == 1 || retried && footprint == 1;
+            const retryDepthUnknown = retried && !serial;
             Rational sumWeight = Rational(0), sumRoot = Rational(0);
             Quadratic[string] sums;
             foreach (shot; paths) {
                 auto probability = shot.exact.probability() * shot.weight;
                 sumWeight = sumWeight + probability.rational;
                 sumRoot = sumRoot + probability.root;
-                if (result.width != 1 && !retryDepthUnknown) {
+                if (!serial && !retryDepthUnknown) {
                     foreach (i, depth; shot.clock.peak()) {
                         auto key = "depth:" ~ depthNames[i];
                         sums[key] = sums.get(key, Quadratic(0)) + probability * Rational(cast(long) depth);
@@ -4488,7 +4494,8 @@ private class Frontend {
             result.expectations = expected;
 
             if (retryDepthUnknown) return;
-            if (result.width == 1) {
+            if (serial) {
+                countBasedDepthBounds(true);
                 sums["depth:depth"] = sums.get("gate-count", Quadratic(0)) +
                                       sums.get("measurements", Quadratic(0)) +
                                       sums.get("resets", Quadratic(0)) + sums.get("delays", Quadratic(0));

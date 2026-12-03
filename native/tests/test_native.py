@@ -1279,6 +1279,19 @@ for int i in [1:120] {
         failure = cli(source.replace(' break;', ''), '--run', check=False)
         self.assertIn('execution budget', failure.stderr)
 
+    def test_one_active_wire_has_exact_retry_depth_in_a_wide_register(self):
+        source = HEADER + """qubit[10000] q; bit ready = false;
+while (!ready) {
+    reset q[9999]; h q[9999]; t q[9999];
+    ready = measure q[9999];
+}
+"""
+        result = json.loads(cli(source, '--clifford-t', '--cost', '--json').stdout)
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 2, 'denominator': 1})
+        self.assertEqual(result['expected-depths']['depth'], {'numerator': 8, 'denominator': 1})
+        self.assertEqual(result['expected-depths']['t-depth'], {'numerator': 2, 'denominator': 1})
+        self.assertIsNone(result['depth-bounds']['depth']['upper'])
+
     def test_real_powers_of_user_defined_phase_gates_follow_feedback(self):
         source = HEADER + """gate own(theta) wire { p(theta) wire; }
 qubit[2] q; x q[0]; bit m = measure q[0]; h q[1];
