@@ -1064,6 +1064,17 @@ pow(float(seed)/2.0) @ own q[1],q[2];"""
         self.assertEqual(result['expected-counts']['t-count'], {'numerator': 3, 'denominator': 2})
         self.assertNotIn('pow(', result['qasm3'])
 
+    def test_powered_unitary_matrix_is_limited_by_the_inline_budget(self):
+        source = HEADER + """gate own a,b,c,d { cx a,d; }
+qubit[4] q; x q[0]; pow(0.5) @ pow(2.0) @ own q[0],q[1],q[2],q[3];"""
+        result = cli(source, '--max-inline-statements=100', '--run', check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('powered unitary exceeds the matrix budget', result.stderr)
+        result = json.loads(cli(source, '--run', '--json').stdout)
+        state, = result['statevector']
+        self.assertEqual(state['basis'], '1000')
+        self.assertAlmostEqual(state['re'], 1)
+
     def test_real_powers_of_user_defined_phase_gates_follow_feedback(self):
         source = HEADER + """gate own(theta) wire { p(theta) wire; }
 qubit[2] q; x q[0]; bit m = measure q[0]; h q[1];

@@ -2,7 +2,8 @@ module matrix_lowering;
 
 import core.bitop : bsf;
 import exact : Rational;
-import gates : Angle, Wire;
+import gates : Angle, SynthesisError, Wire;
+import syntax : Span;
 import std.complex : abs, arg;
 import std.math : PI, realAbs = abs, hypot, remainder, round;
 import unitary : Complex64, Matrix, euler, transformEigenphases, unitary;
@@ -127,10 +128,16 @@ private void twoLevel(Rotation rotation, Wire[] wires, Wire[] external, scope Em
     foreach_reverse (wire; mixed) emit("cx", "", [], [wires[target], wire]);
 }
 
-void lowerMatrix(Matrix matrix, string modifier, Wire[] wires, scope Emit emit) {
+void lowerMatrix(Matrix original, string modifier, Wire[] wires, size_t limit, Span span, scope Emit output) {
+    void emit(string name, string control, Angle[] angles, Wire[] operands) {
+        if (!limit) throw new SynthesisError(span, "powered decomposition exceeds --max-inline-statements");
+        --limit;
+        output(name, control, angles, operands);
+    }
     auto external = modifier.length ? wires[0 .. 1] : wires[0 .. 0];
     wires = wires[external.length .. $];
     if (modifier == "negctrl") emit("x", "", [], external);
+    auto matrix = original.copy();
     auto rotations = eliminate(matrix);
     auto phases = new double[matrix.size];
     foreach (i; 0 .. matrix.size) phases[i] = arg(matrix.at(i, i));
@@ -142,8 +149,8 @@ void lowerMatrix(Matrix matrix, string modifier, Wire[] wires, scope Emit emit) 
     foreach (mask, phase; phases) {
         Wire[] selected = external;
         foreach (i, wire; wires) if (mask & (1UL << i)) selected ~= wire;
-        conditionalPhase(phaseAngle(phase), selected, emit);
+        conditionalPhase(phaseAngle(phase), selected, &emit);
     }
-    foreach_reverse (rotation; rotations) twoLevel(rotation, wires, external, emit);
+    foreach_reverse (rotation; rotations) twoLevel(rotation, wires, external, &emit);
     if (modifier == "negctrl") emit("x", "", [], external);
 }

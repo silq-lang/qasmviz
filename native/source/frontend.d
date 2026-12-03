@@ -21,7 +21,8 @@ import optimize : Edit, GateSite, applyEdits, simplifyGates;
 import probability : AnalysisUnavailable, ExactVector, ProofBudget, Quadratic;
 import routing : FezLayout;
 import static_costs : staticCosts;
-import unitary : Complex64, EigenphaseError, Matrix, cis, controlled, euler, eulerGate, transformEigenphases, unitary, withPhase;
+import unitary : Complex64, EigenphaseError, Matrix, cis, controlled, euler, eulerGate, fitsUnitary,
+                 transformEigenphases, unitary, withPhase;
 import std.complex : arg;
 import std.algorithm : canFind, max, min, sort;
 import std.array : appender, join, replace;
@@ -2906,8 +2907,9 @@ private class Frontend {
             scopes[$-1][formal.name] = binding;
             parameters ~= binding;
         }
-        if (!wires.length || wires.length > 2)
-            throw new Diagnostic(stmt.span, "powered gate requires one or two formal qubits");
+        if (!wires.length) throw new Diagnostic(stmt.span, "powered gate requires formal qubits");
+        if (wires.length > 2 && !fitsUnitary(wires.length, options.maxInlineStatements))
+            throw new Diagnostic(stmt.span, "powered unitary exceeds the matrix budget from --max-inline-statements");
         void validate(Statement[] body) {
             foreach (item; body) {
                 if (item.op == Op.block) {
@@ -3299,6 +3301,12 @@ private class Frontend {
                     continue;
                 }
                 if (item.op != Op.gate) continue;
+                if (matrix.size > 4) {
+                    auto entries = matrix.size * matrix.size;
+                    if (entries > budget.remaining)
+                        throw new SynthesisError(item.span, "powered gate body exceeds the matrix budget from --max-inline-statements");
+                    budget.spend(entries);
+                }
                 auto arguments = gateArguments(item, shot, budget);
                 double[] parameters;
                 foreach (angle; arguments.angles) {
@@ -3413,8 +3421,11 @@ private class Frontend {
     Primitive[] decompose(Statement stmt, GateArguments arguments, Wire[] wires, bool logical = false) {
         if (arguments.matrix.size) {
             Primitive[] operations;
-            lowerMatrix(arguments.matrix, stmt.modifier, wires, (name, modifier, angles, operands) {
+            lowerMatrix(arguments.matrix, stmt.modifier, wires, options.maxInlineStatements, stmt.span,
+                        (name, modifier, angles, operands) {
                 operations ~= lowerGate(name, modifier, angles, operands, stmt.span, logical);
+                if (operations.length > 1_000_000)
+                    throw new SynthesisError(stmt.span, "compiled output exceeds one million operations");
             });
             return operations;
         }
@@ -5200,7 +5211,8 @@ private class Frontend {
                     visitGate(stmt, statics, (actual, wires) {
                         if (!targeted || !wires.length) {
                             if (arguments.matrix.size) {
-                                lowerMatrix(arguments.matrix, stmt.modifier, wires, (name, modifier, angles, operands) {
+                                lowerMatrix(arguments.matrix, stmt.modifier, wires, options.maxInlineStatements, stmt.span,
+                                            (name, modifier, angles, operands) {
                                     size_t[] indices;
                                     double[] values;
                                     foreach (wire; operands) indices ~= wire.id;

@@ -290,6 +290,36 @@ class OracleTests(unittest.TestCase):
                                            input=source, text=True)
         self.assertLessEqual(np.linalg.norm(Operator(parse(compiled)).data - expected, 2), 6e-6)
 
+    def test_fractional_three_qubit_definition_broadcasts_the_same_matrix_per_lane(self):
+        import json
+        from qiskit import QuantumCircuit, qasm2
+        from qiskit.circuit.library import UnitaryGate
+
+        gate = QuantumCircuit(3)
+        gate.h(0)
+        gate.cp(0.19, 1, 2)
+        gate.ccx(2, 0, 1)
+        gate.ry(-0.27, 2)
+        gate.global_phase = 0.137
+        values, basis = np.linalg.eig(Operator(gate).data)
+        power = basis @ np.diag(np.exp(0.8j * np.angle(values))) @ np.linalg.inv(basis)
+        reference = QuantumCircuit(6)
+        for wire_set in ([2, 0, 1], [5, 3, 4]):
+            reference.append(UnitaryGate(power), wire_set)
+        source = ('include "stdgates.inc"; '
+                  'gate step a,b,c { h a; cp(0.19) b,c; ccx c,a,b; ry(-0.27) c; gphase(0.137); } '
+                  'qubit[6] q; pow(0.8) @ step q[{2,5}],q[{0,3}],q[{1,4}];')
+        report = json.loads(subprocess.check_output([BINARY, '--cx-u', '--dump', '--dump2', '--run', '--json'],
+                                                    input=source, text=True))
+        expected = Operator(reference).data
+        np.testing.assert_allclose(Operator(parse(report['qasm3'])).data, expected, atol=1e-12, rtol=0)
+        np.testing.assert_allclose(Operator(qasm2.loads(report['qasm2'], strict=True)).data,
+                                   expected, atol=1e-12, rtol=0)
+        actual = np.zeros(64, dtype=complex)
+        for entry in report['run']['statevector']:
+            actual[int(entry['basis'][::-1], 2)] = complex(entry['re'], entry['im'])
+        np.testing.assert_allclose(actual, expected[:, 0], atol=1e-12, rtol=0)
+
     def test_controlled_and_powered_register_gates_broadcast_per_lane(self):
         from qiskit import QuantumCircuit
 

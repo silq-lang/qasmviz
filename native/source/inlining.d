@@ -4,7 +4,7 @@ import syntax;
 import array_views : ArrayAxis, ArraySection, IndexSpan;
 import classical : integerLiteral, integerPower;
 import gates : Signature, canonicalName, signature;
-import unitary : eulerGate;
+import unitary : eulerGate, fitsUnitary;
 import std.algorithm : canFind, max, min, reverse, sort;
 import std.array : appender, join;
 import std.bigint : BigInt;
@@ -1494,10 +1494,12 @@ private class Expander {
 
     void retainPoweredGate(Definition definition, Span span, size_t parameters, size_t wires) {
         auto gate = definition.node;
-        if (gate.op != Op.gateDef || wires < 1 || wires > 2 || gate.formals.length != parameters + wires ||
+        if (gate.op != Op.gateDef || !wires || gate.formals.length != parameters + wires ||
             gate.formals[parameters .. $].canFind!(formal => formal.type != Type.qubit) ||
             gate.formals[0 .. parameters].canFind!(formal => formal.type != Type.angle))
-            throw new Diagnostic(span, "real powers of custom gates require a unitary on one or two qubits");
+            throw new Diagnostic(span, "real powers of custom gates require a unitary definition");
+        if (wires > 2 && !fitsUnitary(wires, limit))
+            throw new Diagnostic(span, "powered unitary exceeds the matrix budget from --max-inline-statements");
         if (gate in retained) return;
         auto previous = source;
         source = appender!string();

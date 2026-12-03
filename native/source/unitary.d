@@ -11,18 +11,38 @@ Complex64 cis(double angle) {
     return Complex64(cos(angle), sin(angle));
 }
 
-/// Constant-size unitary, with the first circuit operand as the low bit.
+bool fitsUnitary(size_t wires, size_t entryBudget) {
+    return wires < size_t.sizeof * 4 && (cast(size_t)1 << (2 * wires)) <= entryBudget;
+}
+
+/// A local unitary, with the first circuit operand as the low bit.
 struct Matrix {
     size_t size;
     Complex64[16] data;
+    private Complex64[] large;
 
     this(size_t size) {
         this.size = size;
-        data[] = Complex64(0, 0);
+        if (size * size > data.length) {
+            large = new Complex64[size * size];
+            large[] = Complex64(0, 0);
+        } else data[] = Complex64(0, 0);
     }
 
-    ref Complex64 at(size_t row, size_t col) { return data[row * size + col]; }
-    Complex64 at(size_t row, size_t col) const { return data[row * size + col]; }
+    ref Complex64 at(size_t row, size_t col) {
+        return large.length ? large[row * size + col] : data[row * size + col];
+    }
+
+    Complex64 at(size_t row, size_t col) const {
+        return large.length ? large[row * size + col] : data[row * size + col];
+    }
+
+    Matrix copy() const {
+        auto result = Matrix(size);
+        if (large.length) result.large[] = large[];
+        else result.data[] = data[];
+        return result;
+    }
 
     static Matrix identity(size_t size) {
         auto result = Matrix(size);
@@ -41,9 +61,14 @@ struct Matrix {
     }
 
     Matrix placed(size_t width, size_t[] wires) const {
-        if (width == wires.length && wires[0] == 0) return this;
+        bool ordered = width == wires.length;
+        size_t mask;
+        foreach (i, wire; wires) {
+            ordered &= i == wire;
+            mask |= 1UL << wire;
+        }
+        if (ordered) return copy();
         auto result = Matrix(1UL << width);
-        auto mask = (1UL << wires[0]) | (wires.length == 2 ? 1UL << wires[1] : 0);
         size_t local(size_t word) {
             size_t value;
             foreach (i, wire; wires) value |= ((word >> wire) & 1) << i;
@@ -118,6 +143,8 @@ Matrix unitary(string name, const(double)[] args = null) {
             auto pulse = name == "gpi" ? unitary("x") : unitary("rx", [PI/2]);
             return unitary("rz", [phase]) * pulse * unitary("rz", [-phase]);
         case "cx", "CX": return controlled(unitary("x"));
+        case "ccx": return controlled(controlled(unitary("x")));
+        case "cswap": return controlled(unitary("swap"));
         case "cy": return controlled(unitary("y"));
         case "cz": return controlled(unitary("z"));
         case "cp", "cu1": return controlled(unitary("p", args));
@@ -182,19 +209,21 @@ Matrix unitary(string name, const(double)[] args = null) {
 }
 
 Matrix controlled(Matrix base, bool open = false) {
-    assert(base.size == 2);
-    auto m = Matrix.identity(4);
+    auto m = Matrix.identity(2 * base.size);
     auto bit = cast(size_t) !open;
-    foreach (row; 0 .. 2)
-        foreach (col; 0 .. 2)
+    foreach (row; 0 .. base.size)
+        foreach (col; 0 .. base.size)
             m.at(2 * row + bit, 2 * col + bit) = base.at(row, col);
     return m;
 }
 
 Matrix withPhase(Matrix matrix, double phase) {
     auto scalar = cis(phase);
-    foreach (ref entry; matrix.data[0 .. matrix.size * matrix.size]) entry *= scalar;
-    return matrix;
+    auto result = matrix.copy();
+    foreach (row; 0 .. matrix.size)
+        foreach (col; 0 .. matrix.size)
+            result.at(row, col) *= scalar;
+    return result;
 }
 
 bool eulerGate(string name) { return name == "U" || name == "u2" || name == "u3"; }
@@ -213,7 +242,7 @@ Euler euler(Matrix matrix) {
 
 /// Transform the two eigenphases of a U(2) matrix and retain its eigenvectors.
 Matrix transformEigenphases(Matrix matrix, scope double delegate(double) transform) {
-    if (matrix.size == 4) return transformPairEigenphases(matrix, transform);
+    if (matrix.size > 2) return transformDenseEigenphases(matrix, transform);
     assert(matrix.size == 2);
     auto phase = arg(matrix.at(0, 0) * matrix.at(1, 1) - matrix.at(0, 1) * matrix.at(1, 0)) / 2;
     auto scale = cis(-phase);
@@ -239,7 +268,7 @@ Matrix transformEigenphases(Matrix matrix, scope double delegate(double) transfo
     return result;
 }
 
-private Matrix hermitianEigenvectors(Matrix h) {
+private Matrix hermitianEigenvectors(ref Matrix h) {
     auto vectors = Matrix.identity(h.size);
     foreach (sweep; 0 .. 24) {
         bool changed;
@@ -252,19 +281,29 @@ private Matrix hermitianEigenvectors(Matrix h) {
                 auto tangent = (tau < 0 ? -1 : 1) / ((tau < 0 ? -tau : tau) + hypot(1.0, tau));
                 auto cosine = 1 / hypot(1.0, tangent);
                 auto sine = h.at(p, q) * cast(double)(cosine * tangent / magnitude);
-                auto jacobi = Matrix.identity(h.size);
-                jacobi.at(p, p) = jacobi.at(q, q) = Complex64(cosine, 0);
-                jacobi.at(p, q) = sine;
-                jacobi.at(q, p) = Complex64(-sine.re, sine.im);
-                h = jacobi.conjugateTranspose() * h * jacobi;
-                vectors = vectors * jacobi;
+                auto conjugate = Complex64(sine.re, -sine.im);
+                void rotateColumns(ref Matrix m) {
+                    foreach (i; 0 .. m.size) {
+                        auto a = m.at(i, p), b = m.at(i, q);
+                        m.at(i, p) = a * cosine - b * conjugate;
+                        m.at(i, q) = a * sine + b * cosine;
+                    }
+                }
+                rotateColumns(h);
+                rotateColumns(vectors);
+                foreach (i; 0 .. h.size) {
+                    auto a = h.at(p, i), b = h.at(q, i);
+                    h.at(p, i) = a * cosine - b * sine;
+                    h.at(q, i) = a * conjugate + b * cosine;
+                }
+                h.at(p, q) = h.at(q, p) = Complex64(0, 0);
             }
         if (!changed) break;
     }
     return vectors;
 }
 
-private Matrix transformPairEigenphases(Matrix matrix, scope double delegate(double) transform) {
+private Matrix transformDenseEigenphases(Matrix matrix, scope double delegate(double) transform) {
     import std.algorithm : max;
     import std.math : PI;
 
@@ -272,13 +311,15 @@ private Matrix transformPairEigenphases(Matrix matrix, scope double delegate(dou
     Matrix bestBasis, diagonal;
     double residual = double.infinity;
     // An eigenphase pair can have equal real projections for one shift
-    // modulo pi. Test seven shifts to separate up to six pairs.
-    foreach (i; 0 .. 7) {
+    // modulo pi. Retry with a different projection if this occurs.
+    immutable shifts = [0.0, 1.2, 2.4, 0.6, 1.8, 3.0, 0.3, 0.9, 1.5, 2.1, 2.7];
+    foreach (shift; shifts) {
         auto projection = Matrix(matrix.size);
-        auto rotation = cis(cast(double)PI * i / 7);
+        auto rotation = cis(shift);
         auto inverse = Complex64(rotation.re, -rotation.im);
-        foreach (j; 0 .. matrix.size * matrix.size)
-            projection.data[j] = (rotation * matrix.data[j] + inverse * adjoint.data[j]) / 2;
+        foreach (row; 0 .. matrix.size)
+            foreach (col; 0 .. matrix.size)
+                projection.at(row, col) = (rotation * matrix.at(row, col) + inverse * adjoint.at(row, col)) / 2;
         auto basis = hermitianEigenvectors(projection);
         auto projected = basis.conjugateTranspose() * matrix * basis;
         double error = 0;
@@ -290,7 +331,7 @@ private Matrix transformPairEigenphases(Matrix matrix, scope double delegate(dou
             bestBasis = basis;
             diagonal = projected;
         }
-        if (residual <= 4 * double.epsilon) break;
+        if (residual <= matrix.size * double.epsilon) break;
     }
     if (residual > 1e-12) throw new EigenphaseError();
     auto powered = Matrix(matrix.size);
