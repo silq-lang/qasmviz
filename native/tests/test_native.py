@@ -264,6 +264,27 @@ if (result[1] && result[4]) {
         duplicate = HEADER + 'qubit[2] q; int n = 0; reset q[{0,n}];'
         self.assertIn('duplicate index', cli(duplicate, '--run', check=False).stderr)
 
+    def test_variable_width_register_ranges_specialize_and_bound_counts(self):
+        source = HEADER + """qubit[6] q; bit[4] result;
+x q[0]; bit select = measure q[0]; int n = int(select) + 1;
+x q[1:n];
+result[0:n-1] = measure q[1:n];
+reset q[1:n];
+if (result[0] && result[1]) { x q[3]; }
+"""
+        for flags in ([], ['--clifford-t']):
+            result = json.loads(cli(source, *flags, '--run', '--cost', '--dump', '--json').stdout)
+            self.assertEqual([entry['basis'] for entry in result['run']['statevector']], ['100100'])
+            self.assertEqual(result['measurements'], {'lower': 2, 'upper': 5})
+            self.assertEqual(result['resets'], {'lower': 1, 'upper': 6})
+            self.assertIn('result[0:n-1] = measure q[1:n];', result['qasm3'])
+        unbound = HEADER + 'input int n; qubit[5] q; t q[0:n];'
+        self.assertEqual(json.loads(cli(unbound, '--json').stdout)['t-count'], {'lower': 1, 'upper': 5})
+        self.assertEqual(json.loads(cli(unbound, '--input', 'n=2', '--json').stdout)['t-count'],
+                         {'lower': 3, 'upper': 3})
+        mismatch = HEADER + 'qubit[5] q; bit[2] b; int n=2; b=measure q[0:n];'
+        self.assertIn('same width', cli(mismatch, '--run', check=False).stderr)
+
     def test_classical_aliases_share_the_original_measurement_storage(self):
         preparation = HEADER + """qubit[3] q; bit[2] pair; bit separate;
 let flags = pair[1] ++ separate;

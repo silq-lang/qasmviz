@@ -1332,40 +1332,30 @@ private class Frontend {
         return Wire(binding.first + offset, text);
     }
 
-    Wire[] selectedWires(Reference operand, Binding binding, Shot shot) {
+    Wire[] selectedWires(Reference operand, Binding binding, Shot shot, bool budgeted = false) {
         Wire[] selected;
-        foreach (offset; selectionOffsets(operand.index, binding.size, shot)) selected ~= boundWire(binding, offset);
+        foreach (offset; selectionOffsets(operand.index, binding.size, shot, budgeted)) selected ~= boundWire(binding, offset);
         return selected;
     }
 
-    size_t[] selectionOffsets(Expr subscript, size_t width, Shot shot) {
+    size_t[] selectionOffsets(Expr subscript, size_t width, Shot shot, bool budgeted = false) {
         if (!width) throw new Diagnostic(subscript.span, "cannot slice an object without a bit width");
-        size_t offset(Expr item) { return arrayIndex(item, width, shot); }
         size_t[] selected;
         if (subscript.kind == ExprKind.set) {
+            if (budgeted) spendSchedule(subscript.arguments.length);
             bool[size_t] seen;
             foreach (item; subscript.arguments) {
-                auto index = offset(item);
+                auto index = arrayIndex(item, width, shot);
                 if (index in seen) throw new Diagnostic(item.span, "duplicate index in bit or qubit selection");
                 seen[index] = true;
                 selected ~= index;
             }
         } else {
-            auto parts = subscript.arguments;
-            auto stepValue = parts[1] is null ? new Number(Rational(1)) : known(parts[1], shot);
-            if (!exactInteger(stepValue) || stepValue.value.numerator < long.min || stepValue.value.numerator > long.max)
-                throw new AnalysisUnavailable();
-            auto step = stepValue.value.numerator.toLong();
-            if (!step) throw new Diagnostic(subscript.span, "slice step must be nonzero");
-            long first = parts[0] is null ? (step > 0 ? 0 : width - 1) : offset(parts[0]);
-            long last = parts[2] is null ? (step > 0 ? width - 1 : 0) : offset(parts[2]);
-            for (long i = first; step > 0 ? i <= last : i >= last;) {
-                if (selected.length == 1_000_000)
-                    throw new Diagnostic(subscript.span, "selection exceeds one million elements");
-                selected ~= cast(size_t)i;
-                if (step > 0 ? step > last - i : step < last - i) break;
-                i += step;
-            }
+            auto range = arrayRange(subscript, width, shot);
+            if (budgeted) spendSchedule(range.length);
+            if (range.length > 1_000_000) throw new Diagnostic(subscript.span, "selection exceeds one million elements");
+            selected.length = range.length;
+            foreach (i, ref index; selected) index = range.at(i);
         }
         if (!selected.length) throw new Diagnostic(subscript.span, "empty bit or qubit selection");
         return selected;
@@ -1445,7 +1435,7 @@ private class Frontend {
         }
     }
 
-    size_t operandSize(Reference operand, Type type) {
+    Bound operandWidth(Reference operand, Type type) {
         auto binding = requireBinding(operand);
         operands[operand.span.begin] = binding;
         if (binding.type != type) throw new Diagnostic(operand.span, "operand has the wrong register type");
@@ -1455,30 +1445,31 @@ private class Frontend {
                 if (!binding.array) throw new Diagnostic(operand.span, "cannot slice a scalar operand");
                 try {
                     if (type == Type.qubit) {
-                        if (auto cached = operand.span.begin in selections) return cached.length;
+                        if (auto cached = operand.span.begin in selections) return Bound(cached.length, cached.length);
                         auto wires = selectedWires(operand, binding, null);
                         selections[operand.span.begin] = wires;
-                        return wires.length;
+                        return Bound(wires.length, wires.length);
                     } else {
-                        if (auto cached = operand.span.begin in bitSelections) return cached.length;
+                        if (auto cached = operand.span.begin in bitSelections) return Bound(cached.length, cached.length);
                         auto offsets = selectionOffsets(operand.index, binding.size, null);
                         bitSelections[operand.span.begin] = offsets;
-                        return offsets.length;
+                        return Bound(offsets.length, offsets.length);
                     }
                 } catch (AnalysisUnavailable) {
+                    result.dynamic = true;
                     if (operand.index.kind == ExprKind.set) {
                         auto size = operand.index.arguments.length;
                         if (size > binding.size) throw new Diagnostic(operand.span, "index set is larger than its register");
-                        return size;
+                        return Bound(size, size);
                     }
-                    throw new Diagnostic(operand.span, "operand needs a statically sized selection");
+                    return Bound(1, binding.size);
                 }
             }
             if (known(operand.index) !is null) index(operand, binding);
             else if (!binding.array) throw new Diagnostic(operand.span, "scalar operand cannot be indexed");
-            return 1;
+            return Bound(1, 1);
         }
-        return binding.size;
+        return Bound(binding.size, binding.size);
     }
 
     Wire wireAt(Reference operand, size_t element) {
@@ -1503,7 +1494,7 @@ private class Frontend {
         bool[size_t] already;
         foreach (operand; stmt.wires) {
             if (operand.name.isPhysical) throw new Diagnostic(operand.span, "a physical qubit cannot be aliased");
-            auto size = operandSize(operand, binding.type);
+            auto size = operandWidth(operand, binding.type).upper;
             auto underlying = requireBinding(operand);
             if (operand.index !is null && (slice(operand.index) ?
                 operand.span.begin !in selections && operand.span.begin !in bitSelections : known(operand.index) is null))
@@ -1533,11 +1524,16 @@ private class Frontend {
         if (scopes.length > 1) localNames[stmt.name] = true;
     }
 
-    void checkMeasurement(Reference operand, Reference target, bool hasTarget) {
-        auto size = operandSize(operand, Type.qubit);
-        if (hasTarget && (requireBinding(target).immutableValue || operandSize(target, Type.bit) != size))
+    Bound checkMeasurement(Reference operand, Reference target, bool hasTarget) {
+        auto measured = operandWidth(operand, Type.qubit);
+        if (!hasTarget) return measured;
+        auto writable = operandWidth(target, Type.bit);
+        auto width = Bound(max(measured.lower, writable.lower), min(measured.upper, writable.upper));
+        auto binding = requireBinding(target);
+        if (binding.immutableValue || width.lower > width.upper)
             throw new Diagnostic(target.span, "measurement needs a writable bit target of the same width");
-        if (hasTarget) validateBitTargets(target, requireBinding(target));
+        validateBitTargets(target, binding);
+        return width;
     }
 
     void checkCalibrationResult(Statement stmt, ref Bound[string] counts) {
@@ -1546,7 +1542,7 @@ private class Frontend {
             throw new Diagnostic(call.span, "undefined value-returning calibration " ~ call.text);
         if (targeted || options.simulate)
             throw new Diagnostic(call.span, "calibration " ~ call.text ~ " requires its pulse backend");
-        foreach (operand; stmt.wires) operandSize(operand, Type.qubit);
+        foreach (operand; stmt.wires) operandWidth(operand, Type.qubit);
         foreach (argument; call.arguments) checkExpr(argument);
         opaquePulses = result.dynamic = true;
         add(counts, "measurements", 1);
@@ -2014,22 +2010,21 @@ private class Frontend {
                 result.dynamic = true;
                 break;
             case Op.measure:
-                checkMeasurement(stmt.wires[0], stmt.target, stmt.target.name.length != 0);
+                add(counts, "measurements", checkMeasurement(stmt.wires[0], stmt.target, stmt.target.name.length != 0));
                 if (stmt.target.name.length) {
                     auto target = requireBinding(stmt.target);
                     destinations[stmt] = target;
                     if (inferGateValues) forgetValues(target);
                 }
-                add(counts, "measurements", operandSize(stmt.wires[0], Type.qubit));
                 break;
             case Op.reset, Op.barrier:
                 foreach (operand; stmt.wires) {
-                    auto size = operandSize(operand, Type.qubit);
+                    auto size = operandWidth(operand, Type.qubit);
                     if (stmt.op == Op.reset) add(counts, "resets", size);
                 }
                 break;
             case Op.delay, Op.nop:
-                foreach (operand; stmt.wires) operandSize(operand, Type.qubit);
+                foreach (operand; stmt.wires) operandWidth(operand, Type.qubit);
                 if (stmt.op == Op.delay) {
                     checkTiming(stmt.size);
                     add(counts, "delays", 1);
@@ -2529,8 +2524,7 @@ private class Frontend {
         if (scopes.length > 1) localNames[stmt.name] = true;
         destinations[stmt] = binding;
         if (stmt.wires.length && stmt.quantumCall is null) {
-            checkMeasurement(stmt.wires[0], Reference(stmt.span, stmt.name), true);
-            add(counts, "measurements", operandSize(stmt.wires[0], Type.qubit));
+            add(counts, "measurements", checkMeasurement(stmt.wires[0], Reference(stmt.span, stmt.name), true));
         }
     }
 
@@ -2746,17 +2740,21 @@ private class Frontend {
         if (stmt.wires.length != spec.wires + controlled || stmt.arguments.length != spec.arguments)
             throw new Diagnostic(stmt.span, "incorrect gate operand or parameter count");
 
-        size_t copies = 1;
-        size_t[] sizes;
+        Bound copies = Bound(1, 1);
+        ulong fixedWidth = 1;
         Binding[] runtime;
         foreach (operand; stmt.wires) {
-            auto length = operandSize(operand, Type.qubit);
-            copies = max(copies, length);
-            sizes ~= length;
+            auto width = operandWidth(operand, Type.qubit);
+            if (width.lower == width.upper && width.lower > 1) {
+                if (fixedWidth != 1 && fixedWidth != width.lower)
+                    throw new Diagnostic(stmt.span, "gate broadcast widths do not match");
+                fixedWidth = width.lower;
+            }
+            copies.lower = max(copies.lower, width.lower);
+            copies.upper = max(copies.upper, width.upper);
             checkExpr(operand.index, &runtime);
         }
-        foreach (length; sizes)
-            if (length != 1 && length != copies) throw new Diagnostic(stmt.span, "gate broadcast widths do not match");
+        if (fixedWidth != 1) copies = Bound(fixedWidth, fixedWidth);
         const runtimeWires = runtime.length != 0;
         foreach (mod; stmt.modifiers) checkExpr(mod.parameter, &runtime);
         foreach (arg; stmt.arguments) checkExpr(arg, &runtime);
@@ -2767,16 +2765,18 @@ private class Frontend {
         string replacement;
         try {
             if (!runtime.length) {
-                replacement = lower(stmt, copies, loweredCounts);
+                replacement = lower(stmt, loweredCounts);
             } else {
-                replacement = specialize(stmt, copies, runtime, loweredCounts);
                 result.dynamic = true;
+                replacement = specialize(stmt, runtime, loweredCounts);
             }
         } catch (SynthesisError exc) {
-            if (targeted || (runtimeWires && stmt.wires.length > 1)) throw exc;
+            if (targeted) throw exc;
             // Known addresses must still be checked when the gate angle is unknown.
-            if (!runtimeWires) validateBroadcast(stmt, copies);
-            loweredCounts["t-count"] = Bound(0, 0, true);
+            if (!runtimeWires && !stmt.wires.canFind!(wire => slice(wire.index) && wire.span.begin !in selections))
+                validateBroadcast(stmt, cast(size_t)copies.upper);
+            loweredCounts = null;
+            countRawGate(stmt, copies, loweredCounts);
         }
 
         if (targeted) {
@@ -2796,15 +2796,11 @@ private class Frontend {
             auto prefix = program.source[start .. start + indent];
             if (prefix.length) replacement = replacement.replace("\n", "\n" ~ prefix);
             edits ~= Edit(stmt.span, replacement);
-            append(counts, loweredCounts);
-        } else {
-            addGate(counts, stmt.name, stmt.wires.length, copies);
-            if (auto cost = "t-count" in loweredCounts)
-                append(counts, ["t-count": *cost]);
         }
+        append(counts, loweredCounts);
     }
 
-    string specialize(Statement stmt, size_t copies, Binding[] runtime, ref Bound[string] counts) {
+    string specialize(Statement stmt, Binding[] runtime, ref Bound[string] counts) {
         GateDomain[] domains;
         ulong total = 1;
         auto allowed = min(options.maxLoopVariants, 1_000_000);
@@ -2819,7 +2815,7 @@ private class Frontend {
         if (!(domains.length == 1 && domains[0].boolean)) variants += cast(size_t)total;
 
         string compile(size_t level, ref Bound[string] combined) {
-            if (level == domains.length) return lower(stmt, copies, combined);
+            if (level == domains.length) return lower(stmt, combined);
             auto domain = domains[level];
             auto binding = domain.binding;
             auto previous = binding.value;
@@ -2895,7 +2891,9 @@ private class Frontend {
 
     void validateBroadcast(Statement stmt, size_t copies) {
         foreach (operand; stmt.wires) {
-            if (!requireBinding(operand).wireView.length && !slice(operand.index)) continue;
+            auto alias_ = operand.index is null && requireBinding(operand).wireView.length > 1;
+            auto selection = selections.get(operand.span.begin, []).length > 1;
+            if (!alias_ && !selection) continue;
             foreach (i; 0 .. copies) {
                 size_t[] ids;
                 foreach (item; stmt.wires) {
@@ -3037,32 +3035,55 @@ private class Frontend {
         return translated;
     }
 
-    string lower(Statement stmt, size_t copies, ref Bound[string] counts) {
+    void countRawGate(Statement stmt, Bound copies, ref Bound[string] counts) {
+        addGate(counts, stmt.name, stmt.wires.length, copies);
+        Wire[] wires;
+        foreach (i; 0 .. stmt.wires.length) wires ~= Wire(i, "");
+        try {
+            foreach (primitive; decompose(stmt, anglesOf(stmt), wires))
+                if (primitive.name == "t" || primitive.name == "tdg") add(counts, "t-count", copies);
+        } catch (SynthesisError) {
+            add(counts, "t-count", Bound(0, 0, true));
+        }
+    }
+
+    string lower(Statement stmt, ref Bound[string] counts) {
         size_t[] temporary;
         scope(exit) foreach (offset; temporary) selections.remove(offset);
+        size_t copies = 1;
         foreach (operand; stmt.wires) {
             auto offset = operand.span.begin;
-            if (!slice(operand.index) || offset in selections) continue;
-            try {
-                selections[offset] = selectedWires(operand, requireBinding(operand), null);
-                temporary ~= offset;
-            } catch (AnalysisUnavailable) {
-                throw new SynthesisError(operand.span, "gate selection needs finite classical indices");
+            auto binding = requireBinding(operand);
+            size_t width = operand.index is null ? binding.size : 1;
+            if (slice(operand.index)) {
+                if (offset !in selections) {
+                    try {
+                        selections[offset] = selectedWires(operand, binding, null);
+                        temporary ~= offset;
+                    } catch (AnalysisUnavailable) {
+                        throw new SynthesisError(operand.span, "gate selection needs finite classical indices");
+                    }
+                }
+                width = selections[offset].length;
+            }
+            if (width != 1) {
+                if (copies != 1 && copies != width)
+                    throw new Diagnostic(stmt.span, "gate broadcast widths do not match");
+                copies = width;
             }
         }
         validateBroadcast(stmt, copies);
+        if (!targeted) {
+            countRawGate(stmt, Bound(copies, copies), counts);
+            return "";
+        }
         auto angles = anglesOf(stmt);
         auto replacement = appender!string;
-        foreach (i; 0 .. (targeted ? copies : 1)) {
+        foreach (i; 0 .. copies) {
             Wire[] wires;
             foreach (operand; stmt.wires) wires ~= wireAt(operand, i);
             auto operations = decompose(stmt, angles, wires);
             if (!operations.length) return "";
-            if (!targeted) {
-                foreach (primitive; operations)
-                    if (primitive.name == "t" || primitive.name == "tdg") add(counts, "t-count", copies);
-                return "";
-            }
             foreach (primitive; operations) {
                 if (++emitted > 1_000_000)
                     throw new SynthesisError(stmt.span, "compiled output exceeds one million operations");
@@ -3331,7 +3352,7 @@ private class Frontend {
                     node.wires = runtimeWires(stmt.wires[0], statics, true);
                     auto target = destinations.get(stmt, null);
                     if (target !is null)
-                        foreach (offset; readoutOffsets(stmt.target, target, statics))
+                        foreach (offset; measurementOffsets(stmt, target, statics, node.wires.length))
                             node.keys ~= bitAddress(target, offset).key;
                     break;
                 case Op.switch_:
@@ -4108,9 +4129,7 @@ private class Frontend {
 
     void chargeWires(Reference operand, Binding binding) {
         if (auto view = operand.span.begin in selections) spendSchedule((*view).length);
-        else if (operand.index !is null && operand.index.kind == ExprKind.set)
-            spendSchedule(operand.index.arguments.length);
-        else spendSchedule(operand.index is null ? binding.size : 1);
+        else if (!slice(operand.index)) spendSchedule(operand.index is null ? binding.size : 1);
     }
 
     size_t[] runtimeWires(Reference operand, Shot shot, bool budgeted = false) {
@@ -4123,7 +4142,7 @@ private class Frontend {
             return result;
         }
         if (slice(operand.index)) {
-            foreach (wire; selectedWires(operand, address, shot)) result ~= wire.id;
+            foreach (wire; selectedWires(operand, address, shot, budgeted)) result ~= wire.id;
             return result;
         }
         if (operand.index !is null) return [boundWire(address, offsetOf(operand, address, shot)).id];
@@ -4140,7 +4159,11 @@ private class Frontend {
         size_t[][] operands;
         foreach (operand; stmt.wires) {
             auto actual = runtimeWires(operand, shot, budgeted);
-            copies = max(copies, actual.length);
+            if (actual.length != 1) {
+                if (copies != 1 && copies != actual.length)
+                    throw new Diagnostic(stmt.span, "gate broadcast widths do not match");
+                copies = actual.length;
+            }
             operands ~= actual;
         }
         foreach (i; 0 .. copies) {
@@ -4337,8 +4360,9 @@ private class Frontend {
                     case Op.measure:
                         try {
                             auto target = destinations.get(stmt, null);
-                            auto selection = readoutOffsets(stmt.target, target, statics);
-                            foreach (i, wire; runtimeWires(stmt.wires[0], statics)) {
+                            auto wires = runtimeWires(stmt.wires[0], statics);
+                            auto selection = measurementOffsets(stmt, target, statics, wires.length);
+                            foreach (i, wire; wires) {
                                 auto label = target is null ? "M" : target.size == 1 ? "M→" ~ target.name :
                                              format!"M→%s[%s]"(target.name, selection[i]);
                                 diagram.gate(label, [wire]);
@@ -4561,8 +4585,9 @@ private class Frontend {
                 case Op.measure:
                     auto binding = destinations.get(stmt, null);
                     if (binding is null) throw new Qasm2ExportError("discarded measurements require a destination");
-                    auto offsets = readoutOffsets(stmt.target, binding, statics);
-                    foreach (i, q; runtimeWires(stmt.wires[0], statics)) {
+                    auto wires = runtimeWires(stmt.wires[0], statics);
+                    auto offsets = measurementOffsets(stmt, binding, statics, wires.length);
+                    foreach (i, q; wires) {
                         auto address = bitAddress(binding, offsets[i]);
                         auto register = Qasm2Writer.classical(address.register_.exportIndex);
                         writer.operation(format!"measure q[%s] -> %s[%s]"(q, register, address.offset), guard);
@@ -4677,8 +4702,8 @@ private class Frontend {
 
     Shot[] readout(Statement stmt, Shot shot) {
         auto target = destinations.get(stmt, null);
-        auto offsets = readoutOffsets(stmt.target, target, shot);
         auto wires = runtimeWires(stmt.wires[0], shot);
+        auto offsets = measurementOffsets(stmt, target, shot, wires.length);
         if (shot.simulation !is null) {
             foreach (i, wire; wires) {
                 auto measured = shot.simulation.measure(wire);
@@ -4691,15 +4716,33 @@ private class Frontend {
         return measureAll(wires, target, offsets, shot, false);
     }
 
+    size_t[] measurementOffsets(Statement stmt, Binding target, Shot shot, size_t width) {
+        if (target is null) return [];
+        if (stmt.target.index is null && target.size != width)
+            throw new Diagnostic(stmt.span, "measurement needs a writable bit target of the same width");
+        auto offsets = readoutOffsets(stmt.target, target, shot);
+        if (offsets.length != width)
+            throw new Diagnostic(stmt.span, "measurement needs a writable bit target of the same width");
+        return offsets;
+    }
+
 }
 
 private void add(ref Bound[string] counts, string name, ulong value) {
+    add(counts, name, Bound(value, value));
+}
+
+private void add(ref Bound[string] counts, string name, Bound value) {
     auto old = counts.get(name, Bound.init);
-    counts[name] = Bound(saturatedAdd(old.lower, value), saturatedAdd(old.upper, value),
-                         old.unknownUpper || value > ulong.max - old.upper);
+    counts[name] = Bound(saturatedAdd(old.lower, value.lower), saturatedAdd(old.upper, value.upper),
+                         old.unknownUpper || value.unknownUpper || value.upper > ulong.max - old.upper);
 }
 
 private void addGate(ref Bound[string] counts, string name, size_t arity, ulong copies) {
+    addGate(counts, name, arity, Bound(copies, copies));
+}
+
+private void addGate(ref Bound[string] counts, string name, size_t arity, Bound copies) {
     add(counts, "gate-count", copies);
     add(counts, "gate:" ~ name, copies);
     if (arity == 2) add(counts, "2q-count", copies);
@@ -4707,11 +4750,7 @@ private void addGate(ref Bound[string] counts, string name, size_t arity, ulong 
 }
 
 private void append(ref Bound[string] dest, Bound[string] source) {
-    foreach (name, addition; source) {
-        auto old = dest.get(name, Bound.init);
-        dest[name] = Bound(saturatedAdd(old.lower, addition.lower), saturatedAdd(old.upper, addition.upper),
-                           old.unknownUpper || addition.unknownUpper || addition.upper > ulong.max - old.upper);
-    }
+    foreach (name, addition; source) add(dest, name, addition);
 }
 
 private Bound[string] join(Bound[string] yes, Bound[string] no) {
