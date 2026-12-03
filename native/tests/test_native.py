@@ -614,6 +614,28 @@ counted = durationof({
             'counted': {'unit': 'ns', 'value': {'numerator': 3, 'denominator': 1}},
         })
 
+    def test_stretch_scheduling_tracks_each_occurrence_in_counted_loops(self):
+        source = HEADER + """qubit[2] q; output duration shared; output duration local;
+shared = durationof({
+    stretch common;
+    for int i in [1:2] {
+        delay[common-i*1ns] q[0]; delay[6ns-i*common] q[1];
+    }
+});
+local = durationof({
+    for int i in [1:2] {
+        stretch wait;
+        delay[wait-i*3ns] q[0]; delay[wait/2] q[1];
+        barrier q;
+    }
+});
+"""
+        result = json.loads(cli(source, '--run', '--json').stdout)
+        self.assertEqual(result['outputs'], {
+            'shared': {'unit': 'ns', 'value': {'numerator': 3, 'denominator': 1}},
+            'local': {'unit': 'ns', 'value': {'numerator': 9, 'denominator': 2}},
+        })
+
     def test_fixed_box_rejects_an_explicit_schedule_that_cannot_fit(self):
         body = 'delay[6ns] q[0]; delay[7ns] q[1]; barrier q; delay[2ns] q[0];'
         for bound, succeeds in [('9ns', True), ('8ns', False), ('8dt', True), ('0dt', False)]:

@@ -187,11 +187,16 @@ private struct StretchTerm {
     TimingUnit unit;
 }
 
+private struct StretchVariable {
+    Statement declaration;
+    size_t occurrence;
+}
+
 private struct StretchPlan {
-    Number*[Statement] values;
-    Number*[Statement] knownTimings;
-    StretchTerm[Statement] durations;
-    Statement[] variables;
+    Number*[][Statement] values;
+    Number*[][Statement] knownTimings;
+    StretchTerm[][Statement] durations;
+    StretchVariable[] variables;
     bool optimize;
 }
 
@@ -2421,13 +2426,29 @@ private class Frontend {
             !stmt.constant && stmt.size is null && stmt.value is null && !stmt.wires.length && stmt.quantumCall is null;
     }
 
+    void eachTimingIteration(Statement stmt, ProofBudget budget, scope void delegate() visit) {
+        budget.spend(stmt.loopValues.length);
+        auto iterator = loopIterator(stmt, false);
+        auto values = domain(stmt, null, max(1, budget.remaining));
+        if (!values.known || !values.complete || values.length > budget.remaining)
+            throw new AnalysisUnavailable();
+        foreach (i; 0 .. values.length) {
+            budget.spend(1);
+            scopes.length += 1;
+            scope(exit) scopes.length -= 1;
+            scopes[$-1][stmt.name] = iterator;
+            iterator.value = iteratorValue(iterator, values.at(i), stmt.span);
+            visit();
+        }
+    }
+
     StretchPlan planLocalStretches(Statement[] body, ProofBudget budget) {
         StretchPlan plan;
         bool hasStretch(Statement[] statements) {
             foreach (stmt; statements) {
                 budget.spend(1);
                 if (freeStretch(stmt)) return true;
-                if ([Op.block, Op.if_, Op.while_].canFind(stmt.op) &&
+                if ([Op.block, Op.if_, Op.while_, Op.for_].canFind(stmt.op) &&
                     (hasStretch(stmt.body) || hasStretch(stmt.alternative))) return true;
             }
             return false;
@@ -2521,13 +2542,17 @@ private class Frontend {
         // Independent stretch variables each have one feasible interval.
         // Its minimum solves nondecreasing delays. A decreasing delay
         // needs an objective unless its stretch is fixed by the bounds.
-        void collect(Statement[] statements) {
-            scopes.length += 1;
-            scope(exit) scopes.length -= 1;
+        void collect(Statement[] statements, bool openScope = true) {
+            if (openScope) scopes.length += 1;
+            scope(exit) if (openScope) scopes.length -= 1;
             foreach (stmt; statements) {
                 budget.spend(1);
                 if (stmt.op == Op.block) {
                     collect(stmt.body);
+                    continue;
+                }
+                if (stmt.op == Op.for_) {
+                    eachTimingIteration(stmt, budget, () => collect(stmt.body, false));
                     continue;
                 }
                 if (stmt.op == Op.if_ || stmt.op == Op.while_) {
@@ -2544,16 +2569,17 @@ private class Frontend {
                         binding = new Binding;
                         binding.type = Type.stretch;
                         variables[binding] = plan.variables.length;
-                        plan.variables ~= stmt;
+                        auto occurrence = plan.values.get(stmt, []).length;
+                        plan.variables ~= StretchVariable(stmt, occurrence);
+                        plan.values[stmt] ~= cast(Number*)null;
                     } else if (localTimingValue(stmt)) {
                         binding = new Binding;
                         binding.type = stmt.type;
                         checkExpr(stmt.value);
                         auto term = affine(stmt.value);
-                        if (!term.coefficients.length && term.unit) {
+                        if (!term.coefficients.length && term.unit)
                             binding.value = duration(term.offset, term.unit);
-                            plan.knownTimings[stmt] = binding.value;
-                        }
+                        plan.knownTimings[stmt] ~= binding.value;
                         derived[binding] = term;
                     } else binding = timingConstant(stmt);
                     scopes[$-1][stmt.name] = binding;
@@ -2564,7 +2590,7 @@ private class Frontend {
                 if (stmt.size is null) continue;
                 checkExpr(stmt.size);
                 auto term = affine(stmt.size);
-                plan.durations[stmt] = term;
+                plan.durations[stmt] ~= term;
                 if (!term.coefficients.length) continue;
                 if (term.coefficients.length > 1) {
                     plan.optimize = true;
@@ -2579,7 +2605,7 @@ private class Frontend {
             }
         }
         collect(body);
-        foreach (variable, decl; plan.variables) {
+        foreach (variable, item; plan.variables) {
             auto minimum = lower.get(variable, null);
             auto maximum = upper.get(variable, null);
             if (maximum !is null) {
@@ -2588,10 +2614,11 @@ private class Frontend {
                 harmonizeDurations(minimum, maximum);
                 if (minimum.timing != maximum.timing) throw new AnalysisUnavailable();
                 if (minimum.value > maximum.value)
-                    throw new Diagnostic(decl.span, "stretch constraints have no nonnegative schedule");
+                    throw new Diagnostic(item.declaration.span, "stretch constraints have no nonnegative schedule");
                 plan.optimize |= minimum.value < maximum.value;
             }
-            plan.values[decl] = minimum !is null && minimum.timing ? minimum : duration(Rational(0), TimingUnit.ns);
+            plan.values[item.declaration][item.occurrence] = minimum !is null && minimum.timing ?
+                minimum : duration(Rational(0), TimingUnit.ns);
         }
         return plan;
     }
@@ -2664,7 +2691,7 @@ private class Frontend {
         foreach (finish; unwired) constrainEnd(total, finish, zero);
         Rational length;
         if (!minimize(rows, column, total, budget, length))
-            throw new Diagnostic(plan.variables[0].span, "stretch constraints have no nonnegative schedule");
+            throw new Diagnostic(plan.variables[0].declaration.span, "stretch constraints have no nonnegative schedule");
         TimedBlock result = TimedBlock(length, unit, floor != initial);
         if (!result.global) foreach (wire, _; clocks) result.wires[wire] = true;
         return result;
@@ -2681,6 +2708,7 @@ private class Frontend {
             catch (AnalysisUnavailable) {} // A statically dead arm may contain unused stretches.
         }
         TimedEvent[] events;
+        size_t[Statement] declarationOccurrences, durationOccurrences;
         auto floor = Rational(0), peak = floor;
         TimingUnit unit;
         bool global_ = false;
@@ -2883,11 +2911,14 @@ private class Frontend {
                     if (stmt.name in scopes[$-1]) throw new Diagnostic(stmt.span, "duplicate declaration of " ~ stmt.name);
                     Binding binding;
                     if (stmt.op == Op.declare) {
-                        auto value = stmt in stretches.values;
-                        if (value !is null || stretches.optimize && localTimingValue(stmt)) {
+                        auto values = stretches.values.get(stmt, []);
+                        if (values.length || stretches.optimize && localTimingValue(stmt)) {
+                            size_t occurrence = declarationOccurrences[stmt]++;
+                            if (stretches.optimize) values = stretches.knownTimings.get(stmt, []);
                             binding = new Binding;
                             binding.type = stmt.type;
-                            binding.value = stretches.optimize ? stretches.knownTimings.get(stmt, null) : *value;
+                            if (occurrence < values.length) binding.value = values[occurrence];
+                            else if (!stretches.optimize) throw new AnalysisUnavailable();
                             binding.immutableValue = true;
                         } else binding = timingConstant(stmt);
                     } else {
@@ -2916,19 +2947,7 @@ private class Frontend {
                     continue;
                 }
                 if (stmt.op == Op.for_) {
-                    budget.spend(stmt.loopValues.length);
-                    auto iterator = loopIterator(stmt, false);
-                    auto values = domain(stmt, null, max(1, budget.remaining));
-                    if (!values.known || !values.complete || values.length > budget.remaining)
-                        throw new AnalysisUnavailable();
-                    foreach (i; 0 .. values.length) {
-                        budget.spend(1);
-                        scopes.length += 1;
-                        scope(exit) scopes.length -= 1;
-                        scopes[$-1][stmt.name] = iterator;
-                        iterator.value = iteratorValue(iterator, values.at(i), stmt.span);
-                        schedule(stmt.body, false);
-                    }
+                    eachTimingIteration(stmt, budget, () => schedule(stmt.body, false));
                     continue;
                 }
                 if (stmt.op == Op.if_ || stmt.op == Op.while_) {
@@ -2946,7 +2965,15 @@ private class Frontend {
                 TimingUnit localUnit;
                 bool global;
                 bool[size_t] wires;
-                auto symbolic = stretches.optimize ? stmt in stretches.durations : null;
+                StretchTerm* symbolic;
+                if (stretches.optimize) {
+                    auto terms = stretches.durations.get(stmt, []);
+                    if (terms.length) {
+                        size_t occurrence = durationOccurrences[stmt]++;
+                        if (occurrence >= terms.length) throw new AnalysisUnavailable();
+                        symbolic = &terms[occurrence];
+                    }
+                }
                 if (stmt.op == Op.box && stmt.size is null) {
                     auto inner = timedBlock(stmt.body, budget, useCalibrations, solveStretches);
                     amount = inner.duration;
