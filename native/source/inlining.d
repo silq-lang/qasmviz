@@ -73,6 +73,7 @@ private struct Name {
     QubitRegion[] qubits;
     bool scalarSelection;
     string[] capturedArrayIndices;
+    CapturedRange[] capturedArrayRanges;
     string[] capturedRegisterIndices;
     size_t capturedRegisterWidth;
     CapturedRange capturedRange;
@@ -635,12 +636,15 @@ private class Expander {
     }
 
     static string capturedRangeIndex(Name view, string raw) {
-        auto range = view.capturedRange;
+        return capturedRangeIndex(view.capturedRange, view.capturedRegisterWidth, raw);
+    }
+
+    static string capturedRangeIndex(CapturedRange range, size_t extent, string raw) {
         auto index = "int(" ~ raw ~ ")";
         auto normalized = format!"(%s + %s*int(%s < 0))"(index, range.length, index);
         auto valid = format!"int(0 <= %s && %s < %s)"(normalized, normalized, range.length);
         return format!"((%s + %s*%s)*%s + %s*(1-%s))"(range.first, range.step, normalized, valid,
-                                                     view.capturedRegisterWidth, valid);
+                                                     extent, valid);
     }
 
     bool captureRangeAlias(Statement stmt, ref Name[string] names) {
@@ -870,6 +874,14 @@ private class Expander {
                 auto actual = names.get(value.arguments[0].text, Name.init);
                 auto axis = value.arguments.length == 1 ? new BigInt(0) : integerConstant(value.arguments[1], names);
                 if (axis is null || *axis < 0 || *axis >= actual.arrayShape.length) return null;
+                auto selected = cast(size_t)axis.toLong();
+                if (actual.capturedArrayRanges.length) {
+                    foreach (i, root; actual.arrayView) if (root.retained) {
+                        if (selected-- != 0) continue;
+                        if (actual.capturedArrayRanges[i].first.length) return null;
+                        break;
+                    }
+                }
                 return new BigInt(actual.arrayShape[cast(size_t)axis.toLong()]);
             case ExprKind.unary:
                 if (value.text != "-") return null;
@@ -995,16 +1007,23 @@ private class Expander {
         ArraySection section;
         size_t nextAxis;
         auto captured = array.capturedArrayIndices.dup;
+        auto ranges = array.capturedArrayRanges.dup;
         auto roots = rootAxes(array);
         foreach (i, axis; roots) {
             if (axis.retained && nextAxis < indices.length) {
                 auto index = indices[nextAxis++];
-                if (scalarIndex(index) && integerConstant(index, names) is null) {
+                auto range = ranges.length ? ranges[i] : CapturedRange.init;
+                if (index.kind == ExprKind.range && dynamicArrayRange(range, index, names)) {
+                    if (!ranges.length) ranges.length = roots.length;
+                    ranges[i] = captureArrayRange(array.text, i, roots.length, axis, range, index, names, true, false);
+                } else if (scalarIndex(index) && (range.first.length || integerConstant(index, names) is null)) {
                     auto raw = value(index, names);
                     auto address = fresh();
                     line("int " ~ address ~ " = " ~ raw ~ ";");
                     if (!captured.length) captured.length = roots.length;
-                    captured[i] = arrayIndexText(axis, address);
+                    captured[i] = range.first.length ? capturedRangeIndex(range, axis.extent, address) :
+                                                     arrayIndexText(axis, address);
+                    if (ranges.length) ranges[i] = CapturedRange.init;
                     // Keep the possible root indices for overlap validation.
                 } else axis.indices = axis.indices.within(staticArraySpan(index, axis.indices.length, names));
                 axis.retained = index.kind == ExprKind.range;
@@ -1014,7 +1033,47 @@ private class Expander {
         array.arrayShape = section.shape;
         array.arrayView = section.axes;
         array.capturedArrayIndices = captured;
+        array.capturedArrayRanges = ranges;
         return array;
+    }
+
+    bool dynamicArrayRange(CapturedRange parent, Expr selection, Name[string] names) {
+        return parent.first.length ||
+            selection.arguments.canFind!(item => item !is null && integerConstant(item, names) is null);
+    }
+
+    static string rangeText(CapturedRange range) {
+        return range.first ~ ":" ~ range.step ~ ":" ~ range.last;
+    }
+
+    CapturedRange captureArrayRange(string root, size_t dimension, size_t rank, ArrayAxis axis,
+                                   CapturedRange parent, Expr selection, Name[string] names,
+                                   bool runtime, bool snapshot) {
+        auto parts = selection.arguments;
+        if (parent.first.length && !parts[0] && !parts[1] && !parts[2]) return parent;
+        if (!parent.first.length) {
+            auto base = axis.indices;
+            parent = CapturedRange(format!"%s"(base.first), format!"%s"(base.step), "", format!"%s"(base.length));
+        }
+        auto first = fresh(), stride = fresh(), last = fresh();
+        line("int " ~ first ~ " = " ~ (parts[0] is null ? "0" : expr(parts[0], names, runtime, snapshot)) ~ ";");
+        line("int " ~ stride ~ " = " ~ (parts[1] is null ? "1" : expr(parts[1], names, runtime, snapshot)) ~ ";");
+        line("int " ~ last ~ " = " ~ (parts[2] is null ? "0" : expr(parts[2], names, runtime, snapshot)) ~ ";");
+        if (parts[0] is null) line(first ~ " = (" ~ parent.length ~ "-1)*int(" ~ stride ~ " < 0);");
+        if (parts[2] is null) line(last ~ " = (" ~ parent.length ~ "-1)*int(" ~ stride ~ " > 0);");
+        auto range = CapturedRange(fresh(), fresh(), fresh(), fresh());
+        line("int " ~ range.first ~ " = " ~ capturedRangeIndex(parent, axis.extent, first) ~ ";");
+        line("int " ~ range.last ~ " = " ~ capturedRangeIndex(parent, axis.extent, last) ~ ";");
+        line("int " ~ range.step ~ " = " ~ parent.step ~ "*" ~ stride ~ ";");
+        auto subscripts = new string[rank];
+        subscripts[] = ":";
+        subscripts[dimension] = rangeText(range);
+        line(format!"int %s = int(sizeof(%s[%s], %s));"(range.length, root, subscripts.join(", "), dimension));
+        return range;
+    }
+
+    static bool hasDynamicArrayRange(Name array) {
+        return array.capturedArrayRanges.canFind!(range => range.first.length != 0);
     }
 
     static bool overlappingArrays(Name a, Name b) {
@@ -1051,15 +1110,29 @@ private class Expander {
         string[] selected;
         size_t i;
         foreach (axisIndex, axis; view.arrayView) {
+            auto dynamicRange = view.capturedArrayRanges.length ? view.capturedArrayRanges[axisIndex] : CapturedRange.init;
             if (!axis.retained) {
                 auto captured = view.capturedArrayIndices.length ? view.capturedArrayIndices[axisIndex] : "";
                 selected ~= captured.length ? captured : format!"%s"(axis.indices.first);
             }
-            else if (i == subscripts.length) selected ~= rangeText(axis);
+            else if (i == subscripts.length)
+                selected ~= dynamicRange.first.length ? rangeText(dynamicRange) : rangeText(axis);
             else {
                 auto item = subscripts[i++];
                 auto range = axis.indices;
-                if (item.kind == ExprKind.range || item.kind == ExprKind.set) {
+                if (item.kind == ExprKind.range && dynamicArrayRange(dynamicRange, item, names)) {
+                    auto slice = captureArrayRange(view.text, axisIndex, view.arrayView.length, axis, dynamicRange, item,
+                                                   names, runtime, snapshot);
+                    selected ~= rangeText(slice);
+                } else if (dynamicRange.first.length && scalarIndex(item)) {
+                    auto raw = expr(item, names, runtime, snapshot);
+                    if (item.kind != ExprKind.name && integerConstant(item, names) is null) {
+                        auto address = fresh();
+                        line("int " ~ address ~ " = " ~ raw ~ ";");
+                        raw = address;
+                    }
+                    selected ~= capturedRangeIndex(dynamicRange, axis.extent, raw);
+                } else if (item.kind == ExprKind.range || item.kind == ExprKind.set) {
                     axis.indices = range.within(staticArraySpan(item, range.length, names));
                     selected ~= rangeText(axis);
                 } else if (auto constant = integerConstant(item, names)) {
@@ -1894,7 +1967,7 @@ private class Expander {
                     auto rank = integerConstant(formal.rank, child);
                     if (rank is null || *rank != array.arrayShape.length)
                         throw new Diagnostic(argument.span, "array argument rank does not match its parameter");
-                } else if (array.arrayShape != arrayShape(formal.dimensions, child))
+                } else if (hasDynamicArrayRange(array) || array.arrayShape != arrayShape(formal.dimensions, child))
                     throw new Diagnostic(argument.span, "array argument shape does not match its parameter");
                 if (formal.access == ArrayAccess.mutable_) {
                     if (array.readonlyArray) throw new Diagnostic(argument.span, "mutable parameter requires a writable array");

@@ -1113,6 +1113,26 @@ array[int[8], 2, 2](input_data);
         invalid = HEADER + 'array[int, 3] a={1,2,3}; array[float,2](a);'
         self.assertIn('same shape and element type', cli(invalid, check=False).stderr)
 
+    def test_subroutines_borrow_runtime_strided_ranges_and_nested_slices(self):
+        source = HEADER + """def change(mutable array[int[8], #dim=1] row) {
+    for int i in [0:sizeof(row)-1] { row[i] += 10; }
+    row[-1] += 1;
+}
+def select(mutable array[int[8], #dim=1] row, int last) { change(row[1:last]); }
+qubit q; x q; bit measured = measure q; reset q;
+output array[int[8],2,5] table;
+table = {{0,1,2,3,4},{5,6,7,8,9}};
+int stride = -2; int stop = -5;
+select(table[0,-int(measured):stride:stop],2);
+if (table[0,0] == 11) { x q; t q; }
+"""
+        report = json.loads(cli(source, '--clifford-t', '--run', '--dump', '--json').stdout)
+        self.assertEqual(report['run']['outputs']['table'], [[11, 1, 12, 3, 4], [5, 6, 7, 8, 9]])
+        self.assertEqual(report['run']['statevector'][0]['basis'], '1')
+        self.assertEqual(json.loads(cli(report['qasm3'], '--run', '--json').stdout), report['run'])
+        invalid = source.replace('stop = -5', 'stop = -6')
+        self.assertIn('array index out of range', cli(invalid, '--run', check=False).stderr)
+
     def test_borrowed_array_rows_capture_runtime_indices_before_other_arguments(self):
         source = HEADER + """def update(mutable array[int, 3] row, int by) { row[0] += by; }
 def change(mutable array[int, 1] index) -> int { index[0] = 0; return 10; }
