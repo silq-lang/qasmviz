@@ -124,6 +124,23 @@ physical_x = durationof({ x $0; });
                          {'unit': 'ns', 'value': {'numerator': 24, 'denominator': 1}})
         self.assertEqual(result['gate-count'], {'lower': 0, 'upper': 0})
 
+    def test_fez_timing_can_mix_sample_ticks_with_nanoseconds(self):
+        if 'FakeFez routing: available' not in cli('', '--help').stdout:
+            self.skipTest('FakeFez submodule build is disabled')
+        source = HEADER + """qubit q;
+const duration extra = 3dt + 5ns;
+output duration mixed; output duration fixed_ticks; output duration sum;
+mixed = durationof({ delay[4dt] q; x q; delay[extra] q; });
+fixed_ticks = durationof({ delay[2dt] q; });
+sum = 3dt; sum += 5ns;
+"""
+        result = json.loads(cli(source, '--fez', '--run', '--json').stdout)
+        self.assertEqual(result['outputs'], {
+            'mixed': {'unit': 'ns', 'value': {'numerator': 57, 'denominator': 1}},
+            'fixed_ticks': {'unit': 'dt', 'value': {'numerator': 2, 'denominator': 1}},
+            'sum': {'unit': 'ns', 'value': {'numerator': 17, 'denominator': 1}},
+        })
+
     def test_width_budget_enables_exact_multi_control_with_clean_ancillas(self):
         source = HEADER + """qubit[5] q; bit b;
 x q[0]; x q[1]; x q[2]; b = measure q[0];

@@ -1,7 +1,7 @@
 module routing;
 
 import gates : Primitive, Wire;
-import std.json : parseJSON;
+import std.json : JSONType, parseJSON;
 import std.format : format;
 
 version (FakeFez) {
@@ -22,6 +22,7 @@ final class FezLayout {
     private bool[ulong] couplings;
     private long[ulong][string] durations;
     private bool timingsLoaded;
+    private double sampleNs = 0;
 
     static ulong edge(size_t a, size_t b) { return (cast(ulong) a << 32) | b; }
 
@@ -29,6 +30,11 @@ final class FezLayout {
         version (FakeFez) {
             auto config = parseJSON(configuration);
             auto size = cast(size_t) config["n_qubits"].integer;
+            if (auto dt = "dt" in config) {
+                if (dt.type == JSONType.float_) sampleNs = dt.floating;
+                else if (dt.type == JSONType.integer) sampleNs = dt.integer;
+                else if (dt.type == JSONType.uinteger) sampleNs = dt.uinteger;
+            }
             if (logicalWidth > size)
                 throw new Exception(format!"FakeFez has %s qubits but the circuit uses %s"(size, logicalWidth));
             graph.length = size;
@@ -52,6 +58,7 @@ final class FezLayout {
     void nameWire(size_t physical, string name) { wires[physical].text = name; }
     Wire wire(size_t physical) const { return wires[physical]; }
     bool adjacent(size_t a, size_t b) const { return (edge(a, b) in couplings) !is null; }
+    double samplingNanoseconds() const { return sampleNs; }
 
     long durationNs(string instruction, size_t[] operands) {
         if (!operands.length || operands.length > 2) return -1;

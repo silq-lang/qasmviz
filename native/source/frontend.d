@@ -848,6 +848,7 @@ private class Frontend {
                     auto joined = a.value.numerator | (b.value.numerator << leftWidth);
                     return new Number(Rational(joined, BigInt(1)), false, false, true, leftWidth + rightWidth, double.nan, true);
                 }
+                harmonizeDurations(a, b);
                 return binary(e.span, e.text, a, b);
         }
         assert(0);
@@ -855,14 +856,10 @@ private class Frontend {
 
     Number* bitBuiltin(Expr call, Shot shot) {
         auto name = call.text;
-        auto arity = name == "popcount" ? 1 : name == "rotl" || name == "rotr" || name == "mod" ? 2 : 0;
+        auto arity = name == "popcount" ? 1 : name == "rotl" || name == "rotr" ? 2 : 0;
         if (!arity) return null;
         if (call.arguments.length != arity) throw new Diagnostic(call.span, "incorrect argument count for " ~ name);
         auto a = known(call.arguments[0], shot);
-        if (name == "mod") {
-            auto b = known(call.arguments[1], shot);
-            return a is null || b is null ? null : binary(call.span, "%", a, b);
-        }
         if (a is null || a.inPi || a.fractional) return null;
         if (name == "popcount") {
             if (a.value.numerator < 0) return null;
@@ -1155,6 +1152,21 @@ private class Frontend {
         auto result = new Number(value);
         result.timing = unit;
         return result;
+    }
+
+    Rational* sampleDurationNs() {
+        auto layout = options.hardware.layout;
+        if (layout is null) return null;
+        auto nanos = layout.samplingNanoseconds();
+        return nanos > 0 && isFinite(nanos) ? doubleRational(nanos).boxed() : null;
+    }
+
+    void harmonizeDurations(ref Number* a, ref Number* b) {
+        if (a is null || b is null || !a.timing || !b.timing || a.timing == b.timing) return;
+        if (auto sample = sampleDurationNs()) {
+            if (a.timing == TimingUnit.dt) a = duration(a.value * *sample, TimingUnit.ns);
+            else b = duration(b.value * *sample, TimingUnit.ns);
+        }
     }
 
     static Number* timingBinary(Span span, string operation, Number* a, Number* b) {
@@ -1876,7 +1888,17 @@ private class Frontend {
                     footprint(stmt, wires, global);
                 }
                 if (!amount.isZero()) {
-                    if (unit && localUnit != unit) throw new AnalysisUnavailable();
+                    if (unit && localUnit != unit) {
+                        auto sample = sampleDurationNs();
+                        if (sample is null) throw new AnalysisUnavailable();
+                        if (unit == TimingUnit.dt) {
+                            budget.spend(clocks.length);
+                            floor = floor * *sample;
+                            peak = peak * *sample;
+                            foreach (ref time; clocks) time = time * *sample;
+                        } else amount = amount * *sample;
+                        localUnit = TimingUnit.ns;
+                    }
                     unit = localUnit;
                 }
                 if (global) {
@@ -4915,6 +4937,7 @@ private class Frontend {
         if (target.type == Type.duration || target.type == Type.stretch) {
             if (stmt.op == Op.assign && stmt.name != "=") {
                 auto left = shot.values.get(target, null);
+                harmonizeDurations(left, value);
                 value = left is null || value is null ? null : binary(stmt.span, stmt.name[0 .. $-1], left, value);
             }
             if (value !is null && !value.timing)
