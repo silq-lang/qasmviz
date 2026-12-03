@@ -1260,6 +1260,25 @@ if (m[0] != m[1]) { t q[9999]; }
         self.assertEqual(result['expected-counts']['t-count'], {'numerator': 0, 'denominator': 1})
         self.assertEqual(result['expected-depths']['t-depth'], {'numerator': 0, 'denominator': 1})
 
+    def test_exact_path_analysis_can_follow_more_than_64_inexpensive_iterations(self):
+        source = HEADER + """qubit[1000] q; bit m = measure q[0];
+for int i in [1:120] {
+    if (i < 120) continue;
+    t q[999];
+}
+"""
+        result = json.loads(cli(source, '--cost', '--json').stdout)
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
+        self.assertEqual(result['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 1})
+
+    def test_execution_uses_actual_iterations_when_the_loop_exits_early(self):
+        source = HEADER + 'qubit q; for int i in [0:1000000000000] { x q; break; }'
+        result = json.loads(cli(source, '--run', '--cost', '--json').stdout)
+        self.assertEqual(result['expected-counts']['gate-count'], {'numerator': 1, 'denominator': 1})
+        self.assertEqual(result['run']['statevector'][0]['basis'], '1')
+        failure = cli(source.replace(' break;', ''), '--run', check=False)
+        self.assertIn('execution budget', failure.stderr)
+
     def test_real_powers_of_user_defined_phase_gates_follow_feedback(self):
         source = HEADER + """gate own(theta) wire { p(theta) wire; }
 qubit[2] q; x q[0]; bit m = measure q[0]; h q[1];

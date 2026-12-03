@@ -285,7 +285,8 @@ private class Frontend {
     size_t includeEnd;
     bool[string] definitionsNeeded;
     CliffordBasis canonical;
-    size_t emitted, variants, loopDepth, executed, readySlots, scheduleWork;
+    size_t emitted, variants, loopDepth, readySlots, scheduleWork;
+    ProofBudget executionBudget;
     size_t logicalWidth;
     size_t physicalWidth;
     Binding[string] physicalBindings;
@@ -4435,8 +4436,8 @@ private class Frontend {
 
     void analyzeExpectations() {
         auto initial = new Shot();
-        auto budget = new ProofBudget(sourceWork(2048, 24));
-        initial.exact = new ExactVector(budget);
+        executionBudget = new ProofBudget(sourceWork(2048, 24));
+        initial.exact = new ExactVector(executionBudget);
         Shot[] paths;
         try {
             paths = execute(program.statements, [initial]);
@@ -4516,7 +4517,7 @@ private class Frontend {
                     next ~= shot;
                     continue;
                 }
-                if (++executed > 65536) throw new AnalysisUnavailable();
+                executionBudget.spend(1);
                 if (stmt.quantumCall !is null || stmt in calibratedMeasurements) throw new AnalysisUnavailable();
                 final switch (stmt.op) {
                     case Op.include, Op.alias_, Op.nop, Op.extern_, Op.grammar, Op.defcal, Op.pragma_, Op.gateDef: break;
@@ -4681,14 +4682,17 @@ private class Frontend {
         }
         Domain space;
         if (stmt.op == Op.for_) {
-            auto limit = initial.simulation is null ? 64 : 65536;
+            auto limit = executionBudget.remaining;
+            if (!limit) throw new AnalysisUnavailable();
             space = domain(stmt, initial, limit);
-            if (!space.known || space.length > limit) throw new AnalysisUnavailable();
+            if (!space.known || !space.complete && !space.values.length && space.length ||
+                space.length > limit && !mayExit(stmt.body)) throw new AnalysisUnavailable();
         }
         Shot[] current = [initial], done;
-        foreach (i; 0 .. (stmt.op == Op.for_ ? space.length : initial.simulation is null ? 64 : 65536)) {
+        foreach (i; 0 .. (stmt.op == Op.for_ ? space.length : ulong.max)) {
             Shot[] enter;
             foreach (shot; current) {
+                executionBudget.spend(1);
                 if (stmt.op == Op.for_) {
                     auto iterator = destinations[stmt];
                     setIteration(shot, iterator, space, i, stmt.span);
@@ -5098,7 +5102,7 @@ private class Frontend {
     JSONValue simulate() {
         auto shot = new Shot();
         shot.simulation = new Statevector(logicalWidth);
-        executed = 0;
+        executionBudget = new ProofBudget(sourceWork(65_536, 16));
         try {
             execute(program.statements, [shot]);
         } catch (AnalysisUnavailable) {
