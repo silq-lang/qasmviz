@@ -133,6 +133,27 @@ unknown = durationof({ box { delay[4ns] q[0]; h q[0]; } });
         unresolved = cli(HEADER + 'qubit q; stretch wait; box[8ns] { h q; delay[wait] q; }', '--dump')
         self.assertIn('box[8ns]', unresolved.stdout)
 
+    def test_durationof_evaluates_counted_loops_and_static_guards(self):
+        source = HEADER + """qubit[3] q;
+output duration elapsed; output duration unresolved;
+elapsed = durationof({
+    for int i in [0:2] {
+        delay[durationof({ delay[(i+1)*1ns] q[i]; })] q[i];
+        if (i == 2) delay[4ns] q[i];
+    }
+    barrier q;
+    for int i in [3:2] { delay[1s] q[0]; }
+    while (false) { delay[1s] q[0]; }
+    delay[2ns] q[0];
+});
+unresolved = durationof({ for int i in [0:1000000000] { delay[1ns] q[0]; } });
+"""
+        result = json.loads(cli(source, '--run', '--json').stdout)
+        self.assertEqual(result['outputs'], {
+            'elapsed': {'unit': 'ns', 'value': {'numerator': 9, 'denominator': 1}},
+            'unresolved': None,
+        })
+
     def test_fez_durationof_reads_calibrated_gate_reset_and_measurement_lengths(self):
         if 'FakeFez routing: available' not in cli('', '--help').stdout:
             self.skipTest('FakeFez submodule build is disabled')

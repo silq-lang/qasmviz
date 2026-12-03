@@ -289,7 +289,7 @@ private class Frontend {
     bool[string] definitionsNeeded;
     CliffordBasis canonical;
     size_t emitted, variants, loopDepth, readySlots, scheduleWork;
-    ProofBudget executionBudget, boxTimingBudget;
+    ProofBudget executionBudget, boxTimingBudget, activeTimingBudget;
     size_t logicalWidth;
     size_t physicalWidth;
     Binding[string] physicalBindings;
@@ -662,7 +662,8 @@ private class Frontend {
     void checkExpr(Expr expression, Binding[]* runtime = null) {
         if (expression is null) return;
         if (expression.kind == ExprKind.durationOf) {
-            if (expression !in fixedDurations) fixedDurations[expression] = probeDuration(expression);
+            if (activeTimingBudget is null && expression !in fixedDurations)
+                fixedDurations[expression] = probeDuration(expression);
             return;
         }
         if (expression.kind == ExprKind.name) {
@@ -808,7 +809,8 @@ private class Frontend {
                 if (complex !is null) return complex;
                 auto bitwise = bitBuiltin(e, shot);
                 return bitwise is null ? mathematical(e, shot) : bitwise;
-            case ExprKind.durationOf: return fixedDurations.get(e, null);
+            case ExprKind.durationOf:
+                return activeTimingBudget is null ? fixedDurations.get(e, null) : probeDuration(e, activeTimingBudget);
             case ExprKind.range, ExprKind.set, ExprKind.aggregate, ExprKind.subscripts:
                 return null;
             case ExprKind.unary:
@@ -1772,17 +1774,20 @@ private class Frontend {
                 throw new Diagnostic(operand.span, "cannot write a constant bit through an alias");
     }
 
-    void checkTiming(Expr expression) {
-        if (expression is null) return;
+    Number* checkTiming(Expr expression) {
+        if (expression is null) return null;
         checkExpr(expression);
         auto value = known(expression);
         if (value !is null && (!value.timing || value.value < Rational(0)))
             throw new Diagnostic(expression.span, "timing constraint requires a nonnegative duration");
+        return value;
     }
 
-    Number* probeDuration(Expr expression) {
-        auto bytes = expression.span.end - expression.span.begin;
-        auto budget = new ProofBudget(proportionalWork(bytes, 256, 16));
+    Number* probeDuration(Expr expression, ProofBudget budget = null) {
+        if (budget is null) {
+            auto bytes = expression.span.end - expression.span.begin;
+            budget = new ProofBudget(proportionalWork(bytes, 256, 16));
+        }
         try {
             auto timing = timedBlock(expression.timingBody, budget);
             return duration(timing.duration, timing.unit);
@@ -1796,8 +1801,7 @@ private class Frontend {
     }
 
     void checkBoxDuration(Statement box) {
-        checkTiming(box.size);
-        auto declared = known(box.size);
+        auto declared = checkTiming(box.size);
         if (declared is null) return;
         if (boxTimingBudget is null) boxTimingBudget = new ProofBudget(sourceWork(256, 16));
         try {
@@ -1815,6 +1819,9 @@ private class Frontend {
     }
 
     TimedBlock timedBlock(Statement[] statements, ProofBudget budget, bool useCalibrations = true) {
+        auto outerBudget = activeTimingBudget;
+        activeTimingBudget = budget;
+        scope(exit) activeTimingBudget = outerBudget;
         auto floor = Rational(0), peak = floor;
         TimingUnit unit;
         bool global_ = false;
@@ -1950,6 +1957,30 @@ private class Frontend {
                     schedule(stmt.body);
                     continue;
                 }
+                if (stmt.op == Op.for_) {
+                    budget.spend(stmt.loopValues.length);
+                    auto iterator = loopIterator(stmt, false);
+                    auto values = domain(stmt, null, max(1, budget.remaining));
+                    if (!values.known || !values.complete || values.length > budget.remaining)
+                        throw new AnalysisUnavailable();
+                    scopes.length += 1;
+                    scope(exit) scopes.length -= 1;
+                    scopes[$-1][stmt.name] = iterator;
+                    foreach (i; 0 .. values.length) {
+                        budget.spend(1);
+                        iterator.value = iteratorValue(iterator, values.at(i), stmt.span);
+                        schedule(stmt.body);
+                    }
+                    continue;
+                }
+                if (stmt.op == Op.if_ || stmt.op == Op.while_) {
+                    checkExpr(stmt.value);
+                    auto guard = known(stmt.value);
+                    if (guard is null || stmt.op == Op.while_ && !guard.zero)
+                        throw new AnalysisUnavailable();
+                    if (stmt.op == Op.if_) schedule(guard.zero ? stmt.alternative : stmt.body);
+                    continue;
+                }
                 if (stmt.op == Op.nop || stmt.op == Op.pragma_) continue;
                 if (stmt.op != Op.barrier && ![Op.delay, Op.gate, Op.box, Op.measure, Op.reset].canFind(stmt.op))
                     throw new AnalysisUnavailable();
@@ -1970,8 +2001,7 @@ private class Frontend {
                             calibratedSchedule(stmt);
                             continue;
                         }
-                        checkTiming(stmt.size);
-                        auto knownTime = known(stmt.size);
+                        auto knownTime = checkTiming(stmt.size);
                         if (knownTime is null) throw new AnalysisUnavailable();
                         amount = knownTime.value;
                         localUnit = knownTime.timing;
@@ -2611,7 +2641,7 @@ private class Frontend {
         return domain;
     }
 
-    Binding loopIterator(Statement stmt) {
+    Binding loopIterator(Statement stmt, bool reserveSlots = true) {
         checkExpr(stmt.first);
         checkExpr(stmt.step);
         checkExpr(stmt.last);
@@ -2620,7 +2650,7 @@ private class Frontend {
 
         auto iterator = new Binding;
         iterator.name = stmt.name;
-        iterator.readySlot = readySlots++;
+        if (reserveSlots) iterator.readySlot = readySlots++;
         iterator.type = stmt.type;
         if (stmt.size !is null) {
             checkExpr(stmt.size);
@@ -2631,7 +2661,7 @@ private class Frontend {
             if (iterator.type == Type.bit) {
                 iterator.array = true;
                 iterator.size = cast(size_t)width;
-                readySlots += iterator.size - 1;
+                if (reserveSlots) readySlots += iterator.size - 1;
             } else iterator.valueWidth = cast(size_t)width;
         }
         return iterator;
