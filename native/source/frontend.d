@@ -2099,28 +2099,29 @@ private class Frontend {
         Rational[size_t] clocks;
         enum physicalTag = cast(size_t)1 << (size_t.sizeof * 8 - 1);
 
-        void addWires(Reference operand, ref bool[size_t] set) {
+        void eachAddress(Reference operand, scope void delegate(size_t) use) {
             if (operand.name.isPhysical) {
                 auto raw = integerLiteral(operand.name[1 .. $], operand.span);
                 if (raw >= int.max) throw new Diagnostic(operand.span, "physical qubit address is out of range");
-                set[physicalTag | cast(size_t)raw.toLong()] = true;
+                budget.spend(1);
+                use(physicalTag | cast(size_t)raw.toLong());
                 return;
             }
             auto binding = requireBinding(operand);
             if (binding.type != Type.qubit) throw new Diagnostic(operand.span, "timing operand must be a qubit");
             if (operand.index is null) {
                 budget.spend(binding.size);
-                foreach (offset; 0 .. binding.size) set[boundWire(binding, offset).id] = true;
+                foreach (offset; 0 .. binding.size) use(boundWire(binding, offset).id);
             } else {
                 checkExpr(operand.index);
                 if (slice(operand.index)) {
                     if (binding.size > budget.remaining) throw new AnalysisUnavailable();
                     auto offsets = selectionOffsets(operand.index, binding.size, null);
                     budget.spend(offsets.length);
-                    foreach (offset; offsets) set[boundWire(binding, offset).id] = true;
+                    foreach (offset; offsets) use(boundWire(binding, offset).id);
                 } else {
                     budget.spend(1);
-                    set[boundWire(binding, index(operand, binding)).id] = true;
+                    use(boundWire(binding, index(operand, binding)).id);
                 }
             }
         }
@@ -2130,10 +2131,32 @@ private class Frontend {
             if ([Op.alias_, Op.declare, Op.expression_, Op.for_, Op.while_, Op.if_, Op.switch_, Op.cal].canFind(stmt.op))
                 throw new AnalysisUnavailable();
             if ((stmt.op == Op.barrier || stmt.op == Op.delay) && !stmt.wires.length) global = true;
-            foreach (operand; stmt.wires) addWires(operand, set);
+            foreach (operand; stmt.wires) eachAddress(operand, (wire) { set[wire] = true; });
             foreach (child; stmt.body) footprint(child, set, global);
             foreach (child; stmt.alternative) footprint(child, set, global);
             foreach (arm; stmt.cases) foreach (child; arm.body) footprint(child, set, global);
+        }
+
+        void eachGateLane(Statement stmt, scope void delegate(size_t[]) use) {
+            size_t copies = 1;
+            auto positions = new size_t[][stmt.wires.length];
+            foreach (i, operand; stmt.wires) {
+                eachAddress(operand, (wire) { positions[i] ~= wire; });
+                auto width = positions[i].length;
+                if (!width || width > 1 && copies > 1 && width != copies)
+                    throw new Diagnostic(operand.span, "broadcast gate operands need matching widths");
+                copies = max(copies, width);
+            }
+            auto lane = new size_t[positions.length];
+            foreach (i; 0 .. copies) {
+                budget.spend(positions.length);
+                foreach (j, addresses; positions) {
+                    auto wire = addresses.length == 1 ? addresses[0] : addresses[i];
+                    if (lane[0 .. j].canFind(wire)) throw new Diagnostic(stmt.span, "overlapping gate operands");
+                    lane[j] = wire;
+                }
+                use(lane);
+            }
         }
 
         void place(Rational amount, TimingUnit localUnit, bool[size_t] wires, bool global = false) {
@@ -2172,53 +2195,58 @@ private class Frontend {
                 throw new AnalysisUnavailable();
             auto name = stmt.op == Op.measure ? "measure" : stmt.op == Op.reset ? "reset" : canonicalName(stmt.name);
             if (name in calibrated) throw new AnalysisUnavailable();
-            const tag = stmt.wires.length && stmt.wires[0].name.isPhysical ? physicalTag : 0;
-            size_t[] operands;
-            bool[size_t] touched;
-            foreach (operand; stmt.wires) {
-                bool[size_t] selected;
-                addWires(operand, selected);
-                if (stmt.op == Op.gate && selected.length != 1) throw new AnalysisUnavailable();
-                foreach (wire, _; selected) {
-                    auto id = wire & ~physicalTag;
-                    if ((wire & physicalTag) != tag || id >= layout.width) throw new AnalysisUnavailable();
-                    operands ~= id;
-                    touched[wire] = true;
-                }
-            }
-            auto direct = stmt.modifier.length ? -1 : layout.durationNs(name, operands);
-            if (direct >= 0) {
-                place(Rational(direct), TimingUnit.ns, touched);
-                return;
-            }
             if (stmt.op != Op.gate) {
-                foreach (wire; operands) {
-                    auto nanos = layout.durationNs(name, [wire]);
+                eachAddress(stmt.wires[0], (wire) {
+                    auto id = wire & ~physicalTag;
+                    if (id >= layout.width) throw new AnalysisUnavailable();
+                    auto nanos = layout.durationNs(name, [id]);
                     if (nanos < 0) throw new AnalysisUnavailable();
-                    place(Rational(nanos), TimingUnit.ns, [tag | wire: true]);
-                }
+                    place(Rational(nanos), TimingUnit.ns, [wire: true]);
+                });
                 return;
             }
             Signature spec;
-            if (!signature(name, spec) || operands.length != spec.wires + (stmt.modifier.length ? 1 : 0) ||
+            if (!signature(name, spec) || stmt.wires.length != spec.wires + (stmt.modifier.length ? 1 : 0) ||
                 stmt.arguments.length != spec.arguments) throw new AnalysisUnavailable();
             foreach (argument; stmt.arguments) checkExpr(argument);
-            Wire[] wires;
-            foreach (wire; operands) wires ~= layout.wire(wire);
-            auto gates = options.hardware.lower(name, stmt.modifier, gateArguments(stmt).angles, wires, stmt.span);
-            budget.spend(gates.length);
-            foreach (gate; gates) {
-                if (gate.name == "gphase") continue;
-                size_t[] ids;
-                bool[size_t] active;
-                foreach (wire; gate.wires) {
-                    ids ~= wire.id;
-                    active[tag | wire.id] = true;
+            GateArguments arguments;
+            bool haveArguments;
+            eachGateLane(stmt, (lane) {
+                const tag = lane.length ? lane[0] & physicalTag : 0;
+                size_t[] operands;
+                Wire[] wires;
+                bool[size_t] touched;
+                foreach (wire; lane) {
+                    auto id = wire & ~physicalTag;
+                    if ((wire & physicalTag) != tag || id >= layout.width) throw new AnalysisUnavailable();
+                    operands ~= id;
+                    wires ~= layout.wire(id);
+                    touched[wire] = true;
                 }
-                auto nanos = layout.durationNs(gate.name, ids);
-                if (nanos < 0) throw new AnalysisUnavailable();
-                place(Rational(nanos), TimingUnit.ns, active);
-            }
+                auto direct = stmt.modifier.length ? -1 : layout.durationNs(name, operands);
+                if (direct >= 0) {
+                    place(Rational(direct), TimingUnit.ns, touched);
+                    return;
+                }
+                if (!haveArguments) {
+                    arguments = gateArguments(stmt);
+                    haveArguments = true;
+                }
+                auto gates = options.hardware.lower(name, stmt.modifier, arguments.angles, wires, stmt.span);
+                budget.spend(gates.length);
+                foreach (gate; gates) {
+                    if (gate.name == "gphase") continue;
+                    size_t[] ids;
+                    bool[size_t] active;
+                    foreach (wire; gate.wires) {
+                        ids ~= wire.id;
+                        active[tag | wire.id] = true;
+                    }
+                    auto nanos = layout.durationNs(gate.name, ids);
+                    if (nanos < 0) throw new AnalysisUnavailable();
+                    place(Rational(nanos), TimingUnit.ns, active);
+                }
+            });
         }
 
         void schedule(Statement[] body) {
@@ -2268,6 +2296,10 @@ private class Frontend {
                 } else {
                     if (stmt.op != Op.barrier) {
                         if (stmt.size is null) {
+                            if (stmt.op == Op.gate && stmt.name == "gphase" && !stmt.wires.length) {
+                                foreach (argument; stmt.arguments) checkExpr(argument);
+                                continue;
+                            }
                             if (!useCalibrations) throw new AnalysisUnavailable();
                             calibratedSchedule(stmt);
                             continue;
@@ -2276,6 +2308,14 @@ private class Frontend {
                         if (knownTime is null) throw new AnalysisUnavailable();
                         amount = knownTime.value;
                         localUnit = knownTime.timing;
+                        if (stmt.op == Op.gate) {
+                            eachGateLane(stmt, (lane) {
+                                bool[size_t] selected;
+                                foreach (wire; lane) selected[wire] = true;
+                                place(amount, localUnit, selected);
+                            });
+                            continue;
+                        }
                     }
                     footprint(stmt, wires, global);
                 }

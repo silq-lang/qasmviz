@@ -129,6 +129,12 @@ unknown = durationof({ box { delay[4ns] q[0]; h q[0]; } });
         self.assertIsNone(result['outputs']['unknown'])
         self.assertEqual(result['statevector'][0]['basis'], '000')
 
+    def test_durationof_schedules_broadcast_gates_as_individual_lanes(self):
+        source = HEADER + """qubit[2] q; output duration elapsed;
+elapsed = durationof({ delay[5ns] q[0]; gphase(pi/4); x[3ns] q; delay[4ns] q[1]; });"""
+        result = json.loads(cli(source, '--run', '--json').stdout)
+        self.assertEqual(result['outputs']['elapsed'], {'unit': 'ns', 'value': {'numerator': 8, 'denominator': 1}})
+
     def test_fixed_box_rejects_an_explicit_schedule_that_cannot_fit(self):
         body = 'delay[6ns] q[0]; delay[7ns] q[1]; barrier q; delay[2ns] q[0];'
         for bound, succeeds in [('9ns', True), ('8ns', False), ('8dt', True), ('0dt', False)]:
@@ -200,15 +206,17 @@ sum = 3dt; sum += 5ns;
         if 'FakeFez routing: available' not in cli('', '--help').stdout:
             self.skipTest('FakeFez submodule build is disabled')
         source = HEADER + """qubit[3] q;
-output duration nearest; output duration routed;
+output duration nearest; output duration routed; output duration broadcast;
 nearest = durationof({ h q[0]; cx q[0],q[1]; });
 routed = durationof({ cx q[0],q[2]; });
+broadcast = durationof({ delay[8ns] q[0]; h q; delay[7ns] q[1]; });
 """
         result = json.loads(cli(source, '--fez', '--run', '--json').stdout)['outputs']
         self.assertEqual(result['nearest'], {'unit': 'ns', 'value': {'numerator': 132, 'denominator': 1}})
         self.assertEqual(result['routed']['unit'], 'ns')
         self.assertEqual(result['routed']['value']['denominator'], 1)
         self.assertGreater(result['routed']['value']['numerator'], 132)
+        self.assertEqual(result['broadcast'], {'unit': 'ns', 'value': {'numerator': 32, 'denominator': 1}})
 
     def test_width_budget_enables_exact_multi_control_with_clean_ancillas(self):
         source = HEADER + """qubit[5] q; bit b;
