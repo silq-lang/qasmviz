@@ -331,7 +331,7 @@ private class Frontend {
             if (name !in declaredInputs) throw new Exception("--input refers to undeclared input " ~ name);
         if (options.maxWidth && result.width > options.maxWidth)
             throw new Exception(format!"circuit uses %s qubits, exceeding --width %s"(result.width, options.maxWidth));
-        if (!options.noCancelSwaps && !physicalWidth && !canTerminate) {
+        if (!options.noCancelSwaps && !physicalWidth && !canTerminate && !program.hasAnnotations) {
             auto optimized = cancelSwaps();
             if (optimized.length) {
                 auto next = options;
@@ -403,7 +403,7 @@ private class Frontend {
     }
 
     GateSite gateSite(Statement stmt, Shot statics) {
-        if (stmt.op != Op.gate || stmt.modifier.length || !stmt.wires.length) return GateSite.init;
+        if (stmt.op != Op.gate || stmt.modifier.length || !stmt.wires.length || stmt.annotations.length) return GateSite.init;
         try {
             Wire[] wires;
             foreach (operand; stmt.wires) wires ~= scalarWire(operand, statics);
@@ -481,6 +481,10 @@ private class Frontend {
         declarations.put("\n");
         foreach (stmt; registers) {
             auto binding = destinations[stmt];
+            foreach (annotation; stmt.annotations) {
+                declarations.put(program.source[annotation.begin .. annotation.end]);
+                declarations.put("\n");
+            }
             if (binding.array) declarations.put(format!"qubit[%s] %s;\n"(binding.size, binding.name));
             else declarations.put("qubit " ~ binding.name ~ ";\n");
             foreach (i; 0 .. binding.size)
@@ -1719,6 +1723,7 @@ private class Frontend {
 
     uint compileStatement(Statement stmt, ref Bound[string] counts) {
         final switch (stmt.op) {
+            case Op.pragma_: break;
             case Op.include:
                 if (scopes.length != 1 || stmt.name != "\"stdgates.inc\"" || stdgates)
                     throw new Diagnostic(stmt.span, "expected a single global stdgates.inc include");
@@ -1995,7 +2000,7 @@ private class Frontend {
                 counter.iterator = true;
                 counter.domain = affine.iterations;
                 if (!affine.iterations.length && targeted) {
-                    edits ~= Edit(stmt.span, stmt.needsBraces ? "{}" : "");
+                    edits ~= Edit(stmt.span, stmt.needsBraces || stmt.annotations.length ? "{}" : "");
                     return Flow.normal;
                 }
                 flow = block(stmt.body, body);
@@ -2044,7 +2049,7 @@ private class Frontend {
             // A zero-trip loop still has syntax and lexical scope. A dummy
             // iteration is unnecessary because no gate can execute.
             if (iterator.domain.known && iterator.domain.length == 0 && targeted) {
-                edits ~= Edit(stmt.span, stmt.needsBraces ? "{}" : "");
+                edits ~= Edit(stmt.span, stmt.needsBraces || stmt.annotations.length ? "{}" : "");
                 return Flow.normal;
             }
             scopes[$-1][stmt.name] = iterator;
@@ -2246,7 +2251,11 @@ private class Frontend {
             binding.first = result.width;
             result.width += binding.size;
             lastQubitDeclaration = stmt.span.end;
-            if (options.hardware.layout !is null) edits ~= Edit(stmt.span, "");
+            if (options.hardware.layout !is null) {
+                auto original = stmt.span;
+                if (stmt.annotations.length) original.begin = stmt.annotations[0].begin;
+                edits ~= Edit(original, "");
+            }
         } else {
             binding.readySlot = readySlots;
             readySlots += binding.type == Type.bit ? binding.size : 1;
@@ -2539,7 +2548,7 @@ private class Frontend {
         }
 
         if (targeted) {
-            if (stmt.needsBraces) replacement = "{\n" ~ replacement ~ "}";
+            if (stmt.needsBraces || stmt.annotations.length) replacement = "{\n" ~ replacement ~ "}";
             // Indent generated lines relative to the beginning of the source line.
             auto start = stmt.span.begin - (stmt.span.column - 1);
             size_t indent;
@@ -2964,7 +2973,7 @@ private class Frontend {
             spendSchedule();
             ScheduleNode node;
             switch (stmt.op) {
-                case Op.include, Op.alias_, Op.nop, Op.extern_, Op.grammar, Op.defcal: break;
+                case Op.include, Op.alias_, Op.nop, Op.extern_, Op.grammar, Op.defcal, Op.pragma_: break;
                 case Op.end_:
                     if (arm) throw new AnalysisUnavailable();
                     statics.flow = Flow.end_;
@@ -3302,7 +3311,7 @@ private class Frontend {
                 }
                 if (++executed > 65536) throw new AnalysisUnavailable();
                 final switch (stmt.op) {
-                    case Op.include, Op.alias_, Op.nop, Op.extern_, Op.grammar, Op.defcal: break;
+                    case Op.include, Op.alias_, Op.nop, Op.extern_, Op.grammar, Op.defcal, Op.pragma_: break;
                     case Op.barrier:
                         if (shot.exact !is null) shot.clock.apply(Layer(affected(stmt)));
                         break;
@@ -4099,10 +4108,13 @@ private class Frontend {
     void exportBlock(Statement[] statements, Shot statics, Qasm2Writer writer, string guard = "") {
         foreach (stmt; statements) {
             if (statics.flow == Flow.end_) return;
+            if (stmt.annotations.length) throw new Qasm2ExportError("OpenQASM 2 cannot represent annotations");
             writer.step();
             final switch (stmt.op) {
                 case Op.include, Op.alias_, Op.nop:
                     break;
+                case Op.pragma_:
+                    throw new Qasm2ExportError("OpenQASM 2 cannot represent pragmas");
                 case Op.end_:
                     if (guard.length) throw new Qasm2ExportError("OpenQASM 2 cannot express conditional program termination");
                     statics.flow = Flow.end_;

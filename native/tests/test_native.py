@@ -788,6 +788,34 @@ scalar = real(log(exp(1 + 0im))) + imag(root);
         failed = cli(HEADER + 'qubit q; rz(1im) q;', '--clifford-t', check=False)
         self.assertIn('gate angle needs a real value', failed.stderr)
 
+    def test_directives_survive_inlining_and_target_expansion(self):
+        source = HEADER + """pragma vendor.payload {unparsed # text // and quotes \"
+#pragma legacy.anything=[included data]
+@vendor.helper {annotation body}
+def step(qubit a) { x a; }
+qubit q;
+@vendor.call notes: {applied to the whole call}
+step(q);
+@vendor.rotation arbitrary characters?!
+p(pi/4) q;
+"""
+        result = json.loads(cli(source, '--clifford-t', '--dump', '--run', '--json').stdout)
+        output = result['qasm3']
+        self.assertIn('pragma vendor.payload {unparsed # text // and quotes "', output)
+        self.assertIn('#pragma legacy.anything=[included data]', output)
+        self.assertIn('@vendor.helper {annotation body}\n{', output)
+        self.assertIn('@vendor.call notes: {applied to the whole call}\n{', output)
+        self.assertIn('@vendor.rotation arbitrary characters?!\n{', output)
+        self.assertEqual(json.loads(cli(output, '--run', '--json').stdout), result['run'])
+        self.assertIn('cannot represent pragmas', cli(source, '--dump2', check=False).stderr)
+
+    def test_annotated_gates_remain_distinct_during_optimization(self):
+        source = HEADER + 'qubit q;\n@vendor.first\nx q;\n@vendor.second\nx q;\n'
+        result = json.loads(cli(source, '--clifford-t', '--cost', '--dump', '--json').stdout)
+        self.assertIn('@vendor.first\n{', result['qasm3'])
+        self.assertIn('@vendor.second\n{', result['qasm3'])
+        self.assertGreater(result['gate-count']['lower'], 0)
+
     def test_local_cliffords_and_swap_cannot_generate_cx(self):
         reply = cli(HEADER + 'qubit q; h q;', '--clifford-t-ext=[h,s,swap]', '--dump', check=False)
         self.assertEqual(reply.returncode, 2)

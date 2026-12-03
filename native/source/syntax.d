@@ -39,6 +39,22 @@ private struct Lexer {
 
     Span location() const { return Span(cursor, cursor, line, column); }
 
+    size_t directiveEnd() {
+        while (cursor < source.length && peek != '\n') advance();
+        return cursor;
+    }
+
+    void annotationName(Span span) {
+        do {
+            if (!(peek.isAlpha || peek == '_' || peek >= 0x80))
+                throw new Diagnostic(span, "expected an annotation name after '@'");
+            do advance();
+            while (peek.isAlpha || peek.isDigit || peek == '_' || peek >= 0x80);
+            if (peek != '.') return;
+            advance();
+        } while (true);
+    }
+
     size_t calibrationEnd(Span start) {
         size_t depth = 1;
         while (cursor < source.length) {
@@ -199,7 +215,7 @@ struct Formal {
     Expr rank;
 }
 
-enum Op { include, declare, assign, measure, reset, barrier, gate, if_, block, for_, while_, break_, continue_, end_, gateDef, subroutine, call, return_, alias_, switch_, delay, box, nop, extern_, cal, defcal, grammar }
+enum Op { include, declare, assign, measure, reset, barrier, gate, if_, block, for_, while_, break_, continue_, end_, gateDef, subroutine, call, return_, alias_, switch_, delay, box, nop, extern_, cal, defcal, grammar, pragma_ }
 struct SwitchArm {
     Expr[] labels;
     Statement[] body;
@@ -214,6 +230,7 @@ struct GateModifier {
 class Statement {
     Op op;
     Span span;
+    Span[] annotations;
     string name;
     Type type;
     Direction direction;
@@ -241,6 +258,7 @@ class Statement {
 struct Program {
     string source;
     Statement[] statements;
+    bool hasAnnotations;
     size_t headerEnd;
     bool qasm2;
     bool minorOne;
@@ -257,7 +275,7 @@ private struct Parser {
     Lexer lexer;
     Token next, previous;
     uint nesting;
-    bool needsMinorOne;
+    bool needsMinorOne, sawAnnotation;
 
     Token take() {
         previous = next;
@@ -297,6 +315,7 @@ private struct Parser {
             result.headerEnd = require(";").span.end;
         }
         while (next.kind != Kind.eof) result.statements ~= statement();
+        result.hasAnnotations = sawAnnotation;
         if (!result.statements.length && !allowEmpty && !result.headerEnd)
             throw new Diagnostic(next.span, "expected an OpenQASM statement");
         if (!result.headerEnd) result.minorOne = needsMinorOne;
@@ -446,10 +465,35 @@ private struct Parser {
     Statement statement() {
         enter();
         scope(exit) --nesting;
+        Span[] annotations;
+        while (next.text == "@") {
+            sawAnnotation = true;
+            auto annotation = next.span;
+            lexer.annotationName(annotation);
+            finishDirective(annotation);
+            annotations ~= annotation;
+        }
+        auto stmt = statementNode();
+        stmt.annotations = annotations;
+        return stmt;
+    }
+
+    void finishDirective(ref Span span) {
+        span.end = lexer.directiveEnd();
+        previous = Token(Kind.symbol, "", span);
+        next = lexer.next();
+    }
+
+    Statement statementNode() {
         auto span = next.span;
         Statement result;
         Type type;
-        if (accept("include")) {
+        if (next.text == "pragma" || next.text == "#") {
+            if (next.text == "#") take();
+            if (next.text != "pragma") throw new Diagnostic(next.span, "expected 'pragma'");
+            finishDirective(span);
+            return new Statement(Op.pragma_, span);
+        } else if (accept("include")) {
             result = new Statement(Op.include, span);
             if (next.kind != Kind.quoted) throw new Diagnostic(next.span, "expected an include path");
             result.name = take().text;

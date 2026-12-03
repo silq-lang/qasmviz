@@ -141,6 +141,10 @@ private class Expander {
         source.put("\n");
     }
 
+    void annotate(Statement stmt) {
+        foreach (span; stmt.annotations) line(program.source[span.begin .. span.end]);
+    }
+
     void spend(Span span) {
         if (callStack.length && ++generated > limit)
             throw new Diagnostic(span, "definition expansion exceeds --max-inline-statements");
@@ -271,6 +275,13 @@ private class Expander {
         bool[string] locals;
         foreach (stmt; statements) {
             spend(stmt.span);
+            bool group;
+            if (stmt.annotations.length) {
+                group = [Op.assign, Op.gate, Op.call, Op.return_, Op.if_, Op.switch_, Op.for_, Op.while_].canFind(stmt.op);
+                if (![Op.declare, Op.subroutine, Op.gateDef].canFind(stmt.op)) annotate(stmt);
+                if (group) line("{");
+            }
+            scope(exit) if (group) line("}");
             final switch (stmt.op) {
                 case Op.include:
                     if (!legacyU || (stmt.name != "\"qelib1.inc\"" && stmt.name != "\"stdgates.inc\""))
@@ -290,7 +301,7 @@ private class Expander {
                         throw new Diagnostic(stmt.span, "extern requires a unique global name");
                     definitions[stmt.name] = Definition(stmt, names.dup);
                     goto case Op.grammar;
-                case Op.grammar, Op.cal, Op.defcal:
+                case Op.grammar, Op.cal, Op.defcal, Op.pragma_:
                     line(program.source[stmt.span.begin .. stmt.span.end]);
                     break;
                 case Op.declare:
@@ -309,6 +320,7 @@ private class Expander {
                     auto declaration = qualifier ~ type ~ " " ~ binding;
                     if (stmt.value !is null) declaration ~= " = " ~ value(stmt.value, names);
                     if (stmt.wires.length) declaration ~= " = measure " ~ refText(stmt.wires[0], names);
+                    annotate(stmt);
                     line(declaration ~ ";");
                     if (top && stmt.type == Type.qubit && remainingRegisters && --remainingRegisters == 0)
                         ancillaInsert = source.data.length;
@@ -1165,6 +1177,11 @@ private class Expander {
             throw new Diagnostic(stmt.span, "expected a unitary gate definition");
         if (gate.formals.length != stmt.arguments.length + operands.length)
             throw new Diagnostic(stmt.span, "incorrect gate operand or parameter count");
+        if (gate.annotations.length) {
+            annotate(gate);
+            line("{");
+        }
+        scope(exit) if (gate.annotations.length) line("}");
         foreach (control; controls)
             if (control.vector) throw new Diagnostic(stmt.span, "controls on gate definitions need scalar operands");
         size_t copies = 1;
@@ -1239,6 +1256,7 @@ private class Expander {
         Name[][string] mutableArrays;
         auto destination = sub.returnsValue ? fresh() : "";
         if (destination.length) line(typeText(sub.type, sub.size, child) ~ " " ~ destination ~ ";");
+        annotate(sub);
         line("{");
         foreach (i, formal; sub.formals) {
             auto argument = arguments[i];

@@ -36,10 +36,12 @@ private struct IncludeLoader {
             if (name == "stdgates.inc" || name == "qelib1.inc") {
                 if ((name == "qelib1.inc") != qasm2)
                     throw new Diagnostic(stmt.span, "standard include does not match the OpenQASM version");
-                if (hasStandard) edits ~= Edit(stmt.span, "");
+                if (hasStandard) edits ~= Edit(stmt.span, stmt.annotations.length ? "{}" : "");
                 hasStandard = true;
                 continue;
             }
+            if (stmt.annotations.length)
+                throw new Diagnostic(stmt.span, "expanding a relative include cannot preserve its annotation");
             auto path = buildNormalizedPath(name.absolutePath(directory));
             if (active.canFind(path)) throw new Diagnostic(stmt.span, "recursive include of " ~ path);
             if (active.length >= 64) throw new Diagnostic(stmt.span, "includes exceed 64 levels");
