@@ -2025,6 +2025,24 @@ negctrl @ pow(exponent) @ dcx q[0],q[1],q[2];
             for basis in raw.keys() | actual.keys():
                 self.assertAlmostEqual(raw.get(basis, 0), actual.get(basis, 0), delta=1e-5)
 
+    def test_continuous_powers_of_wider_user_unitaries_respect_the_matrix_budget(self):
+        if 'Approximate synthesis: available' not in cli('', '--help').stdout:
+            self.skipTest('GridSynth submodule build is disabled')
+        source = HEADER + """input float[64] exponent; qubit[3] q;
+gate phase_ladder a,b,c { p(pi/4) a; cp(pi/3) b,c; }
+h q; pow(exponent) @ phase_ladder q[0],q[1],q[2];
+"""
+        lowered = cli(source, '--clifford-t', '--eps=1e-4', '--max-loop-variants=1', '--dump').stdout
+        self.assertNotIn('pow(', lowered)
+        run = ('--input=exponent=-0.63', '--run', '--json')
+        raw = json.loads(cli(source, *run).stdout)['statevector']
+        actual = json.loads(cli(lowered, *run).stdout)['statevector']
+        for a, b in zip(raw, actual, strict=True):
+            self.assertEqual(a['basis'], b['basis'])
+            self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), delta=1e-4)
+        limited = cli(source, '--clifford-t', '--max-inline-statements=63', '--dump', check=False)
+        self.assertIn('matrix budget', limited.stderr)
+
     def test_fractional_euler_powers_specialize_a_classical_exponent(self):
         source = HEADER + """qubit[2] q; x q[0]; bit m = measure q[0];
 float[64] k = 0.25; if (m) { k = 0.5; }

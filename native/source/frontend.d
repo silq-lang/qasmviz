@@ -4955,7 +4955,7 @@ private class Frontend {
         auto arguments = gateAngles(stmt);
         Matrix base;
         if (auto custom = stmt.name in poweredDefinitions) {
-            if (custom.wires.length > 2) return false;
+            if (!fitsUnitary(custom.wires.length, options.maxInlineStatements)) return false;
             try { base = gateMatrix(*custom, arguments, new ProofBudget(options.maxInlineStatements)); }
             catch (AnalysisUnavailable) { return false; }
         } else {
@@ -4964,7 +4964,8 @@ private class Frontend {
             foreach (argument; arguments) radians ~= argument.numeric();
             base = name == "cu" ? withPhase(unitary("u3", radians[0 .. 3]), radians[3]) : unitary(name, radians);
         }
-        const targets = base.size == 2 ? 1 : 2;
+        size_t targets;
+        for (auto dimension = base.size; dimension > 1; dimension >>= 1) ++targets;
         Angle[] phases;
         Matrix basis;
         if (targets == 1) {
