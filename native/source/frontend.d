@@ -172,6 +172,12 @@ private struct TimedBlock {
     bool[size_t] wires;
 }
 
+private struct StretchTerm {
+    Binding variable;
+    Rational offset, coefficient;
+    TimingUnit unit;
+}
+
 private struct IntegerComparison {
     Binding variable;
     Number* limit;
@@ -2066,7 +2072,7 @@ private class Frontend {
             budget = new ProofBudget(proportionalWork(bytes, 256, 16));
         }
         try {
-            auto timing = timedBlock(expression.timingBody, budget);
+            auto timing = timedBlock(expression.timingBody, budget, true, true);
             return duration(timing.duration, timing.unit);
         } catch (AnalysisUnavailable) {
             return null;
@@ -2095,10 +2101,126 @@ private class Frontend {
         }
     }
 
-    TimedBlock timedBlock(Statement[] statements, ProofBudget budget, bool useCalibrations = true) {
+    Binding timingConstant(Statement stmt) {
+        if (!stmt.constant || stmt.direction != Direction.local || stmt.type == Type.qubit ||
+            stmt.dimensions.length || stmt.wires.length || stmt.quantumCall !is null)
+            throw new AnalysisUnavailable();
+        auto binding = scalarType(stmt.type, stmt.size, stmt.span);
+        checkExpr(stmt.value);
+        binding.value = scalarValue(known(stmt.value), binding);
+        binding.immutableValue = true;
+        return binding;
+    }
+
+    static bool freeStretch(Statement stmt) {
+        return stmt.op == Op.declare && stmt.type == Type.stretch && stmt.direction == Direction.local &&
+            !stmt.constant && stmt.size is null && stmt.value is null && !stmt.wires.length && stmt.quantumCall is null;
+    }
+
+    Number*[Statement] resolveLocalStretches(Statement[] body, ProofBudget budget) {
+        budget.spend(body.length);
+        if (!body.canFind!freeStretch) return null;
+        scopes.length += 1;
+        scope(exit) scopes.length -= 1;
+        Statement[Binding] variables;
+        Number*[Binding] lower;
+
+        Number* scalar(Expr expr) {
+            auto value = known(expr);
+            return value !is null && value.finite && !value.timing && !value.inPi && !value.complexValue ? value : null;
+        }
+
+        StretchTerm affine(Expr expr) {
+            budget.spend(1);
+            if (auto value = known(expr)) {
+                if (!value.timing) throw new AnalysisUnavailable();
+                return StretchTerm(null, value.value, Rational(0), value.timing);
+            }
+            if (expr.kind == ExprKind.name) {
+                auto binding = lookup(expr.text);
+                if (binding !is null && binding in variables)
+                    return StretchTerm(binding, Rational(0), Rational(1));
+            }
+            if (expr.kind == ExprKind.unary && expr.text == "-") {
+                auto value = affine(expr.left);
+                value.offset = -value.offset;
+                value.coefficient = -value.coefficient;
+                return value;
+            }
+            if (expr.kind == ExprKind.binary) {
+                if (expr.text == "*" || expr.text == "/") {
+                    auto factor = scalar(expr.right);
+                    auto timed = expr.left;
+                    if (factor is null && expr.text == "*") {
+                        factor = scalar(expr.left);
+                        timed = expr.right;
+                    }
+                    if (factor is null || expr.text == "/" && factor.zero) throw new AnalysisUnavailable();
+                    auto value = affine(timed);
+                    auto scale = expr.text == "/" ? Rational(1) / factor.value : factor.value;
+                    value.offset = value.offset * scale;
+                    value.coefficient = value.coefficient * scale;
+                    return value;
+                }
+                if (expr.text == "+" || expr.text == "-") {
+                    auto a = affine(expr.left), b = affine(expr.right);
+                    if (a.variable !is null && b.variable !is null && a.variable !is b.variable)
+                        throw new AnalysisUnavailable();
+                    if (a.unit && b.unit && a.unit != b.unit) {
+                        auto sample = sampleDurationNs();
+                        if (sample is null) throw new AnalysisUnavailable();
+                        if (a.unit == TimingUnit.dt) a.offset = a.offset * *sample;
+                        else b.offset = b.offset * *sample;
+                        a.unit = b.unit = TimingUnit.ns;
+                    }
+                    return StretchTerm(a.variable is null ? b.variable : a.variable,
+                        expr.text == "+" ? a.offset + b.offset : a.offset - b.offset,
+                        expr.text == "+" ? a.coefficient + b.coefficient : a.coefficient - b.coefficient,
+                        a.unit ? a.unit : b.unit);
+                }
+            }
+            throw new AnalysisUnavailable();
+        }
+
+        // With independent nonnegative stretch terms, each delay imposes
+        // only a lower bound. Their largest bound gives the shortest schedule.
+        foreach (stmt; body) {
+            budget.spend(1);
+            if (stmt.op == Op.declare) {
+                if (stmt.name in scopes[$-1]) throw new Diagnostic(stmt.span, "duplicate declaration of " ~ stmt.name);
+                auto variable = freeStretch(stmt);
+                auto binding = variable ? new Binding : timingConstant(stmt);
+                if (variable) {
+                    binding.type = Type.stretch;
+                    variables[binding] = stmt;
+                }
+                scopes[$-1][stmt.name] = binding;
+            } else if ([Op.delay, Op.gate, Op.measure, Op.reset, Op.barrier, Op.nop, Op.alias_, Op.pragma_].canFind(stmt.op)) {
+                if (stmt.size is null) continue;
+                checkExpr(stmt.size);
+                auto term = affine(stmt.size);
+                if (term.variable is null) continue;
+                if (term.coefficient < Rational(0) || stmt.op != Op.delay) throw new AnalysisUnavailable();
+                if (!term.unit || term.coefficient.isZero()) continue;
+                auto required = duration(max(Rational(0), -term.offset / term.coefficient), term.unit);
+                auto prior = lower.get(term.variable, null);
+                harmonizeDurations(prior, required);
+                if (prior !is null && prior.timing != required.timing) throw new AnalysisUnavailable();
+                lower[term.variable] = prior !is null && prior.value > required.value ? prior : required;
+            } else throw new AnalysisUnavailable();
+        }
+        Number*[Statement] values;
+        foreach (variable, decl; variables)
+            values[decl] = lower.get(variable, duration(Rational(0), TimingUnit.ns));
+        return values;
+    }
+
+    TimedBlock timedBlock(Statement[] statements, ProofBudget budget, bool useCalibrations = true,
+                          bool solveStretches = false) {
         auto outerBudget = activeTimingBudget;
         activeTimingBudget = budget;
         scope(exit) activeTimingBudget = outerBudget;
+        auto stretches = solveStretches ? resolveLocalStretches(statements, budget) : null;
         auto floor = Rational(0), peak = floor;
         TimingUnit unit;
         bool global_ = false;
@@ -2264,13 +2386,12 @@ private class Frontend {
                     if (stmt.name in scopes[$-1]) throw new Diagnostic(stmt.span, "duplicate declaration of " ~ stmt.name);
                     Binding binding;
                     if (stmt.op == Op.declare) {
-                        if (!stmt.constant || stmt.direction != Direction.local || stmt.type == Type.qubit ||
-                            stmt.dimensions.length || stmt.wires.length || stmt.quantumCall !is null)
-                            throw new AnalysisUnavailable();
-                        binding = scalarType(stmt.type, stmt.size, stmt.span);
-                        checkExpr(stmt.value);
-                        binding.value = scalarValue(known(stmt.value), binding);
-                        binding.immutableValue = true;
+                        if (auto value = stmt in stretches) {
+                            binding = new Binding;
+                            binding.type = Type.stretch;
+                            binding.value = *value;
+                            binding.immutableValue = true;
+                        } else binding = timingConstant(stmt);
                     } else {
                         binding = new Binding;
                         binding.type = Type.qubit;
@@ -2328,7 +2449,7 @@ private class Frontend {
                 bool global;
                 bool[size_t] wires;
                 if (stmt.op == Op.box && stmt.size is null) {
-                    auto inner = timedBlock(stmt.body, budget, useCalibrations);
+                    auto inner = timedBlock(stmt.body, budget, useCalibrations, solveStretches);
                     amount = inner.duration;
                     localUnit = inner.unit;
                     global = inner.global;

@@ -252,6 +252,23 @@ outside = wait;
         })
         self.assertEqual(result['gate-count'], {'lower': 0, 'upper': 0})
 
+    def test_durationof_solves_independent_local_stretches_exactly(self):
+        source = HEADER + """qubit[2] q;
+output duration elapsed; output duration unresolved;
+elapsed = durationof({
+    stretch leading; stretch trailing;
+    delay[2*leading-9ns] q[0]; delay[leading-2ns] q[1];
+    barrier q;
+    delay[leading] q[0]; delay[trailing-3ns] q[1]; delay[trailing] q[1];
+});
+unresolved = durationof({ stretch first; stretch second; delay[first+second-4ns] q[0]; });
+"""
+        result = json.loads(cli(source, '--run', '--json').stdout)
+        self.assertEqual(result['outputs'], {
+            'elapsed': {'unit': 'ns', 'value': {'numerator': 7, 'denominator': 1}},
+            'unresolved': None,
+        })
+
     def test_fixed_box_rejects_an_explicit_schedule_that_cannot_fit(self):
         body = 'delay[6ns] q[0]; delay[7ns] q[1]; barrier q; delay[2ns] q[0];'
         for bound, succeeds in [('9ns', True), ('8ns', False), ('8dt', True), ('0dt', False)]:
