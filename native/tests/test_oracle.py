@@ -193,6 +193,26 @@ class OracleTests(unittest.TestCase):
             matrix = Operator(parse(approx.replace('const float before = 0.2;', ''))).data
             self.assertLessEqual(np.linalg.norm(matrix - expected, 2), 1e-4)
 
+    def test_fractional_custom_gate_powers_compose_bounded_loops_in_order(self):
+        from qiskit import QuantumCircuit
+
+        circuit = QuantumCircuit(1)
+        for turns in (1, 2):
+            circuit.p(0.37 * turns, 0)
+            circuit.h(0)
+        phases, vectors = np.linalg.eig(Operator(circuit).data)
+        expected = vectors @ np.diag(np.exp(0.5j * np.angle(phases))) @ np.linalg.inv(vectors)
+        source = ('OPENQASM 3.0; include "stdgates.inc"; '
+                  'gate own(theta) w { for int i in [1:2] { p(i*theta) w; h w; } } '
+                  'qubit q; pow(0.5) @ own(0.37) q;')
+        result = subprocess.check_output([BINARY, '--cx-u', '--dump'], input=source, text=True)
+        np.testing.assert_allclose(Operator(parse(result)).data, expected, atol=1e-12, rtol=0)
+        oversize = source.replace('[1:2]', '[1:10000]')
+        outcome = subprocess.run([BINARY, '--cx-u', '--max-inline-statements=20', '--dump'],
+                                 input=oversize, text=True, capture_output=True)
+        self.assertNotEqual(outcome.returncode, 0)
+        self.assertIn('finite iterations within --max-inline-statements', outcome.stderr)
+
     def test_controlled_and_powered_register_gates_broadcast_per_lane(self):
         from qiskit import QuantumCircuit
 

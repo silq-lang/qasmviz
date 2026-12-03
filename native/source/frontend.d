@@ -2192,6 +2192,32 @@ private class Frontend {
         return domain;
     }
 
+    Binding loopIterator(Statement stmt) {
+        checkExpr(stmt.first);
+        checkExpr(stmt.step);
+        checkExpr(stmt.last);
+        checkExpr(stmt.collection);
+        foreach (value; stmt.loopValues) checkExpr(value);
+
+        auto iterator = new Binding;
+        iterator.name = stmt.name;
+        iterator.readySlot = readySlots++;
+        iterator.type = stmt.type;
+        if (stmt.size !is null) {
+            checkExpr(stmt.size);
+            auto width = integer(stmt.size, "loop index width must be a static integer");
+            if (width <= 0 || width > 4096) throw new Diagnostic(stmt.size.span, "invalid loop index width");
+            if (stmt.type == Type.bool_ || stmt.type == Type.duration)
+                throw new Diagnostic(stmt.size.span, "loop variable type does not have a width");
+            if (iterator.type == Type.bit) {
+                iterator.array = true;
+                iterator.size = cast(size_t)width;
+                readySlots += iterator.size - 1;
+            } else iterator.valueWidth = cast(size_t)width;
+        }
+        return iterator;
+    }
+
     uint loop(Statement stmt, ref Bound[string] counts) {
         result.dynamic = true;
         ++loopDepth;
@@ -2235,30 +2261,10 @@ private class Frontend {
                 certainEntry = guard !is null;
             }
         } else {
-            checkExpr(stmt.first);
-            checkExpr(stmt.step);
-            checkExpr(stmt.last);
-            checkExpr(stmt.collection);
-            foreach (value; stmt.loopValues) checkExpr(value);
-            auto iterator = new Binding;
+            auto iterator = loopIterator(stmt);
             localNames[stmt.name] = true;
-            iterator.name = stmt.name;
-            iterator.readySlot = readySlots++;
-            iterator.type = stmt.type;
             iterator.iterator = !writesName(stmt.body, stmt.name);
             iterator.domain = domain(stmt);
-            if (stmt.size !is null) {
-                checkExpr(stmt.size);
-                auto width = integer(stmt.size, "loop index width must be a static integer");
-                if (width <= 0 || width > 4096) throw new Diagnostic(stmt.size.span, "invalid loop index width");
-                if (stmt.type == Type.bool_ || stmt.type == Type.duration)
-                    throw new Diagnostic(stmt.size.span, "loop variable type does not have a width");
-                if (iterator.type == Type.bit) {
-                    iterator.array = true;
-                    iterator.size = cast(size_t)width;
-                    readySlots += iterator.size - 1;
-                } else iterator.valueWidth = cast(size_t)width;
-            }
             if (iterator.domain.known && iterator.domain.length) {
                 immutable auto length = iterator.domain.length;
                 if (iterator.domain.values.length) {
@@ -2770,9 +2776,18 @@ private class Frontend {
                     validate(item.body);
                     continue;
                 }
+                if (item.op == Op.for_) {
+                    auto iterator = loopIterator(item);
+                    scopes.length += 1;
+                    scope(exit) scopes.length -= 1;
+                    scopes[$-1][item.name] = iterator;
+                    destinations[item] = iterator;
+                    validate(item.body);
+                    continue;
+                }
                 if ([Op.barrier, Op.nop, Op.delay, Op.pragma_].canFind(item.op)) continue;
                 if (item.op != Op.gate)
-                    throw new Diagnostic(item.span, "real powers of custom gates need a straight-line unitary");
+                    throw new Diagnostic(item.span, "real powers of custom gates need a bounded unitary");
                 normalizeGateModifiers(item);
                 Signature spec;
                 if (auto other = item.name in poweredDefinitions) spec = Signature(1, other.parameters.length);
@@ -3044,7 +3059,7 @@ private class Frontend {
         }
     }
 
-    Angle[] anglesOf(Statement stmt, Shot shot = null) {
+    Angle[] anglesOf(Statement stmt, Shot shot = null, ProofBudget matrixBudget = null) {
         Angle[] angles;
         foreach (arg; stmt.arguments) {
             auto value = known(arg, shot);
@@ -3059,7 +3074,7 @@ private class Frontend {
                 angles ~= angleFromRadians(radians);
             }
         }
-        return stmt.modifiers.length ? poweredEuler(stmt, angles, shot) : angles;
+        return stmt.modifiers.length ? poweredEuler(stmt, angles, shot, matrixBudget) : angles;
     }
 
     static Angle angleFromRadians(double radians) {
@@ -3070,7 +3085,7 @@ private class Frontend {
         return Angle(radians);
     }
 
-    Matrix gateMatrix(PoweredDefinition definition, Angle[] arguments) {
+    Matrix gateMatrix(PoweredDefinition definition, Angle[] arguments, ProofBudget budget) {
         auto shot = new Shot();
         foreach (i, binding; definition.parameters) {
             auto angle = arguments[i];
@@ -3079,12 +3094,25 @@ private class Frontend {
         auto matrix = Matrix.identity(2);
         void apply(Statement[] body) {
             foreach (item; body) {
+                budget.spend(1);
                 if (item.op == Op.block) {
                     apply(item.body);
                     continue;
                 }
+                if (item.op == Op.for_) {
+                    auto iterations = domain(item, shot, budget.remaining);
+                    if (!iterations.known || !iterations.complete || iterations.length > budget.remaining)
+                        throw new AnalysisUnavailable();
+                    auto iterator = destinations[item];
+                    foreach (i; 0 .. iterations.length) {
+                        budget.spend(1);
+                        setIteration(shot, iterator, iterations, i, item.span);
+                        apply(item.body);
+                    }
+                    continue;
+                }
                 if (item.op != Op.gate) continue;
-                auto angles = anglesOf(item, shot);
+                auto angles = anglesOf(item, shot, budget);
                 double[] parameters;
                 foreach (angle; angles) {
                     auto radians = angle.numeric();
@@ -3100,7 +3128,7 @@ private class Frontend {
                     if (item.modifier != "ctrl") operation.at(0, 0) = phase;
                     if (item.modifier != "negctrl") operation.at(1, 1) = phase;
                 } else if (auto other = item.name in poweredDefinitions) {
-                    operation = gateMatrix(*other, angles);
+                    operation = gateMatrix(*other, angles, budget);
                 } else operation = unitary(item.name, parameters);
                 matrix = operation * matrix;
             }
@@ -3109,7 +3137,7 @@ private class Frontend {
         return matrix;
     }
 
-    Angle[] poweredEuler(Statement stmt, Angle[] angles, Shot shot) {
+    Angle[] poweredEuler(Statement stmt, Angle[] angles, Shot shot, ProofBudget matrixBudget) {
         struct Exponent { double value; Rational* exact; }
         Exponent[] exponents;
         foreach_reverse (mod; stmt.modifiers) {
@@ -3161,7 +3189,11 @@ private class Frontend {
         }
         Matrix base;
         if (auto custom = stmt.name in poweredDefinitions) {
-            base = gateMatrix(*custom, angles);
+            if (matrixBudget is null) matrixBudget = new ProofBudget(options.maxInlineStatements);
+            try { base = gateMatrix(*custom, angles, matrixBudget); }
+            catch (AnalysisUnavailable) {
+                throw new SynthesisError(stmt.span, "powered gate needs finite iterations within --max-inline-statements");
+            }
             if (base.at(0, 1) == Complex64(0, 0) && base.at(1, 0) == Complex64(0, 0)) {
                 auto a = transform(angleFromRadians(arg(base.at(0, 0))));
                 auto b = transform(angleFromRadians(arg(base.at(1, 1))));
