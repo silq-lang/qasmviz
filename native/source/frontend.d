@@ -31,7 +31,7 @@ import std.bigint : BigInt;
 import std.conv : to;
 import std.format : format;
 import std.json : JSONType, JSONValue;
-import std.math : PI, abs, isFinite, isNaN, remainder, round, signbit;
+import std.math : PI, abs, ceil, isFinite, isNaN, log2, remainder, round, signbit;
 
 struct Bound {
     ulong lower, upper;
@@ -331,6 +331,8 @@ private class Frontend {
     bool targeted() const { return cliffordT || options.hardware.flag.length; }
     Binding[string][] scopes;
     Edit[] edits;
+    Edit[] rotationEdits;
+    size_t rotationOperations;
     Result result;
     Binding[Expr] reads;
     Binding[Expr] arrayCasts;
@@ -415,6 +417,8 @@ private class Frontend {
         if (options.hardware.isFez) prepareFez();
         result.width = physicalWidth;
         block(program.statements, result.counts);
+        if (rotationEdits.length)
+            return new Frontend(parse(applyEdits(program.source, rotationEdits)), options).run(optimizedSource);
         foreach (name; options.inputs.keys)
             if (name !in declaredInputs) throw new Exception("--input refers to undeclared input " ~ name);
         if (options.maxWidth && result.width > options.maxWidth)
@@ -4081,6 +4085,7 @@ private class Frontend {
             domains = plan(runtime);
             if (!domains.length) return "";
         } catch (SynthesisError exc) {
+            if (cliffordT && captureAngleRotation(stmt)) return "";
             if (auto recipe = parametricRecipe(stmt)) {
                 bool indirect = stmt.wires.canFind!(wire => wire.index !is null &&
                     wire.span.begin !in selections && known(wire.index) is null);
@@ -4170,6 +4175,63 @@ private class Frontend {
             if (!domains.length && parameters.length) return "";
             return compile(0, counts);
         }
+    }
+
+    bool captureAngleRotation(Statement stmt) {
+        auto name = canonicalName(stmt.name);
+        if (stmt.arguments.length != 1 || stmt.modifiers.length ||
+            !["p", "u1", "rx", "ry", "rz", "cp", "crx", "cry", "crz", "rxx", "ryy", "rzz", "gphase"].canFind(name))
+            return false;
+        auto argument = stmt.arguments[0];
+        auto input = argument.kind == ExprKind.name ? reads.get(argument, null) : null;
+        if (input is null || input.type != Type.angle || !input.valueWidth || input.valueWidth > 4096)
+            return false;
+        string[] addresses;
+        Wire[] wires;
+        foreach (i, operand; stmt.wires) {
+            auto binding = requireBinding(operand);
+            auto selected = selections.get(operand.span.begin, []);
+            if (operand.index is null ? binding.size != 1 :
+                slice(operand.index) ? selected.length != 1 : !symbolicIndex(operand.index)) return false;
+            addresses ~= program.source[operand.span.begin .. operand.span.end];
+            wires ~= Wire(i, addresses[$-1]);
+        }
+        if (!wires.length) return false;
+        if (!stmt.wires.canFind!(operand => operand.index !is null && operand.span.begin !in selections &&
+                                known(operand.index) is null))
+            validateBroadcast(stmt, 1);
+        auto precision = cast(size_t)ceil(log2(8 * cast(double)PI) - log2(options.epsilon));
+        auto retained = min(input.valueWidth, precision);
+        // Truncation costs at most epsilon/4. A bit's controlled phase
+        // can use three synthesized rotations, each with its own budget.
+        auto approximation = new Approximation(options.epsilon / (4 * retained));
+        auto replacement = appender!string;
+        if (stmt.size !is null) {
+            auto size = program.source[stmt.size.span.begin .. stmt.size.span.end];
+            replacement.put("box[" ~ size ~ "] {\nbarrier " ~ addresses.join(", ") ~ ";\n");
+        } else replacement.put("{\n");
+        foreach (index; input.valueWidth - retained .. input.valueWidth) {
+            auto theta = Angle(Rational(BigInt(2), BigInt(1) << (input.valueWidth - index)));
+            auto synthesis = Synthesis([], stmt.span, approximation);
+            synthesis.lower(name, stmt.modifier, [theta], wires);
+            if (!synthesis.operations.length) continue;
+            if (synthesis.operations.length > 1_000_000 - rotationOperations)
+                throw new SynthesisError(stmt.span, "compiled output exceeds one million operations");
+            rotationOperations += synthesis.operations.length;
+            replacement.put(format!"if (%s[%s]) {\n"(input.name, index));
+            foreach (gate; synthesis.operations) {
+                if (gate.name == "gphase") replacement.put("gphase(" ~ unshadowedPhase(gate.phase) ~ ");\n");
+                else {
+                    string[] selected;
+                    foreach (wire; gate.wires) selected ~= wire.text;
+                    replacement.put(primitiveLabel(gate) ~ " " ~ selected.join(", ") ~ ";\n");
+                }
+            }
+            replacement.put("}\n");
+        }
+        replacement.put("}");
+        rotationEdits ~= Edit(stmt.span, replacement.data);
+        return true;
     }
 
     bool realGateParameter(Expr expression) {

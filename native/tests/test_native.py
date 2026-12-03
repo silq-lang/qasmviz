@@ -86,6 +86,32 @@ rz(pi/2+cycles*pi/4) q[0];
                 self.assertEqual(a['basis'], b['basis'])
                 self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), delta=2e-7)
 
+    def test_fixed_point_angle_feedback_uses_bits_when_whole_value_dispatch_is_too_large(self):
+        source = HEADER + 'input angle[3] turn; qubit q; h q; p(turn) q;'
+        result = json.loads(cli(source, '--clifford-t', '--max-loop-variants=1', '--dump', '--cost', '--json').stdout)
+        self.assertIn('if (turn[0])', result['qasm3'])
+        self.assertEqual(result['t-count'], {'lower': 0, 'upper': 1})
+        for value in ('-pi/4', '0', '3*pi/4'):
+            flags = ('--input=turn=' + value, '--run', '--json')
+            raw = json.loads(cli(source, *flags).stdout)['statevector']
+            lowered = json.loads(cli(result['qasm3'], *flags).stdout)['statevector']
+            for a, b in zip(raw, lowered, strict=True):
+                self.assertEqual(a['basis'], b['basis'])
+                self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']))
+
+    def test_wide_fixed_point_controlled_rotation_replays_within_epsilon(self):
+        if 'Approximate synthesis: available' not in cli('', '--help').stdout:
+            self.skipTest('GridSynth submodule build is disabled')
+        source = HEADER + 'input angle[12] turn; qubit[2] q; h q; crz(turn) q[0],q[1];'
+        lowered = cli(source, '--clifford-t', '--eps=1e-6', '--max-loop-variants=8', '--dump').stdout
+        self.assertIn('if (turn[11])', lowered)
+        flags = ('--input=turn=3.921', '--run', '--json')
+        raw = json.loads(cli(source, *flags).stdout)['statevector']
+        actual = json.loads(cli(lowered, *flags).stdout)['statevector']
+        for a, b in zip(raw, actual, strict=True):
+            self.assertEqual(a['basis'], b['basis'])
+            self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), delta=1e-6)
+
     def test_hardware_single_qubit_rotations_can_keep_runtime_parameters(self):
         source = HEADER + """input float[64] theta; qubit[5] q;
 rx(theta+0.125) q[0]; ry(theta) q[1]; h q[2]; rz(theta) q[2];
