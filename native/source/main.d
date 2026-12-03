@@ -1,9 +1,11 @@
 module main;
 
-import frontend : Bound, Result, analyze;
+import frontend : Bound, Options, Result, analyze;
 import syntax : Diagnostic, parse;
 import std.array : appender;
 import std.file : readText;
+import std.conv : to;
+import std.string : indexOf;
 import std.format : format;
 import std.json : JSONValue;
 import std.stdio : stdin, stderr, writeln, write;
@@ -12,26 +14,55 @@ import std.typecons : Yes;
 int main(string[] args) {
     auto filename = "stdin";
     try {
-        bool dump, json, cost, cliffordT, positional;
+        bool dump, json, cost, noCost, positional;
+        Options options;
+        bool loopLimit;
         string[] paths;
-        foreach (arg; args[1 .. $]) {
+        for (size_t i = 1; i < args.length; ++i) {
+            auto arg = args[i];
             if (!positional && arg.length > 1 && arg[0] == '-') {
-                switch (arg) {
+                auto split = arg.indexOf('=');
+                auto flag = split < 0 ? arg : arg[0 .. split];
+                string value() {
+                    if (split >= 0) return arg[split + 1 .. $];
+                    if (++i >= args.length) throw new Exception(flag ~ " requires a value");
+                    return args[i];
+                }
+                size_t positive() {
+                    try {
+                        auto count = to!size_t(value());
+                        if (count > 0) return count;
+                    } catch (Exception) {}
+                    throw new Exception(flag ~ " requires a positive integer");
+                }
+                switch (flag) {
                     case "--": positional = true; break;
                     case "-h", "--help":
                         writeln("Usage: qasmviz [--clifford-t] [--dump] [--cost] [--json] [FILE ...]");
                         writeln("Read OpenQASM 3 from FILE or stdin and report execution-count bounds.");
                         writeln("--clifford-t lowers supported operations to exact Clifford+T.");
                         return 0;
-                    case "--clifford-t": cliffordT = true; break;
+                    case "--clifford-t": options.cliffordT = true; break;
+                    case "--opt":
+                        auto level = to!uint(value());
+                        if (level > 3) throw new Exception("--opt requires a level from 0 to 3");
+                        options.optimization = level;
+                        break;
+                    case "--width": options.maxWidth = positive(); break;
+                    case "--max-loop-variants":
+                        options.maxLoopVariants = positive();
+                        loopLimit = true;
+                        break;
                     case "--dump": dump = true; break;
                     case "--cost": cost = true; break;
+                    case "--no-cost": noCost = true; break;
                     case "--json": json = true; break;
                     case "--no-cancel-swaps": break; // The exact lowering preserves all logical swaps.
                     default: throw new Exception("unsupported option " ~ arg);
                 }
             } else paths ~= arg;
         }
+        if (loopLimit && !options.cliffordT) throw new Exception("--max-loop-variants requires --clifford-t");
         if (!paths.length) paths = ["-"];
         JSONValue[] results;
         foreach (path; paths) {
@@ -42,9 +73,9 @@ int main(string[] args) {
                 foreach (line; stdin.byLine(Yes.keepTerminator)) buffer.put(line);
                 source = buffer.data;
             } else source = readText(path);
-            auto result = analyze(parse(source), cliffordT);
+            auto result = analyze(parse(source), options);
             if (json) {
-                auto obj = result.json(cost || !dump, dump);
+                auto obj = result.json(!noCost && (cost || !dump), dump);
                 if (paths.length > 1) obj["file"] = JSONValue(filename);
                 results ~= obj;
                 continue;
@@ -54,7 +85,7 @@ int main(string[] args) {
                 write(result.qasm);
                 if (!result.qasm.length || result.qasm[$-1] != '\n') writeln();
             }
-            if (cost || !dump) {
+            if (!noCost && (cost || !dump)) {
                 writeln("width: ", result.width);
                 foreach (metric; Result.metrics) {
                     auto bound = result.counts.get(metric, Bound.init);

@@ -70,6 +70,39 @@ class NativeTests(unittest.TestCase):
         report = json.loads(cli(source, '--json').stdout)
         self.assertEqual(report['t-count'], {'lower': 10000000, 'upper': 10000000})
 
+    def test_counted_loops_keep_feedback_and_specialize_only_quantum_operations(self):
+        source = HEADER + """qubit[3] q; bit[3] m;
+for int i in [2:-1:0] { p((i+1)*pi/4) q[i]; m[i] = measure q[i]; }
+for int j in {0,2,0} { t q[j]; }
+"""
+        report = json.loads(cli(source, '--clifford-t', '--opt', '0', '--dump', '--cost', '--json').stdout)
+        self.assertIn('for int i in [2:-1:0]', report['qasm3'])
+        self.assertIn('m[i] = measure q[i];', report['qasm3'])
+        self.assertIn('t q[2];', report['qasm3'])
+        self.assertEqual(report['measurements'], {'lower': 3, 'upper': 3})
+        self.assertEqual(report['t-count'], {'lower': 3, 'upper': 6})
+        invalid = cli(source, '--clifford-t', '--max-loop-variants=2', check=False)
+        self.assertEqual(invalid.returncode, 2)
+        self.assertIn('--max-loop-variants', invalid.stderr)
+
+    def test_large_fixed_loops_aggregate_and_while_bounds_remain_unbounded(self):
+        source = HEADER + 'qubit q; bit b; for int i in [0:999999999999]{t q;} while(b){x q;}'
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['t-count'], {'lower': 10**12, 'upper': 10**12})
+        self.assertEqual(report['gate-count'], {'lower': 10**12, 'upper': None})
+        result = cli(source, '--width=0', check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('--width', result.stderr)
+
+    def test_while_and_break_execute_their_guards_on_each_iteration(self):
+        source = HEADER + """qubit q; bit m;
+x q; m = measure q;
+while (m) { reset q; m = measure q; }
+for int k in [1:3] { if (k == 2) continue; t q; if (k == 3) break; s q; }"""
+        report = json.loads(cli(source, '--json').stdout)
+        for name, expected in [('t-count', 2), ('measurements', 2), ('resets', 1)]:
+            self.assertEqual(report['expected-counts'][name], {'numerator': expected, 'denominator': 1})
+
     def test_unsupported_synthesis_and_malformed_inputs_have_locations(self):
         for body, message in [
             ('qubit q; rz(pi/7) q;', 'approximate synthesis'),

@@ -91,7 +91,7 @@ private struct Lexer {
             kind = Kind.symbol;
             switch (c) {
                 case '(', ')', '[', ']', '{', '}', ',', ';', '@', '~', '+', '-', '*',
-                     '/', '%', '=', '!', '<', '>', '&', '|', '^':
+                     '/', '%', '=', '!', '<', '>', '&', '|', '^', ':':
                     advance();
                     if (((c == '=' || c == '!' || c == '<' || c == '>' || c == '+' ||
                           c == '-' || c == '*' || c == '/' || c == '%' || c == '&' ||
@@ -138,13 +138,14 @@ struct Reference {
     Expr index;
 }
 
-enum Op { include, declare, assign, measure, reset, barrier, gate, if_, block }
+enum Op { include, declare, assign, measure, reset, barrier, gate, if_, block, for_, while_, break_, continue_ }
 class Statement {
     Op op;
     Span span;
     string name;
     Type type;
-    Expr size, value;
+    Expr size, value, first, step, last;
+    Expr[] loopValues;
     bool constant, needsBraces;
     Reference target;
     Reference[] wires;
@@ -286,6 +287,45 @@ private struct Parser {
             if (accept("else")) result.alternative = branch();
             result.span.end = previous.span.end;
             return result;
+        } else if (accept("for")) {
+            result = new Statement(Op.for_, span);
+            auto keyword = identifier();
+            if (!readType(keyword.text, result.type) || (result.type != Type.int_ && result.type != Type.uint_))
+                throw new Diagnostic(keyword.span, "expected an integer loop variable type");
+            result.size = width();
+            result.name = identifier().text;
+            require("in");
+            if (accept("[")) {
+                result.first = expression();
+                require(":");
+                auto value = expression();
+                if (accept(":")) {
+                    result.step = value;
+                    value = expression();
+                }
+                result.last = value;
+                require("]");
+            } else {
+                require("{");
+                do result.loopValues ~= expression();
+                while (accept(","));
+                require("}");
+            }
+            result.body = branch();
+            result.span.end = previous.span.end;
+            return result;
+        } else if (accept("while")) {
+            result = new Statement(Op.while_, span);
+            require("(");
+            result.value = expression();
+            require(")");
+            result.body = branch();
+            result.span.end = previous.span.end;
+            return result;
+        } else if (accept("break")) {
+            result = new Statement(Op.break_, span);
+        } else if (accept("continue")) {
+            result = new Statement(Op.continue_, span);
         } else if (next.text == "{") {
             result = new Statement(Op.block, span);
             result.body = block();

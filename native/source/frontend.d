@@ -4,7 +4,7 @@ import exact : ArithmeticLimit, Rational;
 import gates : Primitive, Signature, Synthesis, SynthesisError, Wire, signature;
 import syntax;
 import singlewire : AnalysisUnavailable, State, apply, outcomes;
-import std.algorithm : canFind, max, min;
+import std.algorithm : canFind, max, min, sort;
 import std.array : appender, join, replace;
 import std.bigint : BigInt;
 import std.conv : to;
@@ -68,16 +68,32 @@ private struct Number {
     size_t integerWidth;
 }
 
+private struct Domain {
+    BigInt first, step;
+    BigInt[] values;
+    ulong length;
+    bool known;
+
+    BigInt at(ulong index) const {
+        return values.length ? values[cast(size_t) index] : first + step * index;
+    }
+}
+
+private enum Flow { normal, break_, continue_ }
+
 private class Binding {
     Type type;
     size_t size = 1, first, valueWidth;
-    bool array, immutableValue;
+    bool array, immutableValue, iterator;
+    Domain domain;
+    string name;
     Number* value;
 }
 
 private class Shot {
     Rational probability = void;
     State state;
+    Flow flow;
     Number*[Binding] values;
     ulong[string] counts;
 
@@ -87,6 +103,7 @@ private class Shot {
         auto result = new Shot();
         result.probability = probability;
         result.state = state;
+        result.flow = flow;
         result.values = values.dup;
         result.counts = counts.dup;
         return result;
@@ -103,15 +120,24 @@ private struct Edit {
     string text;
 }
 
-Result analyze(Program program, bool cliffordT) {
-    auto analysis = new Frontend(program, cliffordT);
+struct Options {
+    bool cliffordT;
+    size_t maxLoopVariants = 256;
+    size_t maxWidth;
+    uint optimization = 3;
+}
+
+Result analyze(Program program, Options options) {
+    auto analysis = new Frontend(program, options);
     return analysis.run();
 }
 
 private class Frontend {
     Program program;
-    bool cliffordT, stdgates, addedGates;
-    size_t emitted;
+    Options options;
+    bool stdgates, addedGates;
+    size_t emitted, variants, loopDepth, executed;
+    bool cliffordT() const { return options.cliffordT; }
     Binding[string][] scopes;
     Edit[] edits;
     Result result;
@@ -120,14 +146,16 @@ private class Frontend {
     TraceGate[Statement] traceGates;
     size_t forks;
 
-    this(Program program, bool cliffordT) {
+    this(Program program, Options options) {
         this.program = program;
-        this.cliffordT = cliffordT;
+        this.options = options;
         scopes.length = 1;
     }
 
     Result run() {
         block(program.statements, result.counts);
+        if (options.maxWidth && result.width > options.maxWidth)
+            throw new Exception(format!"circuit uses %s qubits, exceeding --width %s"(result.width, options.maxWidth));
         if (result.width == 1) analyzeSingleWire();
         auto buffer = appender!string;
         if (!program.headerEnd) buffer.put("OPENQASM 3.0;\n");
@@ -205,7 +233,7 @@ private class Frontend {
             case ExprKind.name:
                 auto binding = shot is null ? lookup(e.text) : reads.get(e, null);
                 if (binding !is null)
-                    return shot is null || binding.immutableValue ? binding.value : shot.values.get(binding, null);
+                    return shot is null || (binding.immutableValue && !binding.iterator) ? binding.value : shot.values.get(binding, null);
                 if (e.text == "pi" || e.text == "π") return new Number(Rational(1), true, true);
                 if (e.text == "tau" || e.text == "τ") return new Number(Rational(2), true, true);
                 return null;
@@ -362,6 +390,12 @@ private class Frontend {
                 case Op.block:
                     nested(stmt.body, counts);
                     break;
+                case Op.for_, Op.while_:
+                    loop(stmt, counts);
+                    break;
+                case Op.break_, Op.continue_:
+                    if (!loopDepth) throw new Diagnostic(stmt.span, "loop control requires an enclosing loop");
+                    break;
             }
         }
     }
@@ -372,11 +406,110 @@ private class Frontend {
         block(body, counts);
     }
 
+    Domain domain(Statement stmt, Shot shot = null) {
+        BigInt get(Expr expr) {
+            auto number = known(expr, shot);
+            if (number is null || number.inPi || number.fractional || !number.value.isInteger())
+                throw new AnalysisUnavailable();
+            return number.value.numerator;
+        }
+
+        Domain result;
+        try {
+            if (stmt.loopValues.length) {
+                foreach (value; stmt.loopValues) result.values ~= get(value);
+                result.length = result.values.length;
+            } else {
+                result.first = get(stmt.first);
+                result.step = stmt.step is null ? BigInt(1) : get(stmt.step);
+                auto last = get(stmt.last);
+                if (result.step == 0) throw new Diagnostic(stmt.span, "loop step must be nonzero");
+                auto length = (result.step < 0 && last > result.first) ||
+                              (result.step > 0 && last < result.first) ? BigInt(0) :
+                              (last - result.first) / result.step + 1;
+                if (length > ulong.max) return Domain.init;
+                result.length = cast(ulong) length.getDigit!ulong(0);
+            }
+            result.known = true;
+        } catch (AnalysisUnavailable) {}
+        return result;
+    }
+
+    void loop(Statement stmt, ref Bound[string] counts) {
+        result.dynamic = true;
+        ++loopDepth;
+        scopes.length += 1;
+        scope(exit) {
+            --loopDepth;
+            scopes.length -= 1;
+        }
+        Bound[string] body;
+        if (stmt.op == Op.while_) {
+            checkExpr(stmt.value);
+            block(stmt.body, body);
+            auto guard = known(stmt.value);
+            if (guard !is null && guard.value.isZero()) return;
+            multiplyCounts(body, 0, true, true);
+        } else {
+            checkExpr(stmt.first);
+            checkExpr(stmt.step);
+            checkExpr(stmt.last);
+            foreach (value; stmt.loopValues) checkExpr(value);
+            auto iterator = new Binding;
+            iterator.name = stmt.name;
+            iterator.type = stmt.type;
+            iterator.immutableValue = iterator.iterator = true;
+            iterator.domain = domain(stmt);
+            if (stmt.size !is null) {
+                checkExpr(stmt.size);
+                auto width = integer(stmt.size, "loop index width must be a static integer");
+                if (width <= 0 || width > 4096) throw new Diagnostic(stmt.size.span, "invalid loop index width");
+                iterator.valueWidth = cast(size_t) width;
+            }
+            if (iterator.domain.known && iterator.domain.length) {
+                immutable auto length = iterator.domain.length;
+                validateIterator(iterator, iterator.domain.at(0), stmt.span);
+                validateIterator(iterator, iterator.domain.at(length - 1), stmt.span);
+                foreach (value; iterator.domain.values) validateIterator(iterator, value, stmt.span);
+            }
+            // A zero-trip loop still has syntax and lexical scope. A dummy
+            // iteration is unnecessary because no gate can execute.
+            if (iterator.domain.known && iterator.domain.length == 0 && cliffordT) {
+                edits ~= Edit(stmt.span, stmt.needsBraces ? "{}" : "");
+                return;
+            }
+            scopes[$-1][stmt.name] = iterator;
+            destinations[stmt] = iterator;
+            block(stmt.body, body);
+            if (iterator.domain.known && iterator.domain.length == 0) return;
+            multiplyCounts(body, iterator.domain.length, !iterator.domain.known, mayExit(stmt.body));
+        }
+        append(counts, body);
+    }
+
+    static void validateIterator(Binding binding, BigInt value, Span span) {
+        immutable bool signed = binding.type == Type.int_;
+        immutable width = binding.valueWidth ? binding.valueWidth : 64;
+        auto max = BigInt(1) << (width - signed);
+        if (value >= max || value < (signed ? -max : BigInt(0)))
+            throw new Diagnostic(span, "loop value is outside the declared integer width");
+    }
+
+    static bool mayExit(Statement[] body) {
+        foreach (stmt; body) {
+            if (stmt.op == Op.break_ || stmt.op == Op.continue_) return true;
+            if ((stmt.op == Op.if_ || stmt.op == Op.block) &&
+                (mayExit(stmt.body) || mayExit(stmt.alternative))) return true;
+        }
+        return false;
+    }
+
     void declare(Statement stmt, ref Bound[string] counts) {
         if (stmt.name in scopes[$-1] || ((stdgates || cliffordT) && recognizedGate(stmt.name)))
             throw new Diagnostic(stmt.span, "duplicate declaration of " ~ stmt.name);
         auto binding = new Binding;
         binding.type = stmt.type;
+        binding.name = stmt.name;
         binding.array = stmt.size !is null && (stmt.type == Type.qubit || stmt.type == Type.bit);
         binding.immutableValue = stmt.constant;
         if (stmt.size !is null) {
@@ -454,7 +587,6 @@ private class Frontend {
         size_t copies = 1;
         size_t[] sizes;
         Binding[] runtime;
-        string selector;
         foreach (operand; stmt.wires) {
             auto length = operandSize(operand, Type.qubit);
             copies = max(copies, length);
@@ -484,20 +616,7 @@ private class Frontend {
                     }
                 }
             } else {
-                if (runtime.length != 1 || runtime[0].array ||
-                    (runtime[0].type != Type.bit && runtime[0].type != Type.bool_))
-                    throw new SynthesisError(stmt.span, "rotation parameters and qubit indices must be constant or depend on one scalar bit");
-                auto bit = runtime[0];
-                foreach (ref scope_; scopes)
-                    foreach (name, binding; scope_) if (binding is bit) selector = name;
-                scope(exit) bit.value = null;
-                Bound[string] yes, no;
-                bit.value = new Number(Rational(1));
-                auto on = lower(stmt, copies, yes);
-                bit.value = new Number(Rational(0));
-                auto off = lower(stmt, copies, no);
-                replacement = format!"if (%s) {\n%s} else {\n%s}\n"(selector, on, off);
-                loweredCounts = join(yes, no);
+                replacement = specialize(stmt, copies, runtime, loweredCounts);
                 result.dynamic = true;
             }
         } catch (SynthesisError exc) {
@@ -524,6 +643,66 @@ private class Frontend {
             if (auto cost = "t-count" in loweredCounts)
                 append(counts, ["t-count": *cost]);
         }
+    }
+
+    string specialize(Statement stmt, size_t copies, Binding[] runtime, ref Bound[string] counts) {
+        auto bitCount = 0;
+        auto total = BigInt(1);
+        foreach (binding; runtime) {
+            if (binding.iterator && binding.domain.known) {
+                total *= binding.domain.length;
+            } else if (!binding.array && (binding.type == Type.bit || binding.type == Type.bool_) && ++bitCount == 1) {
+                total *= 2;
+            } else {
+                throw new SynthesisError(stmt.span, "gate needs a finite loop domain or one scalar bit");
+            }
+        }
+        if (total == 0) return "";
+        if (bitCount < runtime.length) {
+            if (total + variants > options.maxLoopVariants || total > 1_000_000)
+                throw new SynthesisError(stmt.span, "loop specialization exceeds --max-loop-variants or one million cases");
+            variants += cast(size_t) total.toLong();
+        }
+
+        string compile(size_t level, ref Bound[string] combined) {
+            if (level == runtime.length) return lower(stmt, copies, combined);
+            auto binding = runtime[level];
+            scope(exit) binding.value = null;
+            if (!binding.iterator) {
+                Bound[string] yes, no;
+                binding.value = new Number(Rational(1));
+                auto on = compile(level + 1, yes);
+                binding.value = new Number(Rational(0));
+                auto off = compile(level + 1, no);
+                combined = join(yes, no);
+                return format!"if (%s) {\n%s} else {\n%s}\n"(binding.name, on, off);
+            }
+
+            struct Variant { BigInt value; string source; }
+            Variant[] cases;
+            bool[BigInt] seen;
+            foreach (i; 0 .. binding.domain.length) {
+                auto value = binding.domain.at(i);
+                if (value in seen) continue;
+                seen[value] = true;
+                binding.value = new Number(Rational(value, BigInt(1)));
+                Bound[string] current;
+                auto text = compile(level + 1, current);
+                combined = cases.length == 0 ? current : join(combined, current);
+                cases ~= Variant(value, text);
+            }
+            cases.sort!((a, b) => a.value < b.value);
+            string dispatch(Variant[] choices) {
+                if (choices.length == 1) return choices[0].source;
+                auto middle = choices.length / 2;
+                return format!"if (%s <= %s) {\n%s} else {\n%s}\n"(
+                    binding.name, choices[middle - 1].value,
+                    dispatch(choices[0 .. middle]), dispatch(choices[middle .. $]));
+            }
+            return dispatch(cases);
+        }
+
+        return compile(0, counts);
     }
 
     void validateBroadcast(Statement stmt, size_t copies) {
@@ -640,6 +819,11 @@ private class Frontend {
         foreach (stmt; statements) {
             Shot[] next;
             foreach (shot; paths) {
+                if (++executed > 65536) throw new AnalysisUnavailable();
+                if (shot.flow != Flow.normal) {
+                    next ~= shot;
+                    continue;
+                }
                 final switch (stmt.op) {
                     case Op.include, Op.barrier: break;
                     case Op.declare:
@@ -676,6 +860,15 @@ private class Frontend {
                         if (test is null) throw new AnalysisUnavailable();
                         next ~= execute(test.value.isZero() ? stmt.alternative : stmt.body, [shot]);
                         continue;
+                    case Op.for_, Op.while_:
+                        next ~= executeLoop(stmt, shot);
+                        continue;
+                    case Op.break_:
+                        shot.flow = Flow.break_;
+                        break;
+                    case Op.continue_:
+                        shot.flow = Flow.continue_;
+                        break;
                     case Op.block:
                         next ~= execute(stmt.body, [shot]);
                         continue;
@@ -685,6 +878,43 @@ private class Frontend {
             paths = next;
         }
         return paths;
+    }
+
+    Shot[] executeLoop(Statement stmt, Shot initial) {
+        Domain space;
+        if (stmt.op == Op.for_) {
+            space = domain(stmt, initial);
+            if (!space.known || space.length > 64) throw new AnalysisUnavailable();
+        }
+        Shot[] current = [initial], done;
+        foreach (i; 0 .. (stmt.op == Op.for_ ? space.length : 64)) {
+            Shot[] enter;
+            foreach (shot; current) {
+                if (stmt.op == Op.for_) {
+                    auto iterator = destinations[stmt];
+                    auto value = space.at(i);
+                    validateIterator(iterator, value, stmt.span);
+                    shot.values[iterator] = new Number(Rational(value, BigInt(1)));
+                } else {
+                    auto guard = known(stmt.value, shot);
+                    if (guard is null) throw new AnalysisUnavailable();
+                    if (guard.value.isZero()) {
+                        done ~= shot;
+                        continue;
+                    }
+                }
+                enter ~= shot;
+            }
+            current = [];
+            foreach (shot; execute(stmt.body, enter)) {
+                if (shot.flow == Flow.break_) done ~= shot;
+                else current ~= shot;
+                shot.flow = Flow.normal;
+            }
+            if (!current.length) break;
+        }
+        if (stmt.op == Op.while_ && current.length) throw new AnalysisUnavailable();
+        return done ~ current;
     }
 
     static Number* stored(Binding destination, Number* value) {
@@ -747,7 +977,8 @@ private class Frontend {
 
 private void add(ref Bound[string] counts, string name, ulong value) {
     auto old = counts.get(name, Bound.init);
-    counts[name] = Bound(old.lower + value, old.upper + value, old.unknownUpper);
+    counts[name] = Bound(saturatedAdd(old.lower, value), saturatedAdd(old.upper, value),
+                         old.unknownUpper || value > ulong.max - old.upper);
 }
 
 private void addGate(ref Bound[string] counts, string name, size_t arity, ulong copies) {
@@ -760,8 +991,8 @@ private void addGate(ref Bound[string] counts, string name, size_t arity, ulong 
 private void append(ref Bound[string] dest, Bound[string] source) {
     foreach (name, addition; source) {
         auto old = dest.get(name, Bound.init);
-        dest[name] = Bound(old.lower + addition.lower, old.upper + addition.upper,
-                           old.unknownUpper || addition.unknownUpper);
+        dest[name] = Bound(saturatedAdd(old.lower, addition.lower), saturatedAdd(old.upper, addition.upper),
+                           old.unknownUpper || addition.unknownUpper || addition.upper > ulong.max - old.upper);
     }
 }
 
@@ -774,4 +1005,18 @@ private Bound[string] join(Bound[string] yes, Bound[string] no) {
     foreach (name, b; no)
         if (name !in yes) result[name] = Bound(0, b.upper, b.unknownUpper);
     return result;
+}
+
+private ulong saturatedAdd(ulong left, ulong right) {
+    return right > ulong.max - left ? ulong.max : left + right;
+}
+
+private void multiplyCounts(ref Bound[string] counts, ulong multiplier, bool unknown, bool earlyExit) {
+    foreach (ref bound; counts) {
+        if (earlyExit || unknown) bound.lower = 0;
+        else if (bound.lower && multiplier > ulong.max / bound.lower) bound.lower = ulong.max;
+        else bound.lower *= multiplier;
+        if (bound.upper && (unknown || multiplier > ulong.max / bound.upper)) bound.unknownUpper = true;
+        else bound.upper *= multiplier;
+    }
 }
