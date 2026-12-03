@@ -794,11 +794,10 @@ private class Frontend {
                 if (binding !is null) {
                     if (binding.bitView.length && (shot !is null || binding.value is null))
                         return readBits(binding, readoutOffsets(Reference.init, binding, shot), binding.array, shot);
-                    auto value = shot is null || (binding.immutableValue && !binding.iterator) ?
-                        binding.value : shot.values.get(binding, null);
+                    auto value = bindingValue(binding, shot);
                     if (shot !is null && binding.type == Type.bit && binding.array && !binding.immutableValue &&
                         (binding.size > 4096 || shot.knownBits.get(binding, BigInt(0)) != (BigInt(1) << binding.size) - 1)) return null;
-                    if (value !is null) return value;
+                    if (value !is null) return value.initializedBits is null ? value : null;
                     return isFinite(binding.numeric) ? floatingNumber(binding.numeric, binding.valueWidth) : null;
                 }
                 if (e.text == "pi" || e.text == "π") return new Number(Rational(1), true, true);
@@ -825,9 +824,10 @@ private class Frontend {
                 if (value < 0 || value >= width) throw new Diagnostic(e.span, "classical index out of range");
                 if (binding.type == Type.bit)
                     return readBits(binding, [cast(size_t)value.toLong()], false, shot);
-                Number* whole;
-                whole = known(e.left, shot);
+                if (!bitAddressable(binding.type)) return null;
+                auto whole = bindingValue(binding, shot);
                 if (whole is null) return null;
+                if (whole.initializedBits !is null && ((*whole.initializedBits >> value.toLong()) & 1) == 0) return null;
                 auto pattern = whole.angleWidth ? angleBits(whole) : whole.value.numerator;
                 return new Number(Rational(((pattern >> value.toLong()) & 1) == 1));
             case ExprKind.call:
@@ -891,6 +891,10 @@ private class Frontend {
                 return binary(e.span, e.text, a, b);
         }
         assert(0);
+    }
+
+    static Number* bindingValue(Binding binding, Shot shot) {
+        return shot is null || binding.immutableValue && !binding.iterator ? binding.value : shot.values.get(binding, null);
     }
 
     Number* bitBuiltin(Expr call, Shot shot) {
@@ -964,6 +968,7 @@ private class Frontend {
     }
 
     static Number* binary(Span span, string operation, Number* a, Number* b) {
+    if (a.initializedBits !is null || b.initializedBits !is null) return null;
     if (a.timing || b.timing) return timingBinary(span, operation, a, b);
     if (a.complexValue || b.complexValue)
         return max(a.floatWidth, b.floatWidth) == 32 && !a.inPi && !b.inPi ?
@@ -1820,7 +1825,7 @@ private class Frontend {
         try {
             auto offsets = selectionOffsets(expression.right, width, shot);
             if (binding.type == Type.bit) return readBits(binding, offsets, true, shot);
-            auto storedValue = known(expression.left, shot);
+            auto storedValue = bindingValue(binding, shot);
             return selectedBits(storedValue, offsets);
         } catch (AnalysisUnavailable) {
             return null;
@@ -1987,15 +1992,21 @@ private class Frontend {
     }
 
     Bound measurementTargetWidth(Reference target, Binding binding) {
+        auto position = axes(target.index);
+        auto rank = binding.dimensions.length;
+        if (binding.type != Type.bit) {
+            if (!bitAddressable(binding.type) || !binding.valueWidth || position.length != rank + 1 ||
+                arraySlice(position, rank))
+                throw new Diagnostic(target.span, "measurement needs a bit or a selected bit field");
+            checkExpr(target.index);
+            if (rank) validateArrayAddress(target, binding);
+            return measurementFieldWidth(position[$-1], binding.valueWidth);
+        }
         if (!binding.dimensions.length) {
             auto width = operandWidth(target, Type.bit);
             validateBitTargets(target, binding);
             return width;
         }
-        auto position = axes(target.index);
-        auto rank = binding.dimensions.length;
-        if (binding.type != Type.bit)
-            throw new Diagnostic(target.span, "array measurement needs a bit target");
         checkExpr(target.index);
         if (arraySlice(position, rank)) {
             if (binding.valueWidth || position.length > rank)
@@ -2019,18 +2030,22 @@ private class Frontend {
             throw new Diagnostic(target.span, "array measurement requires one bit or bit-register element");
         validateArrayAddress(target, binding);
         auto width = max(1, binding.valueWidth);
-        if (position.length > rank) {
-            auto index = position[$-1];
-            if (!slice(index)) return Bound(1, 1);
-            try {
-                auto offsets = selectionOffsets(index, width, null);
-                return Bound(offsets.length, offsets.length);
-            } catch (AnalysisUnavailable) {
-                auto lower = index.kind == ExprKind.set ? index.arguments.length : 1;
-                return Bound(lower, index.kind == ExprKind.set ? min(lower, width) : width);
-            }
+        return position.length > rank ? measurementFieldWidth(position[$-1], width) : Bound(width, width);
+    }
+
+    Bound measurementFieldWidth(Expr index, size_t width) {
+        if (!slice(index)) {
+            try { arrayIndex(index, width, null); }
+            catch (AnalysisUnavailable) {}
+            return Bound(1, 1);
         }
-        return Bound(width, width);
+        try {
+            auto offsets = selectionOffsets(index, width, null);
+            return Bound(offsets.length, offsets.length);
+        } catch (AnalysisUnavailable) {
+            auto lower = index.kind == ExprKind.set ? index.arguments.length : 1;
+            return Bound(lower, index.kind == ExprKind.set ? min(lower, width) : width);
+        }
     }
 
     void checkCalibrationResult(Statement stmt, ref Bound[string] counts) {
@@ -5081,7 +5096,8 @@ private class Frontend {
                     node.wires = runtimeWires(stmt.wires[0], statics, true);
                     auto target = destinations.get(stmt, null);
                     if (target !is null) {
-                        if (target.dimensions.length && target.valueWidth) throw new AnalysisUnavailable();
+                        if (target.type != Type.bit || target.dimensions.length && target.valueWidth)
+                            throw new AnalysisUnavailable();
                         foreach (lane; measurementLanes(stmt, target, statics, node.wires.length))
                             node.keys ~= lane.cell == size_t.max ? bitAddress(target, lane.bit).key : target.readySlot + lane.cell;
                     }
@@ -5811,7 +5827,6 @@ private class Frontend {
         if (!width || width > 4096) throw new AnalysisUnavailable();
         auto offsets = selectionOffsets(stmt.target.index, width, shot);
         auto old = shot.values.get(target, null);
-        if (target.type != Type.bit && old is null) throw new AnalysisUnavailable();
         if (stmt.name != "=") {
             auto previous = target.type == Type.bit ? readBits(target, offsets, true, shot) : selectedBits(old, offsets);
             value = previous is null || value is null ? null : binary(stmt.span, stmt.name[0 .. $-1], previous, value);
@@ -5821,7 +5836,7 @@ private class Frontend {
         raw = writeSelectedBits(raw, value, offsets, &mask);
         if (target.type == Type.bit)
             shot.knownBits[target] = shot.knownBits.get(target, BigInt(0)) | mask;
-        shot.values[target] = typedBitPattern(target, raw);
+        shot.values[target] = target.type == Type.bit ? typedBitPattern(target, raw) : updatedBits(target, old, raw, mask);
         if (shot.exact !is null) {
             size_t[] keys;
             if (target.type == Type.bit) foreach (offset; offsets) keys ~= target.readySlot + offset;
@@ -5891,7 +5906,7 @@ private class Frontend {
                 auto raw = old is null ? BigInt(0) : old.angleWidth ? angleBits(old) : old.value.numerator;
                 BigInt written;
                 auto updated = writeSelectedBits(raw, bits, offsets, &written);
-                next = updatedArrayBits(array, old, updated, written);
+                next = updatedBits(array, old, updated, written);
             } else {
                 if (stmt.name != "=") throw new AnalysisUnavailable();
                 next = elementWithBit(array, old, arrayIndex(index, array.valueWidth, shot), known(stmt.value, shot));
@@ -5925,17 +5940,16 @@ private class Frontend {
     }
 
     static Number* elementWithBit(Binding binding, Number* old, size_t index, Number* bit) {
-        if (old is null && (binding.type != Type.bit || !binding.dimensions.length) ||
-            bit is null || bit.inPi || bit.timing || !bit.finite || !bit.value.isInteger() ||
+        if (bit is null || bit.inPi || bit.timing || !bit.finite || !bit.value.isInteger() ||
             (bit.value.numerator != 0 && bit.value.numerator != 1))
             throw new AnalysisUnavailable();
         auto original = old is null ? BigInt(0) : old.angleWidth ? angleBits(old) : old.value.numerator;
         auto mask = BigInt(1) << index;
         auto raw = bit.value.isZero() ? original & ~mask : original | mask;
-        return updatedArrayBits(binding, old, raw, mask);
+        return updatedBits(binding, old, raw, mask);
     }
 
-    static Number* updatedArrayBits(Binding binding, Number* old, BigInt raw, BigInt written) {
+    static Number* updatedBits(Binding binding, Number* old, BigInt raw, BigInt written) {
         auto result = typedBitPattern(binding, raw);
         if (old !is null && old.initializedBits is null) return result;
         auto initialized = old is null ? written : written | *old.initializedBits;
@@ -6562,7 +6576,8 @@ private class Frontend {
                     shot.clock.apply(Layer.operation([wire], 0));
                 } else {
                     ++shot.counts["measurements"];
-                    auto keys = target is null || lanes[i].cell != size_t.max ? [] : [bitAddress(target, lanes[i].bit).key];
+                    auto keys = target is null || target.type != Type.bit || lanes[i].cell != size_t.max ?
+                        [] : [bitAddress(target, lanes[i].bit).key];
                     shot.clock.measure(wire, keys);
                 }
                 auto measured = shot.exact.measure(wire);
@@ -6595,8 +6610,8 @@ private class Frontend {
         auto dependencies = guardBits(stmt.wires[0].index, shot) ~ guardBits(stmt.target.index, shot);
         shot.clock.sync(wires, dependencies);
         size_t[][size_t] cellWires;
-        if (target !is null && target.dimensions.length) {
-            foreach (i, lane; lanes) cellWires[lane.cell] ~= wires[i];
+        if (target !is null && (target.dimensions.length || target.type != Type.bit)) {
+            foreach (i, lane; lanes) cellWires[lane.cell == size_t.max ? 0 : lane.cell] ~= wires[i];
             foreach (cell, selected; cellWires) shot.clock.sync(selected, [target.readySlot + cell]);
         }
         auto paths = measureAll(wires, target, lanes, shot, false);
@@ -6607,7 +6622,11 @@ private class Frontend {
 
     void writeMeasurementBit(Binding target, ReadoutLane lane, bool measured, Shot shot) {
         if (lane.cell == size_t.max) {
-            writeBit(target, lane.bit, measured, shot);
+            if (target.type == Type.bit) writeBit(target, lane.bit, measured, shot);
+            else {
+                auto earlier = shot.values.get(target, null);
+                shot.values[target] = elementWithBit(target, earlier, lane.bit, new Number(Rational(measured)));
+            }
             return;
         }
         auto data = writableArray(target, shot);
@@ -6619,7 +6638,7 @@ private class Frontend {
         if (target is null) return [];
         ReadoutLane[] lanes;
         if (target.dimensions.length) {
-            if (target.type != Type.bit || target.valueWidth > 4096) throw new AnalysisUnavailable();
+            if (target.valueWidth > 4096) throw new AnalysisUnavailable();
             auto bits = max(1, target.valueWidth);
             auto position = axes(stmt.target.index);
             if (arraySlice(position, target.dimensions.length)) {
@@ -6640,10 +6659,16 @@ private class Frontend {
                 }
                 foreach (bit; offsets) lanes ~= ReadoutLane(bit, cell);
             }
-        } else {
+        } else if (target.type == Type.bit) {
             if (stmt.target.index is null && target.size != width)
                 throw new Diagnostic(stmt.span, "measurement needs a writable bit target of the same width");
             foreach (bit; readoutOffsets(stmt.target, target, shot)) lanes ~= ReadoutLane(bit);
+        } else {
+            if (target.valueWidth > 4096) throw new AnalysisUnavailable();
+            auto index = axes(stmt.target.index)[0];
+            auto offsets = slice(index) ? selectionOffsets(index, target.valueWidth, shot) :
+                                          [arrayIndex(index, target.valueWidth, shot)];
+            foreach (bit; offsets) lanes ~= ReadoutLane(bit);
         }
         if (lanes.length != width)
             throw new Diagnostic(stmt.span, "measurement needs a writable bit target of the same width");

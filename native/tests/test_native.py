@@ -841,6 +841,32 @@ for int i in [0:31] {
         self.assertEqual(result['expected-counts']['t-count'], {'numerator': 16, 'denominator': 1})
         self.assertEqual(result['mcm-count'], {'lower': 32, 'upper': 32})
 
+    def test_measurements_can_write_integer_and_angle_bit_fields(self):
+        source = HEADER + """qubit[4] q;
+output angle[3] estimate; estimate = 0;
+output array[int[4],1] records;
+h q[0]; x q[1]; x q[3];
+measure q[0] -> estimate[0];
+records[0][0:3] = measure q;
+p(estimate) q[1];
+"""
+        report = json.loads(cli(source, '--clifford-t', '--run', '--cost', '--json').stdout)
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
+        picked = int(report['run']['statevector'][0]['basis'][0])
+        self.assertEqual(report['run']['outputs']['records'], [picked - 6])
+        self.assertAlmostEqual(report['run']['outputs']['estimate'], picked * 0.7853981633974483)
+
+        partial = HEADER + """qubit q; output angle[3] result;
+x q; measure q -> result[1]; if (result[1]) x q;
+"""
+        out = json.loads(cli(partial, '--run', '--json').stdout)
+        self.assertIsNone(out['outputs']['result'])
+        self.assertEqual(out['statevector'][0]['basis'], '0')
+        out = json.loads(cli(partial + 'result[{0,2}] = "00";', '--run', '--json').stdout)
+        self.assertAlmostEqual(out['outputs']['result'], 1.5707963267948966)
+        wrong = partial.replace('-> result[1]', '-> result')
+        self.assertIn('bit or a selected bit field', cli(wrong, '--dump', check=False).stderr)
+
     def test_multidimensional_arrays_keep_copies_and_measurement_paths_independent(self):
         source = HEADER + """array[int[8],2,2] data = {{1,2},{3,4}};
 array[int[8],2,2] copied;
