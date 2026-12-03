@@ -30,7 +30,7 @@ import std.bigint : BigInt;
 import std.conv : to;
 import std.format : format;
 import std.json : JSONValue;
-import std.math : PI, abs, isFinite, remainder, round;
+import std.math : PI, abs, isFinite, isNaN, remainder, round, signbit;
 
 struct Bound {
     ulong lower, upper;
@@ -105,7 +105,9 @@ private struct Number {
     bool complexValue;
     BigInt* initializedBits;
 
-    bool zero() const { return value.isZero() && imaginary == 0; }
+    bool zero() const { return (floatWidth ? floating == 0 : value.isZero()) && imaginary == 0; }
+
+    bool finite() const { return (!floatWidth || isFinite(floating)) && isFinite(imaginary); }
 }
 
 private struct Domain {
@@ -757,7 +759,7 @@ private class Frontend {
                     if (shot !is null && binding.type == Type.bit && binding.array && !binding.immutableValue &&
                         (binding.size > 4096 || shot.knownBits.get(binding, BigInt(0)) != (BigInt(1) << binding.size) - 1)) return null;
                     if (value !is null) return value;
-                    return floatingNumber(binding.numeric, binding.valueWidth);
+                    return isFinite(binding.numeric) ? floatingNumber(binding.numeric, binding.valueWidth) : null;
                 }
                 if (e.text == "pi" || e.text == "π") return new Number(Rational(1), true, true);
                 if (e.text == "tau" || e.text == "τ") return new Number(Rational(2), true, true);
@@ -804,7 +806,7 @@ private class Frontend {
                 auto complex = complexBuiltin(e, shot);
                 if (complex !is null) return complex;
                 auto bitwise = bitBuiltin(e, shot);
-                return bitwise is null ? floatingNumber(mathematical(e, shot)) : bitwise;
+                return bitwise is null ? mathematical(e, shot) : bitwise;
             case ExprKind.durationOf: return fixedDurations.get(e, null);
             case ExprKind.range, ExprKind.set, ExprKind.aggregate, ExprKind.subscripts:
                 return null;
@@ -816,7 +818,8 @@ private class Frontend {
                         if (a.timing) return duration(-a.value, a.timing);
                         if (a.complexValue) return complexNumber(-a.floating, -a.imaginary, a.floatWidth);
                         if (a.angleWidth) return fromAngleBits(-angleBits(a), a.angleWidth);
-                        if (isFinite(a.floating)) return floatingNumber(-a.floating, a.floatWidth);
+                        if (a.floatWidth) return floatingNumber(-a.floating, a.floatWidth);
+                        if (a.fractional && a.zero) return floatingNumber(-0.0);
                         if (a.unsignedInt || (a.integerWidth &&
                                 a.value.numerator == -(BigInt(1) << (a.integerWidth - 1)))) return null;
                         return new Number(-a.value, a.inPi, a.fractional, false, a.integerWidth);
@@ -906,7 +909,7 @@ private class Frontend {
                 return new Number(Rational(bitPattern(a.value.numerator, width), BigInt(1)),
                                   false, false, true, width, double.nan, true);
             case Type.int_, Type.uint_:
-                if (a.angleWidth) return null;
+                if (a.angleWidth || !a.finite) return null;
                 if (width && a.bits && width != a.integerWidth) return null;
                 auto numeric = a.inPi ? asDouble(a) : 0;
                 if (!isFinite(numeric)) return null;
@@ -929,8 +932,8 @@ private class Frontend {
         return max(a.floatWidth, b.floatWidth) == 32 && !a.inPi && !b.inPi ?
             complexBinary!float(operation, a, b) : complexBinary!double(operation, a, b);
     if (a.angleWidth || b.angleWidth) return angleBinary(span, operation, a, b);
-    if (isFinite(a.floating) || isFinite(b.floating))
-        return floatingBinary(span, operation, a, b);
+    if (a.floatWidth || b.floatWidth)
+        return floatingBinary(operation, a, b);
     auto sameUnit = a.inPi == b.inPi || a.value.isZero() || b.value.isZero();
     auto pi = (a.inPi && !a.value.isZero()) || (b.inPi && !b.value.isZero());
     auto fractional = a.fractional || b.fractional;
@@ -945,24 +948,30 @@ private class Frontend {
     }
     bool test;
     switch (operation) {
-        case "+": return sameUnit ? new Number(a.value + b.value, pi, fractional) : floatingBinary(span, operation, a, b);
-        case "-": return sameUnit ? new Number(a.value - b.value, pi, fractional) : floatingBinary(span, operation, a, b);
-        case "*": return (a.inPi && b.inPi) ? floatingBinary(span, operation, a, b) :
+        case "+": return sameUnit ? new Number(a.value + b.value, pi, fractional) : floatingBinary(operation, a, b);
+        case "-": return sameUnit ? new Number(a.value - b.value, pi, fractional) : floatingBinary(operation, a, b);
+        case "*": return (a.inPi && b.inPi) ? floatingBinary(operation, a, b) :
                           new Number(a.value * b.value, pi, fractional);
         case "/":
-            if (b.value.isZero()) throw new Diagnostic(span, "division by zero");
-            if (b.inPi) return a.inPi ? new Number(a.value / b.value, false, true) : floatingBinary(span, operation, a, b);
+            if (b.value.isZero()) {
+                if (fractional) return floatingBinary(operation, a, b);
+                throw new Diagnostic(span, "division by zero");
+            }
+            if (b.inPi) return a.inPi ? new Number(a.value / b.value, false, true) : floatingBinary(operation, a, b);
             if (!fractional)
                 return new Number(Rational(a.value.numerator / b.value.numerator, BigInt(1)));
             return new Number(a.value / b.value, pi, true);
         case "%":
-            if (b.value.isZero()) throw new Diagnostic(span, "division by zero");
-            if (!sameUnit) return floatingBinary(span, operation, a, b);
+            if (b.value.isZero()) {
+                if (fractional) return floatingBinary(operation, a, b);
+                throw new Diagnostic(span, "division by zero");
+            }
+            if (!sameUnit) return floatingBinary(operation, a, b);
             auto quotient = a.value / b.value;
             auto truncated = Rational(quotient.numerator / quotient.denominator, BigInt(1));
             return new Number(a.value - b.value * truncated, pi, fractional);
         case "**":
-            if (pi || fractional || b.value.numerator < 0) return floatingBinary(span, operation, a, b);
+            if (pi || fractional || b.value.numerator < 0) return floatingBinary(operation, a, b);
             return new Number(Rational(integerPower(a.value.numerator, b.value.numerator), BigInt(1)));
         case "==": if (!sameUnit) return null; test = a.value == b.value; break;
         case "!=": if (!sameUnit) return null; test = a.value != b.value; break;
@@ -977,37 +986,36 @@ private class Frontend {
     }
 
     static double asDouble(Number* value) {
-        if (isFinite(value.floating)) return value.floating;
+        if (value.floatWidth) return value.floating;
         auto fraction = cast(real) value.value.numerator / cast(real) value.value.denominator;
         return cast(double)(value.inPi ? fraction * PI : fraction);
     }
 
     static Number* floatingNumber(double value, size_t width = 64) {
-        if (!isFinite(value)) return null;
         if (width == 32) value = cast(float)value;
-        if (!isFinite(value)) return null;
-        return new Number(doubleRational(value), false, true, false, 0, value, false, TimingUnit.none,
+        auto exact = isFinite(value) ? doubleRational(value) : Rational(0);
+        return new Number(exact, false, true, false, 0, value, false, TimingUnit.none,
                           width == 32 ? 32 : 64);
     }
 
     static Number* asFloat(Number* value, size_t width) {
-        if (value is null || value.timing || width && width != 32 && width != 64) return null;
+        if (value is null || value.timing || value.initializedBits !is null || width && width != 32 && width != 64)
+            return null;
         if (value.inPi && width != 32) return new Number(value.value, true, true);
         return floatingNumber(asDouble(value), width);
     }
 
     static Number* complexNumber(double re, double im, size_t width) {
         if (width == 32) im = cast(float)im;
-        if (!isFinite(im)) return null;
         auto number = floatingNumber(re, width);
-        if (number is null) return null;
         number.imaginary = im;
         number.complexValue = true;
         return number;
     }
 
     static Number* asComplex(Number* value, size_t width) {
-        if (value is null || value.timing || width && width != 32 && width != 64) return null;
+        if (value is null || value.timing || value.initializedBits !is null || width && width != 32 && width != 64)
+            return null;
         return complexNumber(asDouble(value), value.imaginary, width ? width : 64);
     }
 
@@ -1058,7 +1066,8 @@ private class Frontend {
     }
 
     static Number* asAngle(Number* value, size_t width) {
-        if (value is null || value.timing || value.complexValue) return null;
+        if (value is null || value.timing || value.complexValue || !value.finite || value.initializedBits !is null)
+            return null;
         if (!width) return asFloat(value, 0);
         if (width > 4096) return null;
         if (value.angleWidth == width) return value;
@@ -1117,7 +1126,7 @@ private class Frontend {
         }
     }
 
-    static Number* floatingBinary(Span span, string operation, Number* a, Number* b) {
+    static Number* floatingBinary(string operation, Number* a, Number* b) {
         auto x = asDouble(a), y = asDouble(b);
         auto width = a.inPi || b.inPi ? 64 : max(a.floatWidth, b.floatWidth);
         bool test;
@@ -1125,9 +1134,8 @@ private class Frontend {
             case "+": return floatingNumber(x + y, width);
             case "-": return floatingNumber(x - y, width);
             case "*": return floatingNumber(x * y, width);
-            case "/", "%":
-                if (y == 0) throw new Diagnostic(span, "division by zero");
-                return floatingNumber(operation == "/" ? x / y : x % y, width);
+            case "/": return floatingNumber(x / y, width);
+            case "%": return floatingNumber(x % y, width);
             case "**": return floatingNumber(x ^^ y, width);
             case "==": test = x == y; break;
             case "!=": test = x != y; break;
@@ -1149,7 +1157,7 @@ private class Frontend {
     }
 
     static Number* timingBinary(Span span, string operation, Number* a, Number* b) {
-        if (a.inPi || b.inPi) return null;
+        if (a.inPi || b.inPi || !a.finite || !b.finite) return null;
         auto same = a.timing && a.timing == b.timing;
         switch (operation) {
             case "+": return same ? duration(a.value + b.value, a.timing) : null;
@@ -1242,8 +1250,6 @@ private class Frontend {
                 if (expression.castType != Type.float_) return double.nan;
                 auto numerical = numericValue(expression.left, shot);
                 return castWidths.get(expression, 64) == 32 ? cast(float) numerical : numerical;
-            case ExprKind.call:
-                return mathematical(expression, shot);
             case ExprKind.binary:
                 auto a = numericValue(expression.left, shot);
                 auto b = numericValue(expression.right, shot);
@@ -1270,24 +1276,28 @@ private class Frontend {
         }
     }
 
-    double mathematical(Expr expression, Shot shot) {
+    Number* mathematical(Expr expression, Shot shot) {
         import std.math : acos, asin, atan, ceil, cos, exp, floor, log, sin, sqrt, tan;
-        if (expression.arguments.length != 1) return double.nan;
-        auto x = numericValue(expression.arguments[0], shot);
+        if (expression.arguments.length != 1) return null;
+        auto argument = known(expression.arguments[0], shot);
+        if (argument is null || argument.timing || argument.complexValue) return null;
+        auto x = asDouble(argument);
+        double result;
         switch (expression.text) {
-            case "arccos": return acos(x);
-            case "arcsin": return asin(x);
-            case "arctan": return atan(x);
-            case "ceiling": return ceil(x);
-            case "cos": return cos(x);
-            case "exp": return exp(x);
-            case "floor": return floor(x);
-            case "log": return log(x);
-            case "sin": return sin(x);
-            case "sqrt": return sqrt(x);
-            case "tan": return tan(x);
-            default: return double.nan;
+            case "arccos": result = acos(x); break;
+            case "arcsin": result = asin(x); break;
+            case "arctan": result = atan(x); break;
+            case "ceiling": result = ceil(x); break;
+            case "cos": result = cos(x); break;
+            case "exp": result = exp(x); break;
+            case "floor": result = floor(x); break;
+            case "log": result = log(x); break;
+            case "sin": result = sin(x); break;
+            case "sqrt": result = sqrt(x); break;
+            case "tan": result = tan(x); break;
+            default: return null;
         }
+        return floatingNumber(result);
     }
 
     long integer(Expr expression, string message) {
@@ -1941,6 +1951,12 @@ private class Frontend {
     }
 
     static bool sameClassicalValue(Number* a, Number* b) {
+        if (!a.finite || !b.finite) {
+            auto first = asDouble(a), second = asDouble(b);
+            return first == second || isNaN(first) && isNaN(second);
+        }
+        if ((a.floatWidth || b.floatWidth) && a.zero && b.zero && signbit(asDouble(a)) != signbit(asDouble(b)))
+            return false;
         return a.inPi == b.inPi && a.value == b.value;
     }
 
@@ -2861,8 +2877,8 @@ private class Frontend {
                 // A numeric constant that cannot be represented here can still
                 // be carried through the preserved classical source.
                 if (stmt.type == Type.float_) {
-                    binding.value = binding.value is null ? floatingNumber(binding.numeric, binding.valueWidth) :
-                                                          asFloat(binding.value, binding.valueWidth);
+                    if (binding.value !is null) binding.value = asFloat(binding.value, binding.valueWidth);
+                    else if (isFinite(binding.numeric)) binding.value = floatingNumber(binding.numeric, binding.valueWidth);
                 } else if (stmt.type == Type.angle) {
                     binding.value = asAngle(binding.value, binding.valueWidth);
                 } else if (stmt.type == Type.complex_) {
@@ -3391,6 +3407,8 @@ private class Frontend {
             Number*[BigInt] seen;
             foreach (i; 0 .. domain.length) {
                 auto number = gateNumber(domain, i, stmt.span);
+                if (!number.finite)
+                    throw new SynthesisError(stmt.span, "gate specialization needs finite classical selector values");
                 auto value = gateValue(binding, number);
                 if (auto prior = value in seen) {
                     if (!sameClassicalValue(*prior, number))
@@ -3500,6 +3518,7 @@ private class Frontend {
             auto value = known(arg, shot);
             if (value !is null && value.timing) throw new SynthesisError(arg.span, "gate angle cannot be a duration");
             if (value !is null && value.complexValue) throw new SynthesisError(arg.span, "gate angle needs a real value");
+            if (value !is null && !value.finite) throw new SynthesisError(arg.span, "gate angle needs a finite value");
             if (value !is null && (value.inPi || value.value.isZero())) {
                 angles ~= Angle(value.value);
             } else {
@@ -4812,7 +4831,7 @@ private class Frontend {
     static Number* stored(Binding destination, Number* value) {
         if (value is null || value.timing || value.initializedBits !is null) throw new AnalysisUnavailable();
         if (destination.type == Type.bool_) return new Number(Rational(!value.zero));
-        if (value.inPi || value.complexValue || !value.value.isInteger())
+        if (value.inPi || value.complexValue || !value.finite || !value.value.isInteger())
             throw new AnalysisUnavailable();
         auto raw = value.value.numerator;
         switch (destination.type) {
@@ -4896,7 +4915,7 @@ private class Frontend {
             shot.clock.copyBits(guardBits(stmt.value, shot), destinations);
         }
         if (stmt.target.index !is null) {
-            if (target.type != Type.bit || value is null || value.value.numerator < 0 ||
+            if (target.type != Type.bit || value is null || !value.finite || value.value.numerator < 0 ||
                     value.value.numerator > 1 || value.inPi || !value.value.isInteger())
                 throw new AnalysisUnavailable();
             writeBit(target, offsetOf(stmt.target, target, shot), value.value.numerator == 1, shot);
@@ -4914,7 +4933,7 @@ private class Frontend {
             value = previous is null || value is null ? null :
                 binary(stmt.span, stmt.name[0 .. $-1], previous, value);
         }
-        if (offsets.length > 4096 || value is null || value.inPi || value.timing ||
+        if (offsets.length > 4096 || value is null || value.inPi || value.timing || !value.finite ||
             !value.value.isInteger() || value.value.numerator < 0 ||
             value.value.numerator >= (BigInt(1) << offsets.length) ||
             value.bits && value.integerWidth != offsets.length) throw new AnalysisUnavailable();
@@ -4955,7 +4974,7 @@ private class Frontend {
     }
 
     static BigInt writeSelectedBits(BigInt raw, Number* value, size_t[] offsets, BigInt* mask = null) {
-        if (offsets.length > 4096 || value is null || value.inPi || value.timing || value.complexValue ||
+        if (offsets.length > 4096 || value is null || value.inPi || value.timing || value.complexValue || !value.finite ||
             !value.value.isInteger() || value.value.numerator < 0 ||
             value.value.numerator >= (BigInt(1) << offsets.length) || value.bits && value.integerWidth != offsets.length)
             throw new AnalysisUnavailable();
@@ -5050,7 +5069,7 @@ private class Frontend {
 
     static Number* elementWithBit(Binding binding, Number* old, size_t index, Number* bit) {
         if (old is null && (binding.type != Type.bit || !binding.dimensions.length) ||
-            bit is null || bit.inPi || bit.timing || !bit.value.isInteger() ||
+            bit is null || bit.inPi || bit.timing || !bit.finite || !bit.value.isInteger() ||
             (bit.value.numerator != 0 && bit.value.numerator != 1))
             throw new AnalysisUnavailable();
         auto original = old is null ? BigInt(0) : old.angleWidth ? angleBits(old) : old.value.numerator;
@@ -5263,13 +5282,20 @@ private class Frontend {
             return JSONValue(["unit": JSONValue(value.timing == TimingUnit.ns ? "ns" : "dt"),
                               "value": fraction(Quadratic(1) * value.value)]);
         if (binding.type == Type.bool_) return JSONValue(!value.zero);
-        if (binding.type == Type.float_ || binding.type == Type.angle) return JSONValue(asDouble(value));
-        if (binding.type == Type.complex_) return JSONValue(["re": JSONValue(value.floating), "im": JSONValue(value.imaginary)]);
+        if (binding.type == Type.float_ || binding.type == Type.angle) return realOutput(asDouble(value));
+        if (binding.type == Type.complex_)
+            return JSONValue(["re": realOutput(value.floating), "im": realOutput(value.imaginary)]);
         auto raw = value.value.numerator;
         if (binding.type == Type.bit && value.bits) return JSONValue(bitString(raw, value.integerWidth));
         enum maxJsonInteger = 9007199254740991L;
         return raw < -maxJsonInteger || raw > maxJsonInteger ? JSONValue(format!"%s"(raw))
                                                             : JSONValue(raw.toLong());
+    }
+
+    static JSONValue realOutput(double value) {
+        if (isFinite(value)) return JSONValue(value);
+        if (isNaN(value)) return JSONValue("NaN");
+        return JSONValue(value < 0 ? "-Infinity" : "Infinity");
     }
 
     string draw() {

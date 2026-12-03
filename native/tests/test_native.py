@@ -424,6 +424,29 @@ p(pow(2,1)*pi/4) q;
         result = json.loads(cli(broadcast, '--run', '--json').stdout)
         self.assertEqual(result['statevector'][0]['basis'], '11111111')
 
+    def test_ieee_special_values_remain_distinct_from_unresolved_expressions(self):
+        source = HEADER + """qubit q; x q;
+float[32] big = 3.0e38;
+float negative_zero = -0.0;
+output float positive_inf; output float negative_inf; output float nan_value;
+output bool result;
+big *= 2.0;
+positive_inf = big;
+negative_inf = 1.0 / negative_zero;
+nan_value = sqrt(-1.0);
+result = nan_value != nan_value && positive_inf > 1.0 && negative_inf < 0.0;
+if (result) { t q; }
+"""
+        report = json.loads(cli(source, '--run', '--cost', '--json').stdout)
+        self.assertEqual(report['run']['outputs'], {
+            'positive_inf': 'Infinity', 'negative_inf': '-Infinity', 'nan_value': 'NaN', 'result': True,
+        })
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
+        bad = cli(HEADER + 'qubit q; rx(1.0/0.0) q;', '--clifford-t', '--dump', check=False)
+        self.assertIn('finite value', bad.stderr)
+        integer = cli(HEADER + 'int invalid = 1/0;', '--run', check=False)
+        self.assertIn('division by zero', integer.stderr)
+
     def test_floating_point_feedback_respects_storage_precision_and_expected_cost(self):
         source = HEADER + """qubit[2] q; bit b;
 float[32] small = 16777216.0;
