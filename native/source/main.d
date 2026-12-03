@@ -12,7 +12,7 @@ import std.array : appender, join;
 import std.process : environment;
 import std.file : readText;
 import std.conv : to;
-import std.string : indexOf;
+import std.string : indexOf, strip;
 import std.format : format;
 import std.json : JSONType, JSONValue;
 import std.math : isFinite;
@@ -59,7 +59,18 @@ int main(string[] args) {
                     case "--clifford-t-ext":
                         if (options.cliffordT || options.hardware.flag.length) throw new Exception("at most one target may be specified");
                         options.cliffordT = true;
-                        if (flag == "--clifford-t-ext") options.basis = parseBasis(split < 0 ? "all" : value());
+                        if (flag == "--clifford-t-ext") {
+                            auto choices = "all";
+                            if (split >= 0) choices = value();
+                            else if (i + 1 < args.length) {
+                                auto following = args[i + 1].strip();
+                                if (following.length >= 2 && following[0] == '[' && following[$-1] == ']') {
+                                    choices = following;
+                                    ++i;
+                                }
+                            }
+                            options.basis = parseBasis(choices);
+                        }
                         break;
                     case "--cx-u", "--tk2", "--cx-sx", "--cz-sx", "--ecr-sx", "--iswap-rx", "--rzz-rx",
                          "--rxx-rx", "--cx-rx", "--cz-rx", "--ibm-eagle", "--ibm-heron",
@@ -184,7 +195,6 @@ private string interval(Bound bounds) {
 }
 
 private void printCosts(ref Result result) {
-    import std.math : abs;
     struct Row { string name, value; }
     Row[] rows = [Row("width", format!"%s"(result.width)), Row("clbits", format!"%s"(result.clbits))];
     bool shown;
@@ -194,8 +204,14 @@ private void printCosts(ref Result result) {
         shown = true;
         return Row("E[" ~ name ~ "]", mixed(*mean) ~ "  [" ~ interval(bounds) ~ "]");
     }
+    auto gateSummary = "gates" in result.staticDetails;
+    if (gateSummary !is null) {
+        auto view = (*gateSummary)["display_count"].str;
+        auto breakdown = (*gateSummary)["breakdown"].str;
+        rows ~= Row("gates", breakdown.length ? view ~ "  (" ~ breakdown ~ ")" : view);
+    }
     foreach (name; Result.metrics)
-        if (name != "delays" || name in result.counts)
+        if ((name != "gate-count" || gateSummary is null) && (name != "delays" || name in result.counts))
             rows ~= metric(name, result.counts.get(name, Bound.init), name in result.expectations);
     if (auto value = "mcm-count" in result.counts) rows ~= metric("mcm-count", *value, null);
     foreach (name; ["depth", "t-depth", "2q-depth", "mcm-depth"])
@@ -208,26 +224,64 @@ private void printCosts(ref Result result) {
         rows ~= Row(name, format!"%s"(value.uinteger));
     }
     if (auto rotations = "rotations" in result.staticDetails) {
-        rows ~= Row("rot-count", format!"%s"((*rotations)["count"].uinteger));
-        rows ~= Row("rot-depth", format!"%s"((*rotations)["depth"].uinteger));
+        auto display = rotationCount(*rotations);
+        rows ~= Row("rot-count", display);
+        auto depth = format!"%s"((*rotations)["depth"].uinteger);
+        auto tDepth = (*rotations)["t-depth"];
+        if (!tDepth.isNull && tDepth.uinteger) depth ~= format!"  (T-depth: %s)"(tDepth.uinteger);
+        rows ~= Row("rot-depth", depth);
     }
-    string[] names;
-    foreach (name; result.counts.keys)
-        if (name.length > 5 && name[0 .. 5] == "gate:") names ~= name[5 .. $];
-    names.sort();
-    string[] gates;
-    foreach (name; names) {
-        auto bounds = result.counts["gate:" ~ name];
-        JSONValue* mean;
-        if (auto values = "gate-counts" in result.expectations) mean = name in *values;
-        auto item = metric(name, bounds, mean);
-        gates ~= item.name ~ "=" ~ item.value;
+    if (gateSummary is null) {
+        string[] names;
+        foreach (name; result.counts.keys)
+            if (name.length > 5 && name[0 .. 5] == "gate:") names ~= name[5 .. $];
+        names.sort();
+        string[] gates;
+        foreach (name; names) {
+            auto bounds = result.counts["gate:" ~ name];
+            JSONValue* mean;
+            if (auto values = "gate-counts" in result.expectations) mean = name in *values;
+            auto item = metric(name, bounds, mean);
+            gates ~= item.name ~ "=" ~ item.value;
+        }
+        if (gates.length) rows ~= Row("gate-counts", gates.join(", "));
     }
-    if (gates.length) rows ~= Row("gate-counts", gates.join(", "));
     size_t left;
     foreach (row; rows) left = max(left, row.name.length);
     foreach (row; rows) writeln(format!"%*s: %s"(cast(int) left, row.name, row.value));
     if (shown) writeln("Expectations start with all qubits in |0⟩.");
+}
+
+private string rotationCount(JSONValue rotations) {
+    auto counts = rotations["breakdown"];
+    ulong read(string key) {
+        auto entry = key in counts;
+        return entry is null ? 0 : entry.uinteger;
+    }
+    auto total = rotations["count"].uinteger;
+    auto clifford = read("0"), approximate = read("approx");
+    auto nonClifford = total - clifford;
+    auto display = clifford ? format!"%s[+%s]"(nonClifford, clifford) : format!"%s"(total);
+    if (nonClifford == approximate) return display;
+
+    ulong[] weights;
+    foreach (key; counts.object.keys)
+        if (key != "0" && key != "approx") weights ~= to!ulong(key);
+    weights.sort();
+    string[] labels;
+    foreach (weight; weights) {
+        auto digits = format!"%s"(weight);
+        string label = "T";
+        if (weight > 1) {
+            enum superscripts = "⁰¹²³⁴⁵⁶⁷⁸⁹"d;
+            foreach (digit; digits) label ~= to!string(superscripts[digit - '0']);
+        }
+        labels ~= format!"%s=%s"(label, read(digits));
+    }
+    if (approximate) labels ~= format!"approx=%s"(approximate);
+    auto breakdown = labels.join(", ");
+    if (clifford) breakdown ~= format!"; clifford=%s"(clifford);
+    return display ~ "  (" ~ breakdown ~ ")";
 }
 
 private string mixed(JSONValue mean) {

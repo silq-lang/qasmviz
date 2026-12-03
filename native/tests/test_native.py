@@ -1072,6 +1072,8 @@ n=int(b)+1; if(n==2){t q[1];}"""
         self.assertEqual(report['sx-count'], 1)
         self.assertEqual(report['cx-depth'], 1)
         self.assertEqual(report['depth'], 2)
+        summary = cli(source, '--cx-sx', '--opt=0', '--cost').stdout
+        self.assertIn('gates: 2[+1]  (cx=1, sx=1; barrier=1; rz=1)', summary)
         eagle = json.loads(cli(HEADER + 'qubit[2] q; x q[0]; sx q[1]; x q[1];',
                               '--ibm-eagle', '--opt=0', '--json').stdout)
         self.assertEqual(eagle['sx-count'], 5)
@@ -1082,6 +1084,12 @@ n=int(b)+1; if(n==2){t q[1];}"""
         report = json.loads(cli(source, '--json').stdout)
         self.assertEqual(report['rotations'], {'count': 3, 'depth': 2,
                          'breakdown': {'0': 1, '1': 1, 'approx': 1}, 't-count': 1, 't-depth': None})
+        self.assertIn('rot-count: 2[+1]  (T=1, approx=1; clifford=1)', cli(source, '--cost').stdout)
+
+    def test_clifford_generator_list_can_be_a_separate_argument(self):
+        source = HEADER + 'qubit[2] q; cx q[0],q[1];'
+        separate = cli(source, '--clifford-t-ext', '[h,s,cz]', '--dump').stdout
+        self.assertEqual(separate, cli(source, '--clifford-t-ext=[h,s,cz]', '--dump').stdout)
 
     def test_retry_has_a_finite_mean_and_preserves_the_success_state(self):
         source = HEADER + """qubit q; bit ready=false; bit seen;
