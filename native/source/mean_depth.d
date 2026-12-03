@@ -21,13 +21,15 @@ private struct Conditional {
     long leftOffset, rightOffset;
 }
 
-/// A scheduling max has a mean when one input dominates on every shot.
+/// A scheduling max is tractable when one input dominates, or their ordering
+/// depends on a single readout.
 /// A conditional adds a weighted bit to the mean only when its arms share
 /// a common scheduling expression. No independence assumptions are used.
 private final class DepthExpressions {
     private Increment[size_t] byID;
     private size_t[Increment] increments;
     private size_t[Conditional] conditions;
+    private Rational*[size_t] probabilities;
     private size_t next = 1;
     Depth zero;
 
@@ -41,8 +43,9 @@ private final class DepthExpressions {
         return source;
     }
 
-    private bool dominates(Depth a, Depth b) {
-        if (a.low >= b.high) return true;
+    private bool maximum(Depth a, Depth b, out Depth result) {
+        if (a.low >= b.high) { result = a; return true; }
+        if (b.low >= a.high) { result = b; return true; }
         long[8] deltas;
         size_t[8] samples;
         size_t terms;
@@ -63,9 +66,31 @@ private final class DepthExpressions {
                 deltas[index] -= step.weight;
             }
         }
+        if (x != y) return false;
         auto gap = a.offset - b.offset;
-        foreach (change; deltas[0 .. terms]) gap += min(0, change);
-        return x == y && gap >= 0;
+        auto low = gap, high = gap;
+        size_t difference = size_t.max;
+        bool oneSample = true;
+        foreach (i, change; deltas[0 .. terms]) {
+            low += min(0, change);
+            high += max(0, change);
+            if (change) {
+                oneSample &= difference == size_t.max;
+                difference = i;
+            }
+        }
+        if (low >= 0) { result = a; return true; }
+        if (high <= 0) { result = b; return true; }
+        if (!oneSample || difference == size_t.max) return false;
+
+        // max(a,b) is a plus a correction that depends only on this sample.
+        auto sample = samples[difference];
+        auto absent = add(a, max(0L, -gap));
+        auto present = add(a, max(0L, -(gap + deltas[difference])));
+        result = choose(sample, probabilities.get(sample, null), absent, present);
+        result.low = max(result.low, max(a.low, b.low));
+        result.high = min(result.high, max(a.high, b.high));
+        return true;
     }
 
     Depth latest(Depth[] candidates) {
@@ -74,21 +99,26 @@ private final class DepthExpressions {
         foreach (other; candidates[1 .. $])
             if (other.high > highest.high || other.high == highest.high && other.low > highest.low) highest = other;
 
-        auto lower = highest.low;
+        auto lower = highest.low, upper = highest.high;
         bool proof = true;
         foreach (other; candidates) {
             lower = max(lower, other.low);
-            proof = proof && dominates(highest, other);
+            if (proof) {
+                Depth merged;
+                proof = maximum(highest, other, merged);
+                if (proof) highest = merged;
+            }
         }
         if (proof) return highest;
         // This maximum is a new, unresolved joint expression.
-        return Depth(lower, highest.high, 0, next++, null);
+        return Depth(lower, upper, 0, next++, null);
     }
 
     Depth choose(size_t sample, Rational* probability, Depth absent, Depth present) {
         if (probability !is null) {
             if (probability.isZero()) return absent;
             if (*probability == Rational(1)) return present;
+            probabilities[sample] = probability;
         }
         auto lo = min(absent.low, present.low), hi = max(absent.high, present.high);
         if (absent.expression == present.expression) {

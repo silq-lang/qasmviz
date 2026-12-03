@@ -1147,6 +1147,16 @@ if(b){t q[2];} if(c){t q[3];}"""
         self.assertNotIn('expected-depths', result)
         self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
 
+    def test_competing_paths_can_share_a_single_measurement_version(self):
+        source = HEADER + """qubit[31] q; bit b; bool opposite;
+h q[0]; b = measure q[0]; opposite = !bool(b);
+if (b) { t q[1]; t q[1]; }
+if (opposite) { t q[2]; }
+"""
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 3, 'denominator': 2})
+        self.assertEqual(report['expected-depths']['depth'], {'numerator': 7, 'denominator': 2})
+
     def test_draw_and_fold_show_the_selected_circuit(self):
         source = HEADER + 'qubit[2] q; bit m; x q[0]; m=measure q[0]; if(m){cx q[0],q[1]; x q[1];}'
         output = cli(source).stdout
