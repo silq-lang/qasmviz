@@ -207,6 +207,21 @@ if (wide == 512 && precedence == -4 && mod(13, 5) == 3) {
         bad = cli(HEADER + 'qubit[0b102] q;', check=False)
         self.assertIn('invalid digit in base 2', bad.stderr)
 
+    def test_floating_point_feedback_respects_storage_precision_and_expected_cost(self):
+        source = HEADER + """qubit[2] q; bit b;
+float[32] small = 16777216.0;
+output float[64] score;
+small += 1;
+const float[64] root = sqrt(2.0);
+h q[0]; b = measure q[0]; reset q[0];
+score = 0.2 + 0.1;
+if (b) { score *= 2; }
+if (score > 0.5 && small == 16777216 && int(root) == 1 && int(pi) == 3) { t q[1]; }
+"""
+        result = json.loads(cli(source, '--clifford-t', '--run', '--cost', '--json').stdout)
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
+        self.assertAlmostEqual(result['run']['outputs']['score'], 0.6 if result['run']['clbits'] == '1' else 0.3)
+
     def test_multidimensional_arrays_keep_copies_and_measurement_paths_independent(self):
         source = HEADER + """array[int[8],2,2] data = {{1,2},{3,4}};
 array[int[8],2,2] copied;

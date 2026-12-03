@@ -95,3 +95,21 @@ BigInt integerPower(BigInt base, BigInt exponent, size_t wrapWidth = 0) {
     }
     return result;
 }
+
+/// Convert a finite IEEE double to its exact dyadic value. Keeping the
+/// rational alongside the machine value lets zero tests and integer casts use
+/// the existing evaluator without losing fractional comparisons.
+Rational doubleRational(double value) {
+    if (value == 0) return Rational(0);
+    union Encoding { double number; ulong bits; }
+    Encoding encoding;
+    encoding.number = value;
+    auto exponent = cast(int)((encoding.bits >> 52) & 0x7ff);
+    ulong mantissa = encoding.bits & ((1UL << 52) - 1);
+    if (exponent) mantissa |= 1UL << 52;
+    auto power = (exponent ? exponent : 1) - 1075;
+    auto numerator = BigInt(mantissa);
+    if (encoding.bits >> 63) numerator = -numerator;
+    return power < 0 ? Rational(numerator, BigInt(1) << -power) :
+                       Rational(numerator << power, BigInt(1));
+}
