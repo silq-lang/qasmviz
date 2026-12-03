@@ -204,10 +204,11 @@ private struct PiAngleTerm {
     Rational scale;
 }
 
-private struct DyadicAngle {
+private struct IntegerAngle {
     PiAngleTerm[] terms;
     Rational offset;
-    size_t width;
+    BigInt denominator;
+    size_t width, arithmeticWidth;
 }
 
 private struct RotationParameter {
@@ -4440,9 +4441,13 @@ private class Frontend {
         return synthesis;
     }
 
+    static size_t rotationPrecision(double epsilon) {
+        return cast(size_t)ceil(log2(16 * cast(double)PI) - log2(epsilon));
+    }
+
     void writeSelectedRotation(ref typeof(appender!string()) source, Span span, string name, string modifier,
                                Wire[] wires, int period, double epsilon, string argument, size_t fixedWidth = 0) {
-        auto precision = cast(size_t)ceil(log2(16 * cast(double)PI) - log2(epsilon));
+        auto precision = rotationPrecision(epsilon);
         if (!fixedWidth && precision > 1000)
             throw new SynthesisError(span, "--eps is too small for runtime angle reduction");
         auto width = fixedWidth ? fixedWidth : precision;
@@ -4493,17 +4498,17 @@ private class Frontend {
     }
 
     RotationParameter[] captureEulerArguments(ref typeof(appender!string()) source, Statement stmt, string name,
-                                               DyadicAngle[] dyadics) {
+                                               IntegerAngle[] angles) {
         RotationParameter[] values;
         foreach (i, argument; stmt.arguments) {
             if (auto number = known(argument)) {
                 values ~= RotationParameter(number.inPi || number.zero ? Angle(number.value) : angleFromRadians(asDouble(number)));
             } else if (auto width = fixedAngleWidth(argument)) {
                 values ~= RotationParameter(Angle.init, writeFixedSelector(source, argument, width), width, 2);
-            } else if (dyadics[i].width) {
+            } else if (angles[i].width) {
                 auto period = i == 0 && name != "u2" ? 4 : 2;
-                values ~= RotationParameter(Angle.init, writeDyadicSelector(source, dyadics[i], period),
-                                            dyadics[i].width, period);
+                values ~= RotationParameter(Angle.init, writeIntegerSelector(source, angles[i], period),
+                                            angles[i].width, period);
             } else {
                 auto variable = rotationTemporary() ~ "argument";
                 auto expression = program.source[argument.span.begin .. argument.span.end];
@@ -4551,8 +4556,8 @@ private class Frontend {
         if (stmt.modifier == "negctrl") flipControl();
     }
 
-    DyadicAngle dyadicAngle(Expr argument, int period) {
-        auto result = DyadicAngle(null, Rational(0));
+    IntegerAngle integerAngle(Expr argument, int period, double epsilon) {
+        auto result = IntegerAngle(null, Rational(0));
         bool constantReal(Number* value) {
             return value !is null && value.finite && !value.timing && !value.complexValue && !value.floatWidth;
         }
@@ -4584,37 +4589,65 @@ private class Frontend {
         }
 
         try {
-            if (!gather(argument, Rational(1)) || !result.terms.length) return DyadicAngle.init;
+            if (!gather(argument, Rational(1)) || !result.terms.length) return IntegerAngle.init;
             auto denominator = result.offset.denominator;
-            if ((denominator & (denominator - 1)) != 0) return DyadicAngle.init;
             foreach (term; result.terms) {
-                auto factor = term.scale.denominator;
-                if ((factor & (factor - 1)) != 0) return DyadicAngle.init;
-                denominator = max(denominator, factor);
+                auto a = denominator, b = term.scale.denominator;
+                while (b != 0) {
+                    auto remainder = a % b;
+                    a = b;
+                    b = remainder;
+                }
+                denominator = (denominator / a) * term.scale.denominator;
+                if (denominator.uintLength > 128) return IntegerAngle.init;
             }
-            result.width = period == 2 ? 1 : 2;
-            for (; denominator > 1; denominator >>= 1) ++result.width;
-            return result.width <= 4096 ? result : DyadicAngle.init;
+            result.denominator = denominator;
+            auto modulus = denominator * period;
+            size_t residueBits;
+            for (auto remaining = modulus - 1; remaining > 0; remaining >>= 1) ++residueBits;
+            if ((modulus & (modulus - 1)) == 0) {
+                result.width = residueBits;
+                return result.width <= 4096 ? result : IntegerAngle.init;
+            }
+            result.width = rotationPrecision(epsilon);
+            // The largest intermediates are a product of two residues and
+            // a residue scaled to the binary angle grid before division.
+            result.arithmeticWidth = max(2 * residueBits, residueBits + result.width) + 2;
+            return result.arithmeticWidth <= 4096 ? result : IntegerAngle.init;
         } catch (ArithmeticLimit) {
-            return DyadicAngle.init;
+            return IntegerAngle.init;
         }
     }
 
-    string writeDyadicSelector(ref typeof(appender!string()) source, DyadicAngle angle, int period) {
-        auto denominator = BigInt(1) << (angle.width - (period == 2 ? 1 : 2));
+    string writeIntegerSelector(ref typeof(appender!string()) source, IntegerAngle angle, int period) {
+        auto modulus = angle.denominator * period;
         auto type = format!"uint[%s]"(angle.width);
-        auto selector = rotationTemporary() ~ "bits";
-        string encoded(Rational value) {
-            auto coefficient = value.numerator * (denominator / value.denominator);
-            return format!"%s(%s)"(type, bitPattern(coefficient, angle.width));
+        auto stem = rotationTemporary();
+        auto selector = stem ~ "bits";
+        BigInt residue(Rational fraction) {
+            auto integer = fraction.numerator * (angle.denominator / fraction.denominator);
+            auto remainder = integer % modulus;
+            return remainder < 0 ? remainder + modulus : remainder;
         }
-        string[] terms = [encoded(angle.offset)];
-        foreach (term; angle.terms) {
+        string operand(PiAngleTerm term) {
             auto span = term.coefficient.span;
-            auto value = program.source[span.begin .. span.end];
-            terms ~= format!"%s(int(%s)) * %s"(type, value, encoded(term.scale));
+            return program.source[span.begin .. span.end];
         }
-        source.put(format!"%s %s = %s;\n"(type, selector, terms.join(" + ")));
+        if (!angle.arithmeticWidth) {
+            auto terms = [format!"%s(%s)"(type, residue(angle.offset))];
+            foreach (term; angle.terms)
+                terms ~= format!"%s(int(%s)) * %s(%s)"(type, operand(term), type, residue(term.scale));
+            source.put(format!"%s %s = %s;\n"(type, selector, terms.join(" + ")));
+            return selector;
+        }
+        auto accumulator = stem ~ "residue";
+        auto signedType = format!"int[%s]"(angle.arithmeticWidth);
+        source.put(format!"%s %s = %s;\n"(signedType, accumulator, residue(angle.offset)));
+        foreach (term; angle.terms)
+            source.put(format!"%s = (%s + %s(int(%s) %% %s) * %s) %% %s;\n"(
+                accumulator, accumulator, signedType, operand(term), modulus, residue(term.scale), modulus));
+        source.put(format!"%s %s = %s(((((%s + %s) %% %s) << %s) / %s));\n"(
+            type, selector, type, accumulator, modulus, modulus, angle.width, modulus));
         return selector;
     }
 
@@ -4630,16 +4663,16 @@ private class Frontend {
         auto argument = stmt.arguments[0];
         const fixed = !euler && gateScalar(argument) == GateScalar.exactAngle ? fixedAngleWidth(argument) : 0;
         auto period = fixed ? 2 : rotationPeriod(name);
-        auto dyadic = axial && !fixed ? dyadicAngle(argument, period) : DyadicAngle.init;
-        DyadicAngle[] dyadics;
-        if (!fixed && !dyadic.width) {
+        auto integer = axial && !fixed ? integerAngle(argument, period, options.epsilon) : IntegerAngle.init;
+        IntegerAngle[] angles;
+        if (!fixed && !integer.width) {
             bool selectable;
             foreach (i, value; stmt.arguments) {
                 auto scalar = gateScalar(value);
                 if (scalar == GateScalar.invalid || scalar == GateScalar.complex_) return false;
-                if (euler) dyadics ~= dyadicAngle(value, i == 0 && name != "u2" ? 4 : 2);
+                if (euler) angles ~= integerAngle(value, i == 0 && name != "u2" ? 4 : 2, options.epsilon / 4);
                 selectable |= known(value) is null && (scalar == GateScalar.floating ||
-                    euler && (fixedAngleWidth(value) || dyadics[i].width));
+                    euler && (fixedAngleWidth(value) || angles[i].width));
             }
             if (!selectable) return false;
         }
@@ -4656,9 +4689,9 @@ private class Frontend {
         } else replacement.put("{\n");
         string selector;
         RotationParameter[] values;
-        if (euler) values = captureEulerArguments(replacement, stmt, name, dyadics);
+        if (euler) values = captureEulerArguments(replacement, stmt, name, angles);
         else if (fixed) selector = writeFixedSelector(replacement, argument, fixed);
-        else if (dyadic.width) selector = writeDyadicSelector(replacement, dyadic, period);
+        else if (integer.width) selector = writeIntegerSelector(replacement, integer, period);
         else selector = program.source[argument.span.begin .. argument.span.end];
         replacement.put(operands.loop);
         foreach (lane; 0 .. operands.copies) {
@@ -4667,7 +4700,7 @@ private class Frontend {
             if (euler) writeEulerRotation(replacement, stmt, name, wires, values);
             else {
                 writeSelectedRotation(replacement, stmt.span, name, stmt.modifier, wires, period,
-                                      options.epsilon, selector, fixed ? fixed : dyadic.width);
+                                      options.epsilon, selector, fixed ? fixed : integer.width);
             }
         }
         if (operands.loop.length) replacement.put("}\n}\n");

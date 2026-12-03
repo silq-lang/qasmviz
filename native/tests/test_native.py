@@ -102,6 +102,23 @@ p(a*pi/2 + b*b*pi/4) q;
                 self.assertEqual(a['basis'], b['basis'])
                 self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), delta=2e-7)
 
+    def test_nondyadic_angle_feedback_reduces_wide_integer_terms_before_approximation(self):
+        if 'Approximate synthesis: available' not in cli('', '--help').stdout:
+            self.skipTest('GridSynth submodule build is disabled')
+        source = HEADER + """input int[128] n; qubit[2] q; h q;
+crz((n*n+1)*pi/7 + (n-1)*pi/3) q[0],q[1];
+"""
+        lowered = cli(source, '--clifford-t', '--max-loop-variants=1', '--eps=1e-5', '--dump').stdout
+        self.assertIn('% 84', lowered)
+        self.assertIn('if (__qasmviz_rotation_', lowered)
+        for n in (-2**61+27, -9, 13, 2**61+67):
+            run = ('--input=n=' + str(n), '--run', '--json')
+            raw = json.loads(cli(source, *run).stdout)['statevector']
+            actual = json.loads(cli(lowered, *run).stdout)['statevector']
+            for a, b in zip(raw, actual, strict=True):
+                self.assertEqual(a['basis'], b['basis'])
+                self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), delta=1e-5)
+
     def test_fixed_point_angle_feedback_uses_bits_when_whole_value_dispatch_is_too_large(self):
         source = HEADER + 'input angle[3] turn; qubit q; h q; p(turn) q;'
         result = json.loads(cli(source, '--clifford-t', '--max-loop-variants=1', '--dump', '--cost', '--json').stdout)
@@ -1685,8 +1702,9 @@ t q[2*int(a) + int(b)];
         self.assertEqual(cli(varying_angle, '--clifford-t', '--max-loop-variants=4', '--dump').returncode, 0)
         compact = cli(varying_angle, '--clifford-t', '--max-loop-variants=3', '--dump').stdout
         self.assertIn('if (__qasmviz_rotation_', compact)
-        nondyadic = varying_angle.replace('pi/4', 'pi/3')
-        failed = cli(nondyadic, '--clifford-t', '--max-loop-variants=3', '--dump', check=False)
+        power = source.replace('t q[2*int(a) + int(b)]',
+                               'pow(float[64](1+2*int(a)+int(b))/3) @ U(pi/3,0,0) q[2]')
+        failed = cli(power, '--clifford-t', '--max-loop-variants=3', '--dump', check=False)
         self.assertIn('--max-loop-variants', failed.stderr)
 
     def test_portable_gate_broadcasts_keep_symbolic_index_set_order(self):
