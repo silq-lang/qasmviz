@@ -689,6 +689,48 @@ t q[2*int(a) + int(b)];
         failed = cli(source, '--clifford-t', '--max-loop-variants=3', '--dump', check=False)
         self.assertIn('--max-loop-variants', failed.stderr)
 
+    def test_transpilation_tracks_small_result_sets_in_wide_classical_variables(self):
+        source = HEADER + """qubit[4] q; h q[0]; bit m = measure q[0];
+int[64] address = 1;
+if (m) { address = 2; }
+address += 1;
+int[64] turns = 3 - int(m);
+x q[address];
+p(turns*pi/4) q[address];
+"""
+        reply = json.loads(cli(source, '--clifford-t', '--dump', '--run', '--cost', '--json').stdout)
+        self.assertIn('address <= 2', reply['qasm3'])
+        self.assertIn('turns <= 2', reply['qasm3'])
+        self.assertEqual(reply['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
+        state = reply['run']['statevector'][0]
+        if reply['run']['clbits'] == '1':
+            self.assertEqual(state['basis'], '1001')
+            self.assertAlmostEqual(state['im'], 1)
+        else:
+            self.assertEqual(state['basis'], '0010')
+            self.assertAlmostEqual(state['im'], 2 ** -0.5)
+
+    def test_runtime_domain_proof_discards_stale_values_and_unknown_paths(self):
+        input_path = HEADER + """input int[64] unknown;
+qubit[4] q; bit m; m = measure q[0]; int n = 1;
+if (m) { n = unknown; }
+x q[n];
+"""
+        loop_path = HEADER + """qubit[4] q; int n = 1;
+for int k in [0:1] { x q[n]; n += 1; }
+"""
+        for source in (input_path, loop_path):
+            with self.subTest(source=source):
+                outcome = cli(source, '--clifford-t', '--dump', check=False)
+                self.assertEqual(outcome.returncode, 2)
+                self.assertIn('finite classical domain', outcome.stderr)
+        alias = HEADER + """qubit[2] q; bit m = false; let view=m;
+view = true; x q[int(m)];
+"""
+        report = json.loads(cli(alias, '--clifford-t', '--run', '--dump', '--json').stdout)
+        self.assertIn('if (m)', report['qasm3'])
+        self.assertEqual(report['run']['statevector'][0]['basis'], '01')
+
     def test_local_cliffords_and_swap_cannot_generate_cx(self):
         reply = cli(HEADER + 'qubit q; h q;', '--clifford-t-ext=[h,s,swap]', '--dump', check=False)
         self.assertEqual(reply.returncode, 2)

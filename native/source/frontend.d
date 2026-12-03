@@ -128,6 +128,7 @@ private class Binding {
     Domain domain;
     string name;
     Number* value;
+    Number*[] inferred;
     double numeric;
     Wire[] wireView;
     BitAddress[] bitView;
@@ -155,7 +156,10 @@ private struct GateDomain {
     ulong length;
     string selector;
     bool loopValues, boolean;
+    Number*[] inferred;
 }
+
+private alias ValueDomains = Number*[][Binding];
 
 private class ArrayValue {
     Number*[] elements;
@@ -229,6 +233,8 @@ private class Frontend {
     Approximation approximation;
     bool stdgates, addedGates;
     bool opaquePulses, canTerminate;
+    bool inferGateValues;
+    ValueDomains[] branchValues;
     string calibrationLanguage;
     size_t includeEnd;
     bool[string] definitionsNeeded;
@@ -265,9 +271,30 @@ private class Frontend {
     this(Program program, Options options) {
         this.program = program;
         this.options = options;
+        inferGateValues = usesClassicalGateValues(program.statements);
         if (options.cliffordT) approximation = new Approximation(options.epsilon);
         scopes.length = 1;
         if (program.source.canFind('$')) collectPhysical(program.statements);
+    }
+
+    static bool usesClassicalGateValues(Statement[] body) {
+        bool reference(Expr expression) {
+            if (expression is null) return false;
+            if (expression.kind == ExprKind.name)
+                return !["pi", "π", "tau", "τ", "euler", "ℇ"].canFind(expression.text);
+            if (reference(expression.left) || reference(expression.right)) return true;
+            foreach (argument; expression.arguments) if (reference(argument)) return true;
+            return false;
+        }
+        foreach (stmt; body) {
+            if (stmt.op == Op.gate) {
+                foreach (arg; stmt.arguments) if (reference(arg)) return true;
+                foreach (wire; stmt.wires) if (reference(wire.index)) return true;
+            }
+            if (usesClassicalGateValues(stmt.body) || usesClassicalGateValues(stmt.alternative)) return true;
+            foreach (arm; stmt.cases) if (usesClassicalGateValues(arm.body)) return true;
+        }
+        return false;
     }
 
     void collectPhysical(Statement[] statements) {
@@ -1419,6 +1446,132 @@ private class Frontend {
         return arm == stmt.cases.length ? stmt.alternative : stmt.cases[arm].body;
     }
 
+    private enum valueProofLimit = 8;
+
+    static bool trackValue(Binding binding) {
+        if (binding.immutableValue || binding.dimensions.length || binding.bitView.length) return false;
+        return integerType(binding.type) || binding.type == Type.bit || binding.type == Type.bool_ ||
+            binding.type == Type.angle && binding.valueWidth != 0;
+    }
+
+    void setInferred(Binding binding, Number*[] values) {
+        if (binding.inferred is values) return;
+        if (branchValues.length && binding !in branchValues[$-1])
+            branchValues[$-1][binding] = binding.inferred;
+        binding.inferred = values;
+    }
+
+    void forgetValues(Binding binding) {
+        if (binding is null) return;
+        setInferred(binding, null);
+        foreach (address; binding.bitView) setInferred(address.register_, null);
+    }
+
+    static BigInt gateValue(Binding binding, Number* value) {
+        return binding.type == Type.angle ? angleBits(value) : value.value.numerator;
+    }
+
+    static Number*[] joinValues(Binding binding, Number*[] left, Number*[] right) {
+        if (!left.length || !right.length) return null;
+        if (left is right) return left;
+        auto joined = left;
+        foreach (value; right) {
+            auto key = gateValue(binding, value);
+            if (joined.canFind!(item => gateValue(binding, item) == key)) continue;
+            if (joined.length == valueProofLimit) return null;
+            joined ~= value;
+        }
+        return joined;
+    }
+
+    static ValueDomains joinDomains(ValueDomains left, ValueDomains right) {
+        foreach (binding, ref values; left) values = joinValues(binding, values, right.get(binding, binding.inferred));
+        foreach (binding, values; right)
+            if (binding !in left) left[binding] = joinValues(binding, binding.inferred, values);
+        return left;
+    }
+
+    ValueDomains branch(Statement[] body, ref Bound[string] counts, out uint exits) {
+        if (!inferGateValues) {
+            exits = nested(body, counts);
+            return null;
+        }
+        // Snapshot only bindings written by this arm.
+        branchValues ~= cast(ValueDomains)null;
+        exits = nested(body, counts);
+        auto previous = branchValues[$-1];
+        branchValues.length -= 1;
+        ValueDomains transformed;
+        foreach (binding, values; previous) {
+            transformed[binding] = binding.inferred;
+            binding.inferred = values;
+        }
+        return transformed;
+    }
+
+    Binding[] loopWrites(Statement[] body) {
+        bool[Binding] written;
+        void visit(Statement[] block) {
+            foreach (stmt; block) {
+                if ((stmt.op == Op.assign || stmt.op == Op.measure) && stmt.target.name.length) {
+                    if (auto binding = lookup(stmt.target.name)) written[binding] = true;
+                } else if (stmt.op == Op.alias_) {
+                    foreach (wire; stmt.wires)
+                        if (auto binding = lookup(wire.name)) written[binding] = true;
+                }
+                visit(stmt.body);
+                visit(stmt.alternative);
+                foreach (arm; stmt.cases) visit(arm.body);
+            }
+        }
+        if (inferGateValues) visit(body);
+        return written.keys;
+    }
+
+    void inferAssignment(Statement stmt, Binding target, Binding[] inputs) {
+        if (!trackValue(target) || stmt.target.index !is null || stmt.value is null) {
+            forgetValues(target);
+            return;
+        }
+        auto compound = stmt.op == Op.assign && stmt.name != "=";
+        if (compound && !inputs.canFind(target)) inputs ~= target;
+        Number*[] values;
+        try {
+            GateDomain[] domains;
+            size_t combinations = 1;
+            foreach (input; inputs) {
+                auto domain = gateDomain(input, stmt.span);
+                if (!domain.length || domain.length > valueProofLimit / combinations) throw new AnalysisUnavailable();
+                combinations *= cast(size_t)domain.length;
+                domains ~= domain;
+            }
+            void enumerate(size_t level) {
+                if (level == domains.length) {
+                    auto number = known(stmt.value);
+                    if (number is null) throw new AnalysisUnavailable();
+                    if (compound) number = binary(stmt.span, stmt.name[0 .. $-1], target.value, number);
+                    auto stored = iteratorValue(target, number, stmt.span);
+                    if (stored is null) throw new AnalysisUnavailable();
+                    auto key = gateValue(target, stored);
+                    if (!values.canFind!(value => gateValue(target, value) == key)) values ~= stored;
+                    return;
+                }
+                auto domain = domains[level];
+                auto previous = domain.binding.value;
+                scope(exit) domain.binding.value = previous;
+                foreach (i; 0 .. domain.length) {
+                    domain.binding.value = gateNumber(domain, i, stmt.span);
+                    enumerate(level + 1);
+                }
+            }
+            enumerate(0);
+        } catch (AnalysisUnavailable) { values = null; }
+          catch (ArithmeticLimit) { values = null; }
+          catch (SynthesisError) { values = null; }
+          catch (Diagnostic) { values = null; }
+        setInferred(target, values);
+    }
+
     uint switchBounds(Statement stmt, ref Bound[string] counts) {
         result.dynamic = true;
         checkExpr(stmt.value);
@@ -1437,31 +1590,39 @@ private class Frontend {
         }
         switchLabels[stmt] = labels;
         Bound[string] selected;
+        ValueDomains inferred;
         auto selector = known(stmt.value);
         auto chosen = selector is null ? stmt.cases.length : labels.get(selector.value.numerator, stmt.cases.length);
         bool first = stmt.hasDefault;
         uint exits;
         foreach (i, arm; stmt.cases) {
             Bound[string] current;
-            auto flow = nested(arm.body, current);
+            uint flow;
+            auto values = branch(arm.body, current, flow);
             if (selector is null) {
                 selected = first ? current : join(selected, current);
+                inferred = first ? values : joinDomains(inferred, values);
                 exits |= flow;
             } else if (i == chosen) {
                 selected = current;
+                inferred = values;
                 exits = flow;
             }
             first = false;
         }
         Bound[string] fallback;
-        auto fallbackFlow = nested(stmt.alternative, fallback);
+        uint fallbackFlow;
+        auto fallbackValues = branch(stmt.alternative, fallback, fallbackFlow);
         if (selector is null) {
             selected = join(selected, fallback);
+            inferred = joinDomains(inferred, fallbackValues);
             exits |= fallbackFlow;
         } else if (chosen == stmt.cases.length) {
             selected = fallback;
+            inferred = fallbackValues;
             exits = fallbackFlow;
         }
+        foreach (binding, values; inferred) setInferred(binding, values);
         append(counts, selected);
         return exits;
     }
@@ -1506,6 +1667,8 @@ private class Frontend {
                 if (targeted || options.simulate)
                     throw new Diagnostic(stmt.span, "executing or lowering a calibration block requires a pulse backend");
                 opaquePulses = true;
+                if (inferGateValues)
+                    foreach (scope_; scopes) foreach (binding; scope_) forgetValues(binding);
                 add(counts, "t-count", 0);
                 counts["t-count"].unknownUpper = true;
                 break;
@@ -1536,7 +1699,8 @@ private class Frontend {
                     throw new Diagnostic(stmt.span, "assignment requires a mutable classical variable");
                 ++target.writes;
                 checkExpr(stmt.target.index);
-                checkExpr(stmt.value);
+                Binding[] inputs;
+                checkExpr(stmt.value, inferGateValues && trackValue(target) ? &inputs : null);
                 if (target.bitView.length && !slice(stmt.target.index))
                     validateBitTargets(stmt.target, target);
                 if (target.dimensions.length) {
@@ -1566,11 +1730,16 @@ private class Frontend {
                         staticOffset(stmt.target.index, target.valueWidth);
                     else index(stmt.target, target);
                 }
+                if (inferGateValues) inferAssignment(stmt, target, inputs);
                 result.dynamic = true;
                 break;
             case Op.measure:
                 checkMeasurement(stmt.wires[0], stmt.target, stmt.target.name.length != 0);
-                if (stmt.target.name.length) destinations[stmt] = requireBinding(stmt.target);
+                if (stmt.target.name.length) {
+                    auto target = requireBinding(stmt.target);
+                    destinations[stmt] = target;
+                    if (inferGateValues) forgetValues(target);
+                }
                 add(counts, "measurements", operandSize(stmt.wires[0], Type.qubit));
                 break;
             case Op.reset, Op.barrier:
@@ -1594,9 +1763,12 @@ private class Frontend {
                 result.dynamic = true;
                 checkExpr(stmt.value);
                 Bound[string] yes, no;
-                auto yesFlow = nested(stmt.body, yes);
-                auto noFlow = nested(stmt.alternative, no);
+                uint yesFlow, noFlow;
+                auto yesValues = branch(stmt.body, yes, yesFlow);
+                auto noValues = branch(stmt.alternative, no, noFlow);
                 auto guard = known(stmt.value);
+                auto inferred = guard is null ? joinDomains(yesValues, noValues) : (guard.value.isZero() ? noValues : yesValues);
+                foreach (binding, values; inferred) setInferred(binding, values);
                 append(counts, guard is null ? join(yes, no) : (guard.value.isZero() ? no : yes));
                 return guard is null ? yesFlow | noFlow : (guard.value.isZero() ? noFlow : yesFlow);
             case Op.switch_: return switchBounds(stmt, counts);
@@ -1730,6 +1902,10 @@ private class Frontend {
             --loopDepth;
             scopes.length -= 1;
         }
+        // A later iteration and an early exit can observe different writes.
+        auto written = loopWrites(stmt.body);
+        foreach (binding; written) forgetValues(binding);
+        scope(exit) foreach (binding; written) forgetValues(binding);
         Bound[string] body;
         uint flow;
         bool certainEntry, finite;
@@ -1802,6 +1978,12 @@ private class Frontend {
             }
             scopes[$-1][stmt.name] = iterator;
             destinations[stmt] = iterator;
+            if (inferGateValues && trackValue(iterator) && !iterator.iterator && iterator.domain.known &&
+                iterator.domain.complete && iterator.domain.length <= valueProofLimit) {
+                Number*[] values;
+                foreach (i; 0 .. iterator.domain.length) values ~= iteratorValue(iterator, iterator.domain.at(i), stmt.span);
+                setInferred(iterator, values);
+            }
             flow = block(stmt.body, body);
             finite = iterator.domain.known;
             visits = iterator.domain.length;
@@ -2003,7 +2185,10 @@ private class Frontend {
                 bitRegisters ~= binding;
             }
             if (stmt.direction == Direction.output) outputRegisters ~= binding;
-            checkExpr(stmt.value);
+            Binding[] inputs;
+            auto track = inferGateValues && trackValue(binding);
+            checkExpr(stmt.value, track ? &inputs : null);
+            if (track && stmt.value !is null) inferAssignment(stmt, binding, inputs);
             if (!stmt.constant && integerType(stmt.type)) binding.initializer = known(stmt.value);
             if (stmt.constant) {
                 if (stmt.value is null) throw new Diagnostic(stmt.span, "const declaration requires an initializer");
@@ -2327,13 +2512,8 @@ private class Frontend {
             Variant[] cases;
             bool[BigInt] seen;
             foreach (i; 0 .. domain.length) {
-                auto value = BigInt(i) - (binding.type == Type.int_ && !domain.loopValues ? domain.length / 2 : 0);
-                Number* number;
-                if (domain.loopValues) {
-                    number = iteratorValue(binding, binding.domain.at(i), stmt.span);
-                    value = number.value.numerator;
-                } else if (binding.type == Type.angle) number = fromAngleBits(value, binding.valueWidth);
-                else number = stored(binding, new Number(Rational(value, BigInt(1))));
+                auto number = gateNumber(domain, i, stmt.span);
+                auto value = gateValue(binding, number);
                 if (value in seen) continue;
                 seen[value] = true;
                 binding.value = number;
@@ -2359,16 +2539,27 @@ private class Frontend {
     static GateDomain gateDomain(Binding binding, Span span) {
         if (binding.iterator && integerType(binding.type) && binding.domain.known && binding.domain.complete)
             return GateDomain(binding, binding.domain.length, binding.name, true);
+        auto selector = binding.name;
+        if (binding.type == Type.bit && binding.array) selector = "uint(" ~ selector ~ ")";
+        if (binding.type == Type.angle) selector = format!"uint(bit[%s](%s))"(binding.valueWidth, selector);
+        if (binding.inferred.length)
+            return GateDomain(binding, binding.inferred.length, selector, false, false, binding.inferred);
         if (!binding.array && (binding.type == Type.bit || binding.type == Type.bool_))
             return GateDomain(binding, 2, binding.name, false, true);
         auto width = binding.type == Type.bit ? binding.size : binding.valueWidth;
         if (binding.dimensions.length || !width || width > 20 ||
             ![Type.int_, Type.uint_, Type.bit, Type.angle].canFind(binding.type))
             throw new SynthesisError(span, "gate needs a finite classical domain");
-        auto selector = binding.name;
-        if (binding.type == Type.bit) selector = "uint(" ~ selector ~ ")";
-        if (binding.type == Type.angle) selector = format!"uint(bit[%s](%s))"(width, selector);
         return GateDomain(binding, 1UL << width, selector);
+    }
+
+    static Number* gateNumber(GateDomain domain, ulong index, Span span) {
+        auto binding = domain.binding;
+        if (domain.inferred.length) return domain.inferred[cast(size_t)index];
+        if (domain.loopValues) return iteratorValue(binding, binding.domain.at(index), span);
+        auto value = BigInt(index) - (binding.type == Type.int_ ? domain.length / 2 : 0);
+        if (binding.type == Type.angle) return fromAngleBits(value, binding.valueWidth);
+        return stored(binding, new Number(Rational(value, BigInt(1))));
     }
 
     void validateBroadcast(Statement stmt, size_t copies) {
