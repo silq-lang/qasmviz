@@ -29,6 +29,7 @@ final class ScheduleNode {
     size_t[] keys;  // Physical classical bit addresses.
     size_t sourceBit = size_t.max;
     bool invertedCopy, constantKnown, constantBit;
+    bool[] activeReadouts;
     ScheduleNode[] yes, no;
 
     this(LayerKind kind) { this.kind = kind; }
@@ -88,20 +89,25 @@ struct Clock {
         foreach (key; keys) bits[key] = ready;
     }
 
-    void visit(ScheduleNode[] nodes, bool upper) {
+    void visit(ScheduleNode[] nodes, bool upper, bool measurementDepth = false) {
         foreach (node; nodes) {
             final switch (node.kind) {
                 case LayerKind.gates:
-                    gate(node.layers);
+                    if (measurementDepth) foreach (layer; node.layers) apply(Layer(layer.wires));
+                    else gate(node.layers);
                     break;
                 case LayerKind.fence:
                     apply(Layer(node.wires));
                     break;
                 case LayerKind.reset:
-                    foreach (wire; node.wires) apply(Layer.operation([wire], 0));
+                    foreach (wire; node.wires)
+                        apply(measurementDepth ? Layer([wire]) : Layer.operation([wire], 0));
                     break;
                 case LayerKind.measure:
-                    foreach (i, wire; node.wires) measure(wire, node.keys.length ? node.keys[i .. i+1] : []);
+                    foreach (i, wire; node.wires) {
+                        auto weight = !measurementDepth || node.activeReadouts.length && node.activeReadouts[i] ? 1 : 0;
+                        measure(wire, node.keys.length ? node.keys[i .. i+1] : [], weight);
+                    }
                     break;
                 case LayerKind.copy:
                     if (node.sourceBit != size_t.max) copyBits([node.sourceBit], node.keys);
@@ -115,8 +121,8 @@ struct Clock {
                     Clock alternative;
                     foreach (wire; node.wires) alternative.qubits[wire] = qubits[wire];
                     // The stream builder currently accepts quantum-only arms.
-                    alternative.visit(node.no, upper);
-                    visit(node.yes, upper);
+                    alternative.visit(node.no, upper, measurementDepth);
+                    visit(node.yes, upper, measurementDepth);
                     unknownT |= alternative.unknownT;
                     foreach (wire; node.wires) {
                         auto other = alternative.qubits[wire];

@@ -197,7 +197,8 @@ private void printCosts(ref Result result) {
     foreach (name; Result.metrics)
         if (name != "delays" || name in result.counts)
             rows ~= metric(name, result.counts.get(name, Bound.init), name in result.expectations);
-    foreach (name; ["depth", "t-depth", "2q-depth"])
+    if (auto value = "mcm-count" in result.counts) rows ~= metric("mcm-count", *value, null);
+    foreach (name; ["depth", "t-depth", "2q-depth", "mcm-depth"])
         if (auto depth = name in result.depthBounds) rows ~= metric(name, *depth, name in result.expectedDepths);
     auto details = result.staticDetails.keys;
     details.sort();

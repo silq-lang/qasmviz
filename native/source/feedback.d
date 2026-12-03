@@ -50,15 +50,21 @@ private Arm summarize(ScheduleNode[] nodes, ProofBudget budget) {
     return result;
 }
 
-FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ProofBudget budget) {
+struct ReadoutTrace {
+    private BitValue[ScheduleNode] guards;
+    private bool[Readout] observed;
+    private size_t lastMeasurement;
+    private bool supported = true;
+    size_t activeCount;
+}
+
+ReadoutTrace traceReadouts(ScheduleNode[] nodes, ProofBudget budget) {
     BitValue[size_t] values;
-    BitValue[ScheduleNode] guards;
-    bool[Readout] observed;
-    size_t lastMeasurement;
+    ReadoutTrace trace;
     foreach (i, node; nodes) {
         budget.spend(1);
         if (node.kind == LayerKind.measure) {
-            lastMeasurement = i;
+            trace.lastMeasurement = i;
             foreach (index, key; node.keys) values[key] = BitValue(Readout(node, index));
         } else if (node.kind == LayerKind.copy) {
             auto value = values.get(node.sourceBit, BitValue.init);
@@ -67,14 +73,30 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ProofBudget budget) {
             value.inverted ^= node.invertedCopy;
             foreach (key; node.keys) values[key] = value;
         } else if (node.kind == LayerKind.choice) {
-            if (node.keys.length != 1 || node.complexGuard) throw new AnalysisUnavailable();
-            auto value = values.get(node.keys[0], BitValue.init);
-            if (value.source.measurement is null && !value.constantKnown) throw new AnalysisUnavailable();
-            if (value.source.measurement !is null) observed[value.source] = true;
-            guards[node] = value;
+            trace.supported &= node.keys.length == 1 && !node.complexGuard;
+            foreach (key; node.keys) {
+                auto value = values.get(key, BitValue.init);
+                trace.supported &= value.source.measurement !is null || value.constantKnown;
+                auto measurement = value.source.measurement;
+                if (measurement !is null) {
+                    trace.observed[value.source] = true;
+                    if (node.wires.length) {
+                        if (!measurement.activeReadouts.length) measurement.activeReadouts.length = measurement.wires.length;
+                        if (!measurement.activeReadouts[value.source.index]) {
+                            measurement.activeReadouts[value.source.index] = true;
+                            ++trace.activeCount;
+                        }
+                    }
+                }
+                if (node.keys.length == 1) trace.guards[node] = value;
+            }
         }
     }
+    return trace;
+}
 
+FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBudget budget) {
+    if (!trace.supported) throw new AnalysisUnavailable();
     FeedbackResult result;
     auto facts = new BasisFacts(budget);
 
@@ -104,7 +126,7 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ProofBudget budget) {
             Rational*[] samples;
             foreach (j, _; node.keys) {
                 Rational* p;
-                if (Readout(node, j) in observed)
+                if (Readout(node, j) in trace.observed)
                     p = facts.probability(node.wires[j]);
                 samples ~= p;
             }
@@ -112,7 +134,7 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ProofBudget budget) {
             facts.boundary();
             add("measurements", new Rational(cast(long) node.wires.length));
         } else if (node.kind == LayerKind.choice) {
-            auto value = guards[node];
+            auto value = trace.guards[node];
             Rational* p = value.constantKnown ? new Rational(value.constantBit ? 1 : 0)
                 : result.marginals[value.source.measurement][value.source.index];
             auto positive = node.positiveGuard != value.inverted;
@@ -126,7 +148,7 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ProofBudget budget) {
             // Diagonal feedback and unobserved Z readouts preserve every
             // basis-support fact, regardless of outcome correlations. A
             // non-diagonal correction could affect subsequent probabilities.
-            if (i < lastMeasurement && (!a.diagonalOnly || !b.diagonalOnly))
+            if (i < trace.lastMeasurement && (!a.diagonalOnly || !b.diagonalOnly))
                 throw new AnalysisUnavailable();
             bool[string] names;
             foreach (name; a.counts.keys) names[name] = true;

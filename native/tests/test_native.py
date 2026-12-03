@@ -708,6 +708,19 @@ if (raw == true) { t q[1]; }"""
         self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
         self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 1})
 
+    def test_mcm_depth_tracks_active_results_across_classical_copies(self):
+        source = HEADER + """qubit[70] q; bit raw; bit saved; bit next; bit terminal;
+h q[0]; raw = measure q[0]; saved = raw;
+raw = measure q[2];
+if (saved) { x q[1]; }
+next = measure q[1];
+if (next) { t q[3]; }
+terminal = measure q[3];"""
+        result = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(result['measurements'], {'lower': 4, 'upper': 4})
+        self.assertEqual(result['mcm-count'], {'lower': 2, 'upper': 2})
+        self.assertEqual(result['mcm-depth'], 2)
+
     def test_streamed_depth_uses_readout_versions_and_avoids_competing_maxima(self):
         header = HEADER + 'qubit[31] q; bit b; '
         repeated = header + (

@@ -2,7 +2,7 @@ module frontend;
 
 import approximation : Approximation;
 import basis_facts : diagonal;
-import feedback : FeedbackResult, analyzeFeedback;
+import feedback : FeedbackResult, analyzeFeedback, traceReadouts;
 import basis : CliffordBasis, cliffordDefinitions, cliffordNames, nonstandardCliffords;
 import classical : bitPattern, decimalLiteral, digits, doubleRational, integerLiteral, integerPower, popcount, signedPattern;
 import drawing : Drawing, DrawingUnavailable;
@@ -55,8 +55,9 @@ struct Result {
             result["width"] = JSONValue(width);
             result["clbits"] = JSONValue(clbits);
             JSONValue[string] depths;
-            foreach (metric; ["depth", "t-depth", "2q-depth"]) {
+            foreach (metric; ["depth", "t-depth", "2q-depth", "mcm-depth"]) {
                 auto interval = metric in depthBounds;
+                if (metric == "mcm-depth" && interval is null) continue;
                 const fixed = interval !is null && !interval.unknownUpper && interval.lower == interval.upper;
                 result[metric] = fixed ? JSONValue(interval.lower) : JSONValue(null);
                 if (interval !is null) depths[metric] = interval.json();
@@ -67,6 +68,7 @@ struct Result {
             foreach (metric; metrics)
                 if (metric != "delays" || metric in counts)
                     result[metric] = counts.get(metric, Bound.init).json();
+            if (auto mcm = "mcm-count" in counts) result["mcm-count"] = mcm.json();
             JSONValue[string] gateCounts;
             foreach (key, bound; counts)
                 if (key.length > 5 && key[0 .. 5] == "gate:") gateCounts[key[5 .. $]] = bound.json();
@@ -2565,9 +2567,18 @@ private class Frontend {
                 result.staticDetails = report.fields;
                 if (basis.virtualZ) result.depthBounds["depth"] = Bound(report.pulseDepth, report.pulseDepth);
             }
-            if (result.dynamic && result.width < 64 && !opaquePulses) {
+            if (result.dynamic && !opaquePulses) {
                 auto budget = new ProofBudget(2048 + min(program.source.length, 500_000) * 24);
-                auto streamed = analyzeFeedback(nodes, budget);
+                auto trace = traceReadouts(nodes, budget);
+                if (trace.activeCount) {
+                    result.counts["mcm-count"] = Bound(trace.activeCount, trace.activeCount);
+                    Clock before, after;
+                    before.visit(nodes, false, true);
+                    after.visit(nodes, true, true);
+                    result.depthBounds["mcm-depth"] = Bound(before.peak()[0], after.peak()[0]);
+                }
+                if (result.width >= 64) return;
+                auto streamed = analyzeFeedback(nodes, trace, budget);
                 attachFeedbackCounts(streamed);
                 foreach (i, name; depthNames) {
                     auto bound = name in result.depthBounds;
