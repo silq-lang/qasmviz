@@ -1075,6 +1075,29 @@ qubit[4] q; x q[0]; pow(0.5) @ pow(2.0) @ own q[0],q[1],q[2],q[3];"""
         self.assertEqual(state['basis'], '1000')
         self.assertAlmostEqual(state['re'], 1)
 
+    def test_expected_count_streams_two_readouts_through_integer_guard_arithmetic(self):
+        source = HEADER + """qubit[41] q;
+for int i in [0:39] { h q[i]; }
+bit[40] m = measure q[0:39];
+int a = int(m[0]); int b = 2*int(m[1])+1;
+if (a+b < 4) { t q[40]; }
+bool complement = !m[0];
+if (a+int(complement) != 1) { t q[40]; }"""
+        result = json.loads(cli(source, '--clifford-t', '--cost', '--json').stdout)
+        self.assertEqual(result['t-count'], {'lower': 0, 'upper': 2})
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 3, 'denominator': 4})
+        self.assertEqual(result['mcm-count'], {'lower': 2, 'upper': 2})
+
+    def test_two_readout_guard_does_not_multiply_uncertified_correlated_marginals(self):
+        source = HEADER + """qubit[11] q;
+for int i in [0:9] { h q[i]; }
+cz q[0],q[1]; h q[0];
+bit[10] m = measure q[0:9];
+if (m[0] != m[1]) { t q[10]; }"""
+        result = json.loads(cli(source, '--cost', '--json').stdout)
+        self.assertEqual(result['t-count'], {'lower': 0, 'upper': 1})
+        self.assertIsNone(result.get('expected-counts', {}).get('t-count'))
+
     def test_real_powers_of_user_defined_phase_gates_follow_feedback(self):
         source = HEADER + """gate own(theta) wire { p(theta) wire; }
 qubit[2] q; x q[0]; bit m = measure q[0]; h q[1];

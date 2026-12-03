@@ -15,7 +15,7 @@ struct FeedbackResult {
 
 private struct Readout {
     ScheduleNode measurement;
-    size_t index;
+    size_t index, position;
 }
 
 private struct BitValue {
@@ -52,7 +52,7 @@ private Arm summarize(ScheduleNode[] nodes, ProofBudget budget) {
 }
 
 struct ReadoutTrace {
-    private BitValue[ScheduleNode] guards;
+    private BitValue[2][ScheduleNode] guards;
     private bool[Readout] observed;
     private size_t lastMeasurement;
     private bool supported = true;
@@ -66,7 +66,7 @@ ReadoutTrace traceReadouts(ScheduleNode[] nodes, ProofBudget budget) {
         budget.spend(1);
         if (node.kind == LayerKind.measure) {
             trace.lastMeasurement = i;
-            foreach (index, key; node.keys) values[key] = BitValue(Readout(node, index));
+            foreach (index, key; node.keys) values[key] = BitValue(Readout(node, index, i));
         } else if (node.kind == LayerKind.copy) {
             auto value = values.get(node.sourceBit, BitValue.init);
             if (node.sourceBit == size_t.max)
@@ -74,8 +74,9 @@ ReadoutTrace traceReadouts(ScheduleNode[] nodes, ProofBudget budget) {
             value.inverted ^= node.invertedCopy;
             foreach (key; node.keys) values[key] = value;
         } else if (node.kind == LayerKind.choice) {
-            trace.supported &= node.keys.length == 1 && !node.complexGuard;
-            foreach (key; node.keys) {
+            trace.supported &= (node.keys.length == 1 || node.guardOutcomes.length == 4) && !node.complexGuard;
+            BitValue[2] operands;
+            foreach (index, key; node.keys) {
                 auto value = values.get(key, BitValue.init);
                 trace.supported &= value.source.measurement !is null || value.constantKnown;
                 auto measurement = value.source.measurement;
@@ -89,11 +90,55 @@ ReadoutTrace traceReadouts(ScheduleNode[] nodes, ProofBudget budget) {
                         }
                     }
                 }
-                if (node.keys.length == 1) trace.guards[node] = value;
+                if (index < operands.length) operands[index] = value;
             }
+            trace.guards[node] = operands;
         }
     }
     return trace;
+}
+
+private Rational* testProbability(bool absent, bool present, Rational* p) {
+    if (absent == present) return new Rational(absent ? 1 : 0);
+    if (p is null) return null;
+    return present ? p : (Rational(1) - *p).boxed();
+}
+
+private Rational* branchProbability(ScheduleNode node, BitValue[2] values, ref FeedbackResult feedback) {
+    Rational* probability(BitValue value) {
+        if (value.constantKnown) return new Rational(value.constantBit != value.inverted ? 1 : 0);
+        auto p = feedback.marginals[value.source.measurement][value.source.index];
+        return testProbability(value.inverted, !value.inverted, p);
+    }
+    auto first = probability(values[0]);
+    if (!node.guardOutcomes.length)
+        return testProbability(!node.positiveGuard, node.positiveGuard, first);
+
+    auto table = node.guardOutcomes;
+    auto left = values[0].source, right = values[1].source;
+    auto second = probability(values[1]);
+    if (left.measurement !is null && left == right) {
+        const disagree = values[0].inverted != values[1].inverted;
+        return testProbability(table[disagree ? 2 : 0], table[disagree ? 1 : 3], first);
+    }
+    if (first !is null && (first.isZero() || *first == Rational(1))) {
+        const offset = first.isZero() ? 0 : 1;
+        return testProbability(table[offset], table[offset + 2], second);
+    }
+    if (second !is null && (second.isZero() || *second == Rational(1))) {
+        const offset = second.isZero() ? 0 : 2;
+        return testProbability(table[offset], table[offset + 1], first);
+    }
+    if (table[0] == table[2] && table[1] == table[3]) return testProbability(table[0], table[1], first);
+    if (table[0] == table[1] && table[2] == table[3]) return testProbability(table[0], table[2], second);
+    if (first is null || second is null) return null;
+    auto later = left.position > right.position ||
+                 left.position == right.position && left.index > right.index ? left : right;
+    if (!feedback.independent[later.measurement][later.index]) return null;
+    Rational[2] x = [Rational(1) - *first, *first], y = [Rational(1) - *second, *second];
+    auto total = Rational(0);
+    foreach (i; 0 .. table.length) if (table[i]) total = total + x[i & 1] * y[i >> 1];
+    return total.boxed();
 }
 
 FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBudget budget) {
@@ -128,7 +173,7 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
             bool[] isolated;
             foreach (j, _; node.keys) {
                 Rational* p;
-                if (Readout(node, j) in trace.observed)
+                if (Readout(node, j, i) in trace.observed)
                     p = facts.probability(node.wires[j]);
                 samples ~= p;
                 isolated ~= p !is null && facts.independentReadout(node.wires[j]);
@@ -139,12 +184,8 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
             facts.boundary();
             add("measurements", new Rational(cast(long) node.wires.length));
         } else if (node.kind == LayerKind.choice) {
-            auto value = trace.guards[node];
-            Rational* p = value.constantKnown ? new Rational(value.constantBit ? 1 : 0)
-                : result.marginals[value.source.measurement][value.source.index];
-            auto positive = node.positiveGuard != value.inverted;
-            auto yes = positive ? node.yes : node.no;
-            auto no = positive ? node.no : node.yes;
+            auto p = branchProbability(node, trace.guards[node], result);
+            auto yes = node.yes, no = node.no;
             if (p !is null && (*p == Rational(0) || *p == Rational(1))) {
                 quantum(p.isZero() ? no : yes);
                 continue;
