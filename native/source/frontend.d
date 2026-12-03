@@ -3450,12 +3450,14 @@ private class Frontend {
                     auto size = operandWidth(operand, Type.qubit);
                     if (stmt.op == Op.reset) add(counts, "resets", size);
                 }
+                if (stmt.op == Op.reset) selectPulseFallback(stmt, "reset", [], counts);
                 break;
             case Op.delay, Op.nop:
                 foreach (operand; stmt.wires) operandWidth(operand, Type.qubit);
                 if (stmt.op == Op.delay) {
                     checkTiming(stmt.size);
                     add(counts, "delays", 1);
+                    selectPulseFallback(stmt, "delay", [stmt.size], counts);
                 }
                 break;
             case Op.box:
@@ -6675,6 +6677,9 @@ private class Frontend {
                         if (shot.exact !is null) shot.clock.apply(Layer(affected(stmt)));
                         break;
                     case Op.delay:
+                        if (stmt in pulseGates &&
+                            (simulatePulseOperation(stmt, "delay", [stmt.size], shot, false) ||
+                             simulatePulseOperation(stmt, "delay", [], shot, false))) break;
                         if (shot.exact !is null) {
                             shot.clock.apply(Layer(timedWires(stmt, shot), [1, 0, 0]));
                             ++shot.counts["delays"];
@@ -6708,6 +6713,7 @@ private class Frontend {
                         next ~= readout(stmt, shot);
                         continue;
                     case Op.reset:
+                        if (stmt in pulseGates && simulatePulseOperation(stmt, "reset", [], shot, false)) break;
                         auto wires = runtimeWires(stmt.wires[0], shot);
                         if (shot.simulation !is null) {
                             foreach (wire; wires) shot.simulation.reset(wire);
@@ -7286,6 +7292,15 @@ private class Frontend {
 
     bool hasPulseModel() const { return options.host !is null && options.host.supportsPulses(); }
 
+    void selectPulseFallback(Statement stmt, string name, Expr[] arguments, ref Bound[string] counts) {
+        if (targeted || !options.simulate || !hasPulseModel() || !stmt.wires.length) return;
+        if (!matchingCalibrations(name, arguments, stmt.wires, false).length &&
+            (!arguments.length || !matchingCalibrations(name, [], stmt.wires, false).length)) return;
+        pulseGates[stmt] = false;
+        opaquePulses = true;
+        add(counts, "t-count", Bound(0, 0, true));
+    }
+
     JSONValue pulseGrammar() {
         return calibrationLanguage.length ? JSONValue(calibrationLanguage[1 .. $-1]) : JSONValue(null);
     }
@@ -7397,20 +7412,26 @@ private class Frontend {
         catch (Exception error) { throw new Diagnostic(stmt.span, "pulse model cal: " ~ error.msg); }
     }
 
-    bool simulatePulseGate(Statement stmt, Shot shot, bool required) {
+    bool simulatePulseOperation(Statement stmt, string name, Expr[] expressions, Shot shot, bool required) {
         if (shot.simulation is null) throw new AnalysisUnavailable();
-        auto calibration = runtimeCalibration(stmt.name, stmt.arguments, stmt, shot, false, required);
+        auto calibration = runtimeCalibration(name, expressions, stmt, shot, false, required);
         if (calibration is null) return false;
         try {
-            auto arguments = pulseArguments(stmt.arguments, calibration, shot);
+            auto arguments = pulseArguments(expressions, calibration, shot);
             auto requested = known(stmt.size, shot);
             visitGate(stmt, shot, (indices, wires) {
-                auto reply = requestPulse(stmt.name, calibration, arguments, indices, requested);
+                auto reply = requestPulse(name, calibration, arguments, indices, requested);
                 auto matrix = pulseUnitary(reply, indices.length, stmt.span);
+                if (name == "reset") {
+                    auto reset = "reset" in reply.object;
+                    if (reset !is null && reset.type != JSONType.true_ && reset.type != JSONType.false_)
+                        throw new Diagnostic(stmt.span, "pulse reset option must be boolean");
+                    if (reset is null || reset.type == JSONType.true_) shot.simulation.reset(indices[0]);
+                }
                 if (matrix.size) shot.simulation.gate(matrix, indices, "");
             });
         } catch (Diagnostic error) { throw error; }
-        catch (Exception error) { throw new Diagnostic(stmt.span, "pulse model " ~ stmt.name ~ ": " ~ error.msg); }
+        catch (Exception error) { throw new Diagnostic(stmt.span, "pulse model " ~ name ~ ": " ~ error.msg); }
         return true;
     }
 
@@ -7471,7 +7492,7 @@ private class Frontend {
 
     void simulateGate(Statement stmt, Shot shot) {
         if (auto required = stmt in pulseGates)
-            if (simulatePulseGate(stmt, shot, *required)) return;
+            if (simulatePulseOperation(stmt, stmt.name, stmt.arguments, shot, *required)) return;
         if (!stmt.wires.length && shot.exact !is null) return;
         auto arguments = gateArguments(stmt, shot);
         size_t[] dependencies;

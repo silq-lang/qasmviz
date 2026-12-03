@@ -2863,6 +2863,34 @@ rx(float[64](1+int(m))*pi/4) $0;
             result = json.loads(cli(opaque, host, '--run', '--json').stdout)
             self.assertEqual(result['statevector'][0]['basis'], '0')
 
+    def test_host_pulse_models_can_supply_reset_and_delay_effects(self):
+        if not which('cc'):
+            self.skipTest('C compiler required for a test pulse library')
+        plugin = r'''
+#include "qasmviz_host.h"
+#include <string.h>
+int qasmviz_pulse_call_v1(const char *name, const char *context, const char **reply, size_t *size) {
+    static const char flip[] = "{\"unitary\":[[{\"re\":0,\"im\":0},{\"re\":1,\"im\":0}],"
+                                "[{\"re\":1,\"im\":0},{\"re\":0,\"im\":0}]]}";
+    if (strcmp(name, "reset") && (strcmp(name, "delay") || !strstr(context, "\"ns\""))) return 1;
+    *reply = flip;
+    *size = strlen(flip);
+    return 0;
+}
+'''
+        source = HEADER + """defcalgrammar "openpulse";
+defcal reset $0 { prepare_high(); }
+defcal delay(duration wait) $1 { drive_during(wait); }
+h $0; reset $0;
+delay[5ns] $1;
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            host = host_option(directory, plugin)
+            modeled = json.loads(cli(source, host, '--run', '--json').stdout)
+            ideal = json.loads(cli(source, '--run', '--json').stdout)
+            self.assertEqual([entry['basis'] for entry in modeled['statevector']], ['11'])
+            self.assertEqual([entry['basis'] for entry in ideal['statevector']], ['00'])
+
     def test_builtin_measure_preserves_calibrated_result_types_and_wire_addresses(self):
         calibrations = HEADER + """defcalgrammar "openpulse";
 defcal measure $3 -> complex[float[32]] { return capture_v2(drive); }

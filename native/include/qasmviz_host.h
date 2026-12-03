@@ -41,6 +41,9 @@ int qasmviz_host_call_v1(const char *name, const char *arguments,
  * matrix indices. For a readout include a measurement object with operand
  * (a zero-based operand index) and zero and one (the two typed results).
  * A named value-returning calibration can instead return a constant result.
+ * A reset calibration resets the operand before applying its unitary.
+ * Use reset set to false to apply only the unitary.
+ * A delay calibration receives its duration in the context.
  * An inline cal block uses name "cal" and kind "inline". Its context has
  * the source in definition and visible scalar values in captures. The
  * model may supply qubits for its unitary and updates keyed by capture name.
