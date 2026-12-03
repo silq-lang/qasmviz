@@ -332,7 +332,7 @@ private class Frontend {
     Binding[string][] scopes;
     Edit[] edits;
     Edit[] rotationEdits;
-    size_t rotationOperations;
+    size_t rotationOperations, rotationTemporaries;
     string rotationPrefix;
     BigInt[size_t] rotationPeriods;
     Result result;
@@ -419,8 +419,14 @@ private class Frontend {
         if (options.hardware.isFez) prepareFez();
         result.width = physicalWidth;
         block(program.statements, result.counts);
-        if (rotationEdits.length)
-            return new Frontend(parse(applyEdits(program.source, rotationEdits)), options).run(optimizedSource);
+        if (rotationEdits.length) {
+            auto source = applyEdits(program.source, rotationEdits);
+            if (!stdgates) {
+                auto header = program.headerEnd;
+                source = source[0 .. header] ~ "\ninclude \"stdgates.inc\";\n" ~ source[header .. $];
+            }
+            return new Frontend(parse(source), options).run(optimizedSource);
+        }
         foreach (name; options.inputs.keys)
             if (name !in declaredInputs) throw new Exception("--input refers to undeclared input " ~ name);
         if (options.maxWidth && result.width > options.maxWidth)
@@ -4179,12 +4185,16 @@ private class Frontend {
         }
     }
 
-    string quantizedRotation(ref typeof(appender!string()) source, string argument, size_t precision, int period) {
+    string rotationTemporary() {
         if (!rotationPrefix.length) {
             rotationPrefix = "__qasmviz_rotation_";
             while (program.source.canFind(rotationPrefix)) rotationPrefix ~= "_";
         }
-        auto stem = format!"%s%s_"(rotationPrefix, rotationEdits.length);
+        return format!"%s%s_"(rotationPrefix, rotationTemporaries++);
+    }
+
+    string quantizedRotation(ref typeof(appender!string()) source, string argument, size_t precision, int period) {
+        auto stem = rotationTemporary();
         auto sample = stem ~ "value", modulus = stem ~ "period", integer = stem ~ "integer";
         auto fractional = stem ~ "fraction", scaled = stem ~ "scaled", remainder = stem ~ "remainder";
         auto result = stem ~ "bits";
@@ -4213,15 +4223,106 @@ private class Frontend {
         return result;
     }
 
+    void writeRotationPrimitives(ref typeof(appender!string()) source, Span span, Primitive[] operations) {
+        if (operations.length > 1_000_000 - rotationOperations)
+            throw new SynthesisError(span, "compiled output exceeds one million operations");
+        rotationOperations += operations.length;
+        foreach (gate; operations) {
+            if (gate.name == "gphase") source.put("gphase(" ~ unshadowedPhase(gate.phase) ~ ");\n");
+            else {
+                string[] selected;
+                foreach (wire; gate.wires) selected ~= wire.text;
+                source.put(primitiveLabel(gate) ~ " " ~ selected.join(", ") ~ ";\n");
+            }
+        }
+    }
+
+    void writeSelectedRotation(ref typeof(appender!string()) source, Span span, string name, string modifier,
+                               Wire[] wires, int period, double epsilon, string argument, size_t fixedWidth = 0) {
+        auto precision = cast(size_t)ceil(log2(16 * cast(double)PI) - log2(epsilon));
+        if (!fixedWidth && precision > 1000)
+            throw new SynthesisError(span, "--eps is too small for runtime angle reduction");
+        auto width = fixedWidth ? fixedWidth : precision;
+        auto retained = min(width, precision);
+        auto selector = fixedWidth ? argument : quantizedRotation(source, argument, precision, period);
+        // Leave room for quantization and up to three approximate Rz
+        // rotations for each selected bit.
+        auto approximation = new Approximation(epsilon / (4 * retained));
+        foreach (index; width - retained .. width) {
+            auto theta = Angle(Rational(BigInt(period), BigInt(1) << (width - index)));
+            auto synthesis = Synthesis([], span, approximation);
+            synthesis.lower(name, modifier, [theta], wires);
+            if (!synthesis.operations.length) continue;
+            source.put(format!"if (%s[%s]) {\n"(selector, index));
+            writeRotationPrimitives(source, span, synthesis.operations);
+            source.put("}\n");
+        }
+    }
+
+    void writeEulerRotation(ref typeof(appender!string()) source, Statement stmt, string name, Wire[] wires) {
+        struct Parameter {
+            Angle constant;
+            string runtime;
+            Parameter half() const {
+                return runtime.length ? Parameter(Angle.init, "(" ~ runtime ~ ")/2") : Parameter(constant.half());
+            }
+        }
+        Parameter[] values;
+        foreach (argument; stmt.arguments) {
+            if (auto number = known(argument)) {
+                values ~= Parameter(number.inPi || number.zero ? Angle(number.value) : angleFromRadians(asDouble(number)));
+            } else {
+                auto variable = rotationTemporary() ~ "argument";
+                auto expression = program.source[argument.span.begin .. argument.span.end];
+                source.put(format!"float[64] %s = float[64](%s);\n"(variable, expression));
+                values ~= Parameter(Angle.init, variable);
+            }
+        }
+        auto theta = name == "u2" ? Parameter(Angle(Rational(1) / Rational(2))) : values[0];
+        auto phi = values[name == "u2" ? 0 : 1], lambda = values[name == "u2" ? 1 : 2];
+        const controlled = wires.length == 2;
+        const epsilon = options.epsilon / 4;
+
+        void emit(string gate, Parameter value, Wire[] operands, int period = 2) {
+            if (value.runtime.length) {
+                if (gate == "gphase") source.put("gphase(" ~ value.runtime ~ ");\n");
+                else writeSelectedRotation(source, stmt.span, gate, "", operands, period, epsilon, value.runtime);
+            } else {
+                auto synthesis = Synthesis([], stmt.span, new Approximation(epsilon));
+                synthesis.lower(gate, "", [value.constant], operands);
+                writeRotationPrimitives(source, stmt.span, synthesis.operations);
+            }
+        }
+        void flipControl() {
+            auto synthesis = Synthesis([], stmt.span, null);
+            synthesis.lower("x", "", [], wires[0 .. 1]);
+            writeRotationPrimitives(source, stmt.span, synthesis.operations);
+        }
+        if (stmt.modifier == "negctrl") flipControl();
+        emit(controlled ? "cp" : "p", lambda, wires);
+        emit(controlled ? "cry" : "ry", theta, wires, 4);
+        emit(controlled ? "cp" : "p", phi, wires);
+        if (name == "cu") emit("p", values[3], wires[0 .. 1]);
+        if (name == "U") {
+            if (controlled) emit("p", theta.half(), wires[0 .. 1]);
+            else emit("gphase", theta.half(), []);
+        }
+        if (stmt.modifier == "negctrl") flipControl();
+    }
+
     bool captureAngleRotation(Statement stmt, Binding[] parameters) {
         auto name = canonicalName(stmt.name);
-        if (stmt.arguments.length != 1 || stmt.modifiers.length ||
-            !["p", "u1", "rx", "ry", "rz", "cp", "crx", "cry", "crz", "rxx", "ryy", "rzz", "gphase"].canFind(name))
+        const euler = ["U", "u2", "u3", "cu", "cu3"].canFind(name) &&
+            (!stmt.modifier.length || ["U", "u2", "u3"].canFind(name));
+        const axial = ["p", "u1", "rx", "ry", "rz", "cp", "cu1", "crx", "cry", "crz",
+                       "rxx", "ryy", "rzz", "gphase"].canFind(name);
+        if (stmt.modifiers.length || !euler && !axial)
             return false;
         auto argument = stmt.arguments[0];
         auto input = argument.kind == ExprKind.name ? reads.get(argument, null) : null;
-        const fixed = input !is null && input.type == Type.angle && input.valueWidth && input.valueWidth <= 4096;
-        if (!fixed && (!parameters.canFind!(parameter => parameter.type == Type.float_) || !realGateParameter(argument)))
+        const fixed = !euler && input !is null && input.type == Type.angle && input.valueWidth && input.valueWidth <= 4096;
+        if (!fixed && (!parameters.canFind!(parameter => parameter.type == Type.float_) ||
+                       stmt.arguments.canFind!(value => !realGateParameter(value))))
             return false;
         string[] addresses;
         Wire[] wires;
@@ -4237,39 +4338,17 @@ private class Frontend {
         if (!stmt.wires.canFind!(operand => operand.index !is null && operand.span.begin !in selections &&
                                 known(operand.index) is null))
             validateBroadcast(stmt, 1);
-        auto precision = cast(size_t)ceil(log2(16 * cast(double)PI) - log2(options.epsilon));
-        if (!fixed && precision > 1000) throw new SynthesisError(stmt.span, "--eps is too small for runtime angle reduction");
-        const width = fixed ? input.valueWidth : precision;
-        auto retained = min(width, precision);
-        auto period = fixed || ["p", "u1", "cp", "gphase"].canFind(name) ? 2 : 4;
-        // Keep an error margin for quantization and up to three
-        // approximated Rz rotations for each selected bit.
-        auto approximation = new Approximation(options.epsilon / (4 * retained));
         auto replacement = appender!string;
         if (stmt.size !is null) {
             auto size = program.source[stmt.size.span.begin .. stmt.size.span.end];
             replacement.put("box[" ~ size ~ "] {\nbarrier " ~ addresses.join(", ") ~ ";\n");
         } else replacement.put("{\n");
-        auto selector = fixed ? input.name : quantizedRotation(replacement,
-            program.source[argument.span.begin .. argument.span.end], precision, period);
-        foreach (index; width - retained .. width) {
-            auto theta = Angle(Rational(BigInt(period), BigInt(1) << (width - index)));
-            auto synthesis = Synthesis([], stmt.span, approximation);
-            synthesis.lower(name, stmt.modifier, [theta], wires);
-            if (!synthesis.operations.length) continue;
-            if (synthesis.operations.length > 1_000_000 - rotationOperations)
-                throw new SynthesisError(stmt.span, "compiled output exceeds one million operations");
-            rotationOperations += synthesis.operations.length;
-            replacement.put(format!"if (%s[%s]) {\n"(selector, index));
-            foreach (gate; synthesis.operations) {
-                if (gate.name == "gphase") replacement.put("gphase(" ~ unshadowedPhase(gate.phase) ~ ");\n");
-                else {
-                    string[] selected;
-                    foreach (wire; gate.wires) selected ~= wire.text;
-                    replacement.put(primitiveLabel(gate) ~ " " ~ selected.join(", ") ~ ";\n");
-                }
-            }
-            replacement.put("}\n");
+        if (euler) writeEulerRotation(replacement, stmt, name, wires);
+        else {
+            auto period = fixed || ["p", "u1", "cp", "cu1", "gphase"].canFind(name) ? 2 : 4;
+            auto selector = fixed ? input.name : program.source[argument.span.begin .. argument.span.end];
+            writeSelectedRotation(replacement, stmt.span, name, stmt.modifier, wires, period,
+                                  options.epsilon, selector, fixed ? input.valueWidth : 0);
         }
         replacement.put("}");
         rotationEdits ~= Edit(stmt.span, replacement.data);

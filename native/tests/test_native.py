@@ -133,6 +133,28 @@ rz(pi/2+cycles*pi/4) q[0];
         report = json.loads(cli(loop, *flags, '--dump', '--run', '--json').stdout)
         self.assertEqual(json.loads(cli(report['qasm3'], '--run', '--json').stdout), report['run'])
 
+    def test_runtime_euler_rotation_preserves_global_and_controlled_phases(self):
+        if 'Approximate synthesis: available' not in cli('', '--help').stdout:
+            self.skipTest('GridSynth submodule build is disabled')
+        inputs = 'input float[64] theta; input float[64] phi; qubit[2] q;'
+        cases = [
+            'OPENQASM 3.0; ' + inputs + 'U(theta,phi,-theta) q[0];',
+            HEADER + inputs + (
+                'h q[0]; u2(theta,phi) q[1]; ctrl @ U(theta,phi,pi/4) q[0],q[1]; '
+                'negctrl @ u3(theta/2,pi/2,phi) q[0],q[1]; cu(theta,phi,0,-theta) q[0],q[1];'),
+        ]
+        for source in cases:
+            lowered = cli(source, '--clifford-t', '--eps=1e-5', '--max-loop-variants=1', '--dump').stdout
+            self.assertIn('include "stdgates.inc";', lowered)
+            self.assertIn('if (__qasmviz_rotation_', lowered)
+            for theta, phi in [('0.37', '-1.21'), ('8.4', '0.83')]:
+                run = ('--input=theta=' + theta, '--input=phi=' + phi, '--run', '--json')
+                raw = json.loads(cli(source, *run).stdout)['statevector']
+                actual = json.loads(cli(lowered, *run).stdout)['statevector']
+                for a, b in zip(raw, actual, strict=True):
+                    self.assertEqual(a['basis'], b['basis'])
+                    self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), delta=3e-5)
+
     def test_hardware_single_qubit_rotations_can_keep_runtime_parameters(self):
         source = HEADER + """input float[64] theta; qubit[5] q;
 rx(theta+0.125) q[0]; ry(theta) q[1]; h q[2]; rz(theta) q[2];
