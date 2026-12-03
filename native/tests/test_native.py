@@ -756,6 +756,38 @@ pow(n+1) @ x q[1];"""
                 self.assertEqual(replay['basis'], state['basis'])
                 self.assertAlmostEqual(replay['im'], state['im'])
 
+    def test_complex_feedback_and_typed_output_survive_transpilation(self):
+        source = HEADER + """def rotate(complex[float[32]] value) -> complex[float[32]] { return value * 2im; }
+qubit[2] q; output complex[float[32]] amplitude;
+h q[0]; bit m = measure q[0];
+if (m) { amplitude = rotate(1 + 2im); } else { amplitude = 1; }
+if (imag(amplitude) > 0) { t q[1]; }
+"""
+        result = json.loads(cli(source, '--clifford-t', '--run', '--cost', '--dump', '--json').stdout)
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
+        self.assertEqual(result['run']['outputs']['amplitude'], {'re': -4, 'im': 2} if result['run']['clbits'] == '1'
+                         else {'re': 1, 'im': 0})
+        self.assertIn('output complex[float[32]] amplitude;', result['qasm3'])
+
+    def test_complex_literals_arrays_and_math_functions(self):
+        source = HEADER + """input complex coefficient;
+const complex root = sqrt(-1 + 0im);
+array[complex[float[64]], 2] samples = {coefficient, root};
+samples[0] *= samples[1];
+output complex answer; output float scalar;
+answer = samples[0] ** 2;
+scalar = real(log(exp(1 + 0im))) + imag(root);
+"""
+        response = json.loads(cli(source, '--input=coefficient=1+2im', '--run', '--dump', '--json').stdout)
+        self.assertAlmostEqual(response['run']['outputs']['answer']['re'], 3)
+        self.assertAlmostEqual(response['run']['outputs']['answer']['im'], -4)
+        self.assertAlmostEqual(response['run']['outputs']['scalar'], 2)
+        replay = json.loads(cli(response['qasm3'], '--run', '--json').stdout)
+        self.assertEqual(replay['outputs'], response['run']['outputs'])
+
+        failed = cli(HEADER + 'qubit q; rz(1im) q;', '--clifford-t', check=False)
+        self.assertIn('gate angle needs a real value', failed.stderr)
+
     def test_local_cliffords_and_swap_cannot_generate_cx(self):
         reply = cli(HEADER + 'qubit q; h q;', '--clifford-t-ext=[h,s,swap]', '--dump', check=False)
         self.assertEqual(reply.returncode, 2)

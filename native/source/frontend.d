@@ -8,7 +8,7 @@ import basis : CliffordBasis, cliffordDefinitions, cliffordNames, nonstandardCli
 import classical : bitPattern, decimalLiteral, digits, doubleRational, integerLiteral, integerPower, popcount, signedPattern;
 import drawing : Drawing, DrawingUnavailable;
 import exact : ArithmeticLimit, Rational;
-import inlining : expandDefinitions, typeName;
+import inlining : expandDefinitions, sizedTypeName, typeName;
 import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, canonicalName, signature;
 import syntax;
 import target : NativeTarget, namedTargetGates, targetDefinitions;
@@ -97,6 +97,10 @@ private struct Number {
     TimingUnit timing;
     size_t floatWidth;
     size_t angleWidth;
+    double imaginary = 0;
+    bool complexValue;
+
+    bool zero() const { return value.isZero() && imaginary == 0; }
 }
 
 private struct Domain {
@@ -593,6 +597,9 @@ private class Frontend {
         final switch (e.kind) {
             case ExprKind.integer:
                 return new Number(Rational(integerLiteral(e.text, e.span), BigInt(1)));
+            case ExprKind.imaginary:
+                auto magnitude = known(e.left, shot);
+                return magnitude is null ? null : complexNumber(0, asDouble(magnitude), 64);
             case ExprKind.timing:
                 auto magnitude = e.left.kind == ExprKind.integer ?
                     Rational(integerLiteral(e.left.text, e.span), BigInt(1)) : decimalLiteral(e.left.text, e.span);
@@ -661,6 +668,8 @@ private class Frontend {
                     return null;
                 }
                 if (e.text == "sizeof") return arraySize(e, shot);
+                auto complex = complexBuiltin(e, shot);
+                if (complex !is null) return complex;
                 auto bitwise = bitBuiltin(e, shot);
                 return bitwise is null ? floatingNumber(mathematical(e, shot)) : bitwise;
             case ExprKind.range, ExprKind.set, ExprKind.durationOf, ExprKind.aggregate, ExprKind.subscripts:
@@ -671,12 +680,13 @@ private class Frontend {
                 switch (e.text) {
                     case "-":
                         if (a.timing) return duration(-a.value, a.timing);
+                        if (a.complexValue) return complexNumber(-a.floating, -a.imaginary, a.floatWidth);
                         if (a.angleWidth) return fromAngleBits(-angleBits(a), a.angleWidth);
                         if (isFinite(a.floating)) return floatingNumber(-a.floating, a.floatWidth);
                         if (a.unsignedInt || (a.integerWidth &&
                                 a.value.numerator == -(BigInt(1) << (a.integerWidth - 1)))) return null;
                         return new Number(-a.value, a.inPi, a.fractional, false, a.integerWidth);
-                    case "!": return new Number(Rational(a.value.isZero() ? 1 : 0));
+                    case "!": return new Number(Rational(a.zero));
                     case "~":
                         if (a.angleWidth) return fromAngleBits(~angleBits(a), a.angleWidth);
                         if (a.inPi || a.fractional || !a.integerWidth) return null;
@@ -690,8 +700,8 @@ private class Frontend {
             case ExprKind.binary:
                 auto a = known(e.left, shot);
                 if (a is null) return null;
-                if (e.text == "&&" && a.value.isZero()) return new Number(Rational(0));
-                if (e.text == "||" && !a.value.isZero()) return new Number(Rational(1));
+                if (e.text == "&&" && a.zero) return new Number(Rational(0));
+                if (e.text == "||" && !a.zero) return new Number(Rational(1));
                 auto b = known(e.right, shot);
                 if (b is null) return null;
                 if (e.text == "++") {
@@ -747,9 +757,10 @@ private class Frontend {
             a = new Number(Rational(cast(long)number));
         }
         switch (type) {
-            case Type.bool_: return new Number(Rational(!a.value.isZero()));
+            case Type.bool_: return new Number(Rational(!a.zero));
             case Type.bit:
-                if (!width) return new Number(Rational(!a.value.isZero()), false, false, true, 1);
+                if (a.complexValue) return null;
+                if (!width) return new Number(Rational(!a.zero), false, false, true, 1);
                 if (a.angleWidth) {
                     if (width != a.angleWidth) return null;
                     return new Number(Rational(angleBits(a), BigInt(1)), false, false, true, width, double.nan, true);
@@ -769,6 +780,7 @@ private class Frontend {
                 else if (unsigned && raw < 0) return null;
                 return new Number(Rational(raw, BigInt(1)), false, false, unsigned, width);
             case Type.float_: return asFloat(a, width);
+            case Type.complex_: return asComplex(a, width);
             case Type.angle: return asAngle(a, width);
             default: return null;
         }
@@ -776,6 +788,9 @@ private class Frontend {
 
     static Number* binary(Span span, string operation, Number* a, Number* b) {
     if (a.timing || b.timing) return timingBinary(span, operation, a, b);
+    if (a.complexValue || b.complexValue)
+        return max(a.floatWidth, b.floatWidth) == 32 && !a.inPi && !b.inPi ?
+            complexBinary!float(operation, a, b) : complexBinary!double(operation, a, b);
     if (a.angleWidth || b.angleWidth) return angleBinary(span, operation, a, b);
     if (isFinite(a.floating) || isFinite(b.floating))
         return floatingBinary(span, operation, a, b);
@@ -844,6 +859,57 @@ private class Frontend {
         return floatingNumber(asDouble(value), width);
     }
 
+    static Number* complexNumber(double re, double im, size_t width) {
+        if (width == 32) im = cast(float)im;
+        if (!isFinite(im)) return null;
+        auto number = floatingNumber(re, width);
+        if (number is null) return null;
+        number.imaginary = im;
+        number.complexValue = true;
+        return number;
+    }
+
+    static Number* asComplex(Number* value, size_t width) {
+        if (value is null || value.timing || width && width != 32 && width != 64) return null;
+        return complexNumber(asDouble(value), value.imaginary, width ? width : 64);
+    }
+
+    static Number* complexBinary(T)(string operation, Number* a, Number* b) {
+        import std.complex : complex, pow;
+        auto x = complex(cast(T)asDouble(a), cast(T)a.imaginary);
+        auto y = complex(cast(T)asDouble(b), cast(T)b.imaginary);
+        typeof(x) result;
+        switch (operation) {
+            case "+": result = x + y; break;
+            case "-": result = x - y; break;
+            case "*": result = x * y; break;
+            case "/": result = x / y; break;
+            case "**": result = pow(x, y); break;
+            case "==": return new Number(Rational(x == y));
+            case "!=": return new Number(Rational(x != y));
+            case "&&", "||": return new Number(Rational(!b.zero));
+            default: return null;
+        }
+        return complexNumber(result.re, result.im, T.sizeof * 8);
+    }
+
+    Number* complexBuiltin(Expr expression, Shot shot) {
+        auto name = expression.text;
+        if (expression.arguments.length != 1 || !["real", "imag", "exp", "log", "sqrt"].canFind(name)) return null;
+        auto number = known(expression.arguments[0], shot);
+        if (number is null || number.timing) return null;
+        if (name == "real") return asFloat(number, number.floatWidth);
+        if (name == "imag") return floatingNumber(number.imaginary, number.floatWidth);
+        if (!number.complexValue) return null;
+        Number* evaluate(T)() {
+            import std.complex : complex, exp, log, sqrt;
+            auto z = complex(cast(T)number.floating, cast(T)number.imaginary);
+            auto result = name == "exp" ? exp(z) : name == "log" ? log(z) : sqrt(z);
+            return complexNumber(result.re, result.im, T.sizeof * 8);
+        }
+        return number.floatWidth == 32 ? evaluate!float() : evaluate!double();
+    }
+
     static BigInt angleBits(Number* value) {
         return (value.value.numerator << (value.angleWidth - 1)) / value.value.denominator;
     }
@@ -855,7 +921,7 @@ private class Frontend {
     }
 
     static Number* asAngle(Number* value, size_t width) {
-        if (value is null || value.timing) return null;
+        if (value is null || value.timing || value.complexValue) return null;
         if (!width) return asFloat(value, 0);
         if (width > 4096) return null;
         if (value.angleWidth == width) return value;
@@ -1011,7 +1077,7 @@ private class Frontend {
         if (expression is null) return double.nan;
         auto proven = known(expression, shot);
         if (proven !is null) {
-            if (proven.timing) return double.nan;
+            if (proven.timing || proven.complexValue) return double.nan;
             return asDouble(proven);
         }
         switch (expression.kind) {
@@ -1772,10 +1838,10 @@ private class Frontend {
                 auto yesValues = branch(stmt.body, yes, yesFlow);
                 auto noValues = branch(stmt.alternative, no, noFlow);
                 auto guard = known(stmt.value);
-                auto inferred = guard is null ? joinDomains(yesValues, noValues) : (guard.value.isZero() ? noValues : yesValues);
+                auto inferred = guard is null ? joinDomains(yesValues, noValues) : (guard.zero ? noValues : yesValues);
                 foreach (binding, values; inferred) setInferred(binding, values);
-                append(counts, guard is null ? join(yes, no) : (guard.value.isZero() ? no : yes));
-                return guard is null ? yesFlow | noFlow : (guard.value.isZero() ? noFlow : yesFlow);
+                append(counts, guard is null ? join(yes, no) : (guard.zero ? no : yes));
+                return guard is null ? yesFlow | noFlow : (guard.zero ? noFlow : yesFlow);
             case Op.switch_: return switchBounds(stmt, counts);
             case Op.block:
                 return nested(stmt.body, counts);
@@ -1938,7 +2004,7 @@ private class Frontend {
                 certainEntry = finite = true;
             } else {
                 flow = block(stmt.body, body);
-                if (guard !is null && guard.value.isZero()) return Flow.normal;
+                if (guard !is null && guard.zero) return Flow.normal;
                 certainEntry = guard !is null;
             }
         } else {
@@ -2114,6 +2180,8 @@ private class Frontend {
             if (auto converted = asFloat(value, binding.valueWidth)) return converted;
         } else if (binding.type == Type.angle) {
             if (auto converted = asAngle(value, binding.valueWidth)) return converted;
+        } else if (binding.type == Type.complex_) {
+            if (auto converted = asComplex(value, binding.valueWidth)) return converted;
         } else {
             try { return stored(binding, value); }
             catch (AnalysisUnavailable) {}
@@ -2209,6 +2277,8 @@ private class Frontend {
                                                           asFloat(binding.value, binding.valueWidth);
                 } else if (stmt.type == Type.angle) {
                     binding.value = asAngle(binding.value, binding.valueWidth);
+                } else if (stmt.type == Type.complex_) {
+                    binding.value = asComplex(binding.value, binding.valueWidth);
                 }
                 if (stmt.type == Type.int_ || stmt.type == Type.uint_) {
                     if (binding.value !is null && (binding.value.inPi || binding.value.fractional))
@@ -2223,7 +2293,7 @@ private class Frontend {
                             throw new Diagnostic(stmt.span, "constant is outside its declared integer width");
                     }
                 } else if (binding.value !is null && stmt.type == Type.bool_) {
-                    binding.value = new Number(Rational(!binding.value.value.isZero()));
+                    binding.value = new Number(Rational(!binding.value.zero));
                 } else if (binding.value !is null && stmt.type == Type.bit) {
                     auto value = binding.value;
                     if (value.inPi || value.fractional || !value.value.isInteger() || binding.size > 4096 ||
@@ -2252,9 +2322,9 @@ private class Frontend {
             throw new Diagnostic(stmt.span, "--input requires one constant expression");
         stmt.value = source.statements[0].value;
         stmt.constant = true;
-        auto width = stmt.size is null ? "" : "[" ~ program.source[stmt.size.span.begin .. stmt.size.span.end] ~ "]";
+        auto width = stmt.size is null ? "" : program.source[stmt.size.span.begin .. stmt.size.span.end];
         auto value = source.source[stmt.value.span.begin .. stmt.value.span.end];
-        edits ~= Edit(stmt.span, "const " ~ typeName(stmt.type) ~ width ~ " " ~ stmt.name ~ " = " ~ value ~ ";");
+        edits ~= Edit(stmt.span, "const " ~ sizedTypeName(stmt.type, width) ~ " " ~ stmt.name ~ " = " ~ value ~ ";");
     }
 
     void validateArrayAddress(Reference target, Binding array) {
@@ -2351,6 +2421,10 @@ private class Frontend {
             auto converted = type.type == Type.angle ? asAngle(value, type.valueWidth) : asFloat(value, type.valueWidth);
             if (converted is null) throw new AnalysisUnavailable();
             return converted;
+        }
+        if (type.type == Type.complex_) {
+            if (auto converted = asComplex(value, type.valueWidth)) return converted;
+            throw new AnalysisUnavailable();
         }
         return stored(type, value);
     }
@@ -2603,6 +2677,7 @@ private class Frontend {
         foreach (arg; stmt.arguments) {
             auto value = known(arg, shot);
             if (value !is null && value.timing) throw new SynthesisError(arg.span, "gate angle cannot be a duration");
+            if (value !is null && value.complexValue) throw new SynthesisError(arg.span, "gate angle needs a real value");
             if (value !is null && (value.inPi || value.value.isZero())) {
                 angles ~= Angle(value.value);
             } else {
@@ -3030,7 +3105,7 @@ private class Frontend {
                 case Op.if_:
                     auto guard = known(stmt.value, statics);
                     if (guard !is null) {
-                        output ~= schedule(guard.value.isZero() ? stmt.alternative : stmt.body, statics, arm);
+                        output ~= schedule(guard.zero ? stmt.alternative : stmt.body, statics, arm);
                     } else {
                         if (arm) throw new AnalysisUnavailable();
                         node = new ScheduleNode(LayerKind.choice);
@@ -3281,7 +3356,7 @@ private class Frontend {
                         auto test = known(stmt.value, shot);
                         syncGuard(stmt, shot);
                         if (test is null) throw new AnalysisUnavailable();
-                        next ~= execute(test.value.isZero() ? stmt.alternative : stmt.body, [shot]);
+                        next ~= execute(test.zero ? stmt.alternative : stmt.body, [shot]);
                         continue;
                     case Op.switch_:
                         auto selector = known(stmt.value, shot);
@@ -3336,7 +3411,7 @@ private class Frontend {
         if (!readsOnlyGuard(stmt.value)) return false;
         auto entry = known(stmt.value, shot);
         if (entry is null) return false;
-        if (entry.value.isZero()) return true;
+        if (entry.zero) return true;
 
         auto attempt = new Shot();
         attempt.exact = shot.exact.independent();
@@ -3345,7 +3420,7 @@ private class Frontend {
         foreach (trial; execute(stmt.body, [attempt])) {
             auto keepGoing = known(stmt.value, trial);
             if (keepGoing is null) throw new AnalysisUnavailable();
-            if (!keepGoing.value.isZero()) continue;
+            if (!keepGoing.zero) continue;
             auto success = trial.exact.probability();
             if (!success.root.isZero() || success.rational.isZero()) throw new AnalysisUnavailable();
             // Each attempt begins with a reset. Repeated failures leave the
@@ -3384,7 +3459,7 @@ private class Frontend {
                     auto guard = known(stmt.value, shot);
                     syncGuard(stmt, shot);
                     if (guard is null) throw new AnalysisUnavailable();
-                    if (guard.value.isZero()) {
+                    if (guard.zero) {
                         done ~= shot;
                         continue;
                     }
@@ -3407,11 +3482,12 @@ private class Frontend {
     }
 
     static Number* stored(Binding destination, Number* value) {
-        if (value is null || value.inPi || value.timing || !value.value.isInteger())
+        if (value is null || value.timing) throw new AnalysisUnavailable();
+        if (destination.type == Type.bool_) return new Number(Rational(!value.zero));
+        if (value.inPi || value.complexValue || !value.value.isInteger())
             throw new AnalysisUnavailable();
         auto raw = value.value.numerator;
         switch (destination.type) {
-            case Type.bool_: return new Number(Rational(raw != 0));
             case Type.bit:
                 if (destination.size > 4096) break;
                 if (raw >= 0 && raw < (BigInt(1) << destination.size))
@@ -3464,13 +3540,14 @@ private class Frontend {
             shot.values[target] = value;
             return;
         }
-        if (target.type == Type.float_ || target.type == Type.angle) {
+        if (target.type == Type.float_ || target.type == Type.angle || target.type == Type.complex_) {
             if (stmt.target.index !is null) throw new AnalysisUnavailable();
             if (stmt.op == Op.assign && stmt.name != "=") {
                 auto prior = shot.values.get(target, null);
                 value = prior is null || value is null ? null : binary(stmt.span, stmt.name[0 .. $-1], prior, value);
             }
-            auto converted = target.type == Type.angle ? asAngle(value, target.valueWidth) : asFloat(value, target.valueWidth);
+            auto converted = target.type == Type.angle ? asAngle(value, target.valueWidth) :
+                             target.type == Type.complex_ ? asComplex(value, target.valueWidth) : asFloat(value, target.valueWidth);
             if (converted is null) throw new AnalysisUnavailable();
             shot.values[target] = converted;
             if (shot.exact !is null)
@@ -3591,6 +3668,7 @@ private class Frontend {
                 next = binary(stmt.span, stmt.name[0 .. $-1], old, next);
                 if (array.type == Type.angle) next = asAngle(next, array.valueWidth);
                 else if (array.type == Type.float_) next = asFloat(next, array.valueWidth);
+                else if (array.type == Type.complex_) next = asComplex(next, array.valueWidth);
                 else if (array.type != Type.duration) next = stored(array, next);
                 if (next is null) throw new AnalysisUnavailable();
             }
@@ -3770,9 +3848,10 @@ private class Frontend {
         if (value.timing)
             return JSONValue(["unit": JSONValue(value.timing == TimingUnit.ns ? "ns" : "dt"),
                               "value": fraction(Quadratic(1) * value.value)]);
-        if (binding.type == Type.bool_) return JSONValue(!value.value.isZero());
+        if (binding.type == Type.bool_) return JSONValue(!value.zero);
         if (binding.type == Type.bit && binding.array) return JSONValue(bitText(binding, shot));
         if (binding.type == Type.float_ || binding.type == Type.angle) return JSONValue(asDouble(value));
+        if (binding.type == Type.complex_) return JSONValue(["re": JSONValue(value.floating), "im": JSONValue(value.imaginary)]);
         auto raw = value.value.numerator;
         enum maxJsonInteger = 9007199254740991L;
         return raw < -maxJsonInteger || raw > maxJsonInteger ? JSONValue(format!"%s"(raw))
@@ -4106,7 +4185,7 @@ private class Frontend {
                 case Op.if_:
                     auto constant = known(stmt.value, statics);
                     if (constant !is null) {
-                        exportBlock(constant.value.isZero() ? stmt.alternative : stmt.body, statics, writer, guard);
+                        exportBlock(constant.zero ? stmt.alternative : stmt.body, statics, writer, guard);
                         break;
                     }
                     if (guard.length) throw new Qasm2ExportError("OpenQASM 2 cannot express nested runtime conditions");

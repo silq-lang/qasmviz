@@ -33,10 +33,17 @@ string typeName(Type type) {
         case Type.int_: return "int";
         case Type.uint_: return "uint";
         case Type.float_: return "float";
+        case Type.complex_: return "complex";
         case Type.angle: return "angle";
         case Type.duration: return "duration";
         case Type.stretch: return "stretch";
     }
+}
+
+string sizedTypeName(Type type, string width) {
+    if (!width.length) return typeName(type);
+    if (type == Type.complex_) return "complex[float[" ~ width ~ "]]";
+    return typeName(type) ~ "[" ~ width ~ "]";
 }
 
 private struct Name {
@@ -140,8 +147,7 @@ private class Expander {
     }
 
     string typeText(Type type, Expr width, Name[string] names) {
-        auto bracket = width is null ? "" : "[" ~ expr(width, names) ~ "]";
-        return typeName(type) ~ bracket;
+        return sizedTypeName(type, expr(width, names));
     }
 
     Name visibleName(string name, Span span, Name[string] names) {
@@ -166,6 +172,7 @@ private class Expander {
             case ExprKind.bits: return format!"\"%s\""(expression.text);
             case ExprKind.integer, ExprKind.decimal, ExprKind.boolean:
                 return expression.text;
+            case ExprKind.imaginary: return expression.text ~ "im";
             case ExprKind.name:
                 return selected(expression.text, null, expression.span, names, runtime);
             case ExprKind.index:
@@ -611,7 +618,7 @@ private class Expander {
     }
 
     static string arrayElementType(Name array) {
-        return typeName(array.type) ~ (array.elementWidth ? format!"[%s]"(array.elementWidth) : "");
+        return sizedTypeName(array.type, array.elementWidth ? format!"%s"(array.elementWidth) : "");
     }
 
     static ArrayAxis[] rootAxes(Name array) {

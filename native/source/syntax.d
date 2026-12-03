@@ -149,9 +149,9 @@ private struct Lexer {
     }
 }
 
-enum Type { bit, bool_, int_, uint_, float_, angle, qubit, duration, stretch }
+enum Type { bit, bool_, int_, uint_, float_, complex_, angle, qubit, duration, stretch }
 enum Direction { local, input, output }
-enum ExprKind { name, integer, decimal, boolean, unary, binary, cast_, index, call, bits, range, set, timing, durationOf, aggregate, subscripts }
+enum ExprKind { name, integer, decimal, imaginary, boolean, unary, binary, cast_, index, call, bits, range, set, timing, durationOf, aggregate, subscripts }
 class Expr {
     ExprKind kind;
     Span span;
@@ -310,6 +310,7 @@ private struct Parser {
             case "int": type = Type.int_; return true;
             case "uint": type = Type.uint_; return true;
             case "float": type = Type.float_; return true;
+            case "complex": type = Type.complex_; return true;
             case "angle": type = Type.angle; return true;
             case "qubit": type = Type.qubit; return true;
             case "duration": type = Type.duration; return true;
@@ -318,9 +319,13 @@ private struct Parser {
         }
     }
 
-    Expr width() {
+    Expr width(Type type = Type.bit) {
         if (!accept("[")) return null;
-        auto size = expression();
+        Expr size;
+        if (type == Type.complex_) {
+            require("float");
+            size = width();
+        } else size = expression();
         require("]");
         return size;
     }
@@ -335,7 +340,7 @@ private struct Parser {
         auto keyword = identifier();
         if (!readType(keyword.text, formal.type) || (external || formal.access != ArrayAccess.none) && formal.type == Type.qubit)
             throw new Diagnostic(keyword.span, "invalid parameter type");
-        formal.width = width();
+        formal.width = width(formal.type);
         if (formal.access != ArrayAccess.none) {
             require(",");
             if (accept("#")) {
@@ -481,7 +486,7 @@ private struct Parser {
                 auto keyword = identifier();
                 if (!readType(keyword.text, result.type) || result.type == Type.qubit)
                     throw new Diagnostic(keyword.span, "expected a classical extern return type");
-                result.size = width();
+                result.size = width(result.type);
                 result.returnsValue = true;
             }
         } else if (accept("def") || accept("gate")) {
@@ -507,7 +512,7 @@ private struct Parser {
                 auto keyword = identifier();
                 if (!readType(keyword.text, result.type) || result.type == Type.qubit)
                     throw new Diagnostic(keyword.span, "unsupported subroutine return type");
-                result.size = width();
+                result.size = width(result.type);
                 result.returnsValue = true;
             }
             result.body = block();
@@ -558,7 +563,7 @@ private struct Parser {
             auto keyword = identifier();
             if (!readType(keyword.text, result.type) || result.type == Type.qubit || result.type == Type.stretch)
                 throw new Diagnostic(keyword.span, "expected a scalar loop variable type");
-            result.size = width();
+            result.size = width(result.type);
             result.name = identifier().text;
             require("in");
             if (accept("[")) {
@@ -617,7 +622,7 @@ private struct Parser {
             auto keyword = identifier();
             if (!readType(keyword.text, result.type))
                 throw new Diagnostic(keyword.span, "expected a scalar or register type");
-            result.size = width();
+            result.size = width(result.type);
             if (array) {
                 do {
                     require(",");
@@ -747,10 +752,11 @@ private struct Parser {
             if (next.text == "dt" || next.text == "ns" || next.text == "us" || next.text == "µs" ||
                 next.text == "μs" || next.text == "ms" || next.text == "s")
                 left = new Expr(ExprKind.timing, token.span, take().text, left);
+            else if (accept("im")) left = new Expr(ExprKind.imaginary, token.span, token.text, left);
         } else if (token.text == "true" || token.text == "false") {
             left = new Expr(ExprKind.boolean, token.span, token.text);
         } else if (token.kind == Kind.word && readType(token.text, type)) {
-            auto size = width();
+            auto size = width(type);
             require("(");
             left = new Expr(ExprKind.cast_, token.span, token.text, expression());
             left.castType = type;
