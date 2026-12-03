@@ -14,7 +14,7 @@ import host : HostLibrary;
 import matrix_lowering : lowerMatrix;
 import syntax;
 import target : NativeTarget, ParametricGate, namedTargetGates, targetDefinitions;
-import simulation : Statevector;
+import simulation : Statevector, newStatevector;
 import schedule : Clock, Layer, LayerKind, Metric, ScheduleNode, guardWidthLimit;
 import qasm2 : Qasm2Writer, Qasm2ExportError;
 import mean_depth : expectedDepth;
@@ -5923,7 +5923,7 @@ private class Frontend {
 
     JSONValue simulate() {
         auto shot = new Shot();
-        shot.simulation = new Statevector(logicalWidth);
+        shot.simulation = newStatevector(logicalWidth);
         executionBudget = new ProofBudget(sourceWork(65_536, 16));
         try {
             execute(program.statements, [shot]);

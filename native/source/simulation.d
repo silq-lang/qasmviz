@@ -1,28 +1,55 @@
 module simulation;
 
-import unitary : Complex64, Matrix, cis, controlled, unitary;
+import unitary : Complex64, Matrix, cis, unitary;
 import gates : canonicalName;
 import std.algorithm : sort;
+import std.bigint : BigInt;
 import std.json : JSONValue;
 import std.math : sqrt;
 import std.random : Random, uniform, unpredictableSeed;
 
-final class Statevector {
-    private Complex64[ulong] amplitudes;
+interface Statevector {
+    void gate(string name, size_t[] wires, double[] args = null, string modifier = "");
+    void gate(Matrix matrix, size_t[] wires, string modifier);
+    bool measure(size_t wire);
+    void reset(size_t wire);
+    JSONValue json(size_t outputWidth);
+}
+
+Statevector newStatevector(size_t width) {
+    if (width <= ulong.sizeof * 8) return new SparseState!ulong(width);
+    return new SparseState!BigInt(width);
+}
+
+private final class SparseState(Word) : Statevector {
+    private Complex64[Word] amplitudes;
     private size_t width, work;
     private Random random;
 
     this(size_t width) {
-        if (width > 63) throw new Exception("simulation supports at most 63 logical qubits");
         this.width = width;
         random.seed(unpredictableSeed);
-        amplitudes[0] = Complex64(1, 0);
+        amplitudes[integer(0)] = Complex64(1, 0);
+    }
+
+    private static Word integer(ulong value) {
+        static if (is(Word == ulong)) return value;
+        else return BigInt(value);
+    }
+
+    private static bool bitAt(Word word, size_t wire) {
+        static if (is(Word == ulong)) return ((word >> wire) & 1) != 0;
+        else {
+            enum digitBits = ulong.sizeof * 8;
+            auto digit = wire / digitBits;
+            return digit < word.ulongLength() && ((word.getDigit(digit) >> (wire % digitBits)) & 1) != 0;
+        }
     }
 
     private void spend(size_t amount) {
-        work += amount;
-        if (work > 200_000_000)
+        if (amount > 200_000_000 - work)
             throw new Exception("simulation exceeded its amplitude work budget");
+        work += amount;
     }
 
     void phase(double radians) {
@@ -44,10 +71,9 @@ final class Statevector {
                 phase(args[0]);
             } else {
                 spend(amplitudes.length);
-                auto bit = 1UL << wires[0];
                 auto scalar = cis(args[0]);
                 foreach (word, ref amplitude; amplitudes)
-                    if (((word & bit) != 0) != open) amplitude *= scalar;
+                    if (bitAt(word, wires[0]) != open) amplitude *= scalar;
             }
             return;
         }
@@ -55,40 +81,42 @@ final class Statevector {
             controls += name == "ccx" ? 2 : 1;
             name = name == "cswap" ? "swap" : "x";
         }
-        ulong mask;
-        foreach (wire; wires[0 .. controls]) mask |= 1UL << wire;
-        auto required = open ? mask & ~(1UL << wires[0]) : mask;
+        auto mask = integer(0);
+        foreach (wire; wires[0 .. controls]) mask |= integer(1) << wire;
+        auto required = open ? mask ^ (integer(1) << wires[0]) : mask;
         apply(unitary(name, args), wires[controls .. $], mask, required);
     }
 
     void gate(Matrix matrix, size_t[] wires, string modifier) {
-        if (!modifier.length) apply(matrix, wires, 0, 0);
+        if (!modifier.length) apply(matrix, wires, integer(0), integer(0));
         else {
-            auto control = 1UL << wires[0];
-            apply(matrix, wires[1 .. $], control, modifier == "ctrl" ? control : 0);
+            auto control = integer(1) << wires[0];
+            apply(matrix, wires[1 .. $], control, modifier == "ctrl" ? control : integer(0));
         }
     }
 
-    private void apply(Matrix gate, size_t[] wires, ulong control, ulong required) {
+    private void apply(Matrix gate, size_t[] wires, Word control, Word required) {
         spend(amplitudes.length * gate.size);
-        ulong[] flips = [0];
+        Word[] flips = [integer(0)];
         foreach (wire; wires) {
             auto preceding = flips.length;
-            foreach (i; 0 .. preceding) flips ~= flips[i] | (1UL << wire);
+            auto bit = integer(1) << wire;
+            foreach (i; 0 .. preceding) flips ~= flips[i] | bit;
         }
         auto change = flips[$-1];
-        Complex64[ulong] updated;
+        Complex64[Word] updated;
         foreach (word, amplitude; amplitudes) {
             if ((word & control) != required) {
                 updated[word] = amplitude;
                 continue;
             }
             size_t column;
-            foreach (i, wire; wires) column |= cast(size_t)(((word >> wire) & 1) << i);
+            foreach (i, wire; wires) column |= cast(size_t)bitAt(word, wire) << i;
+            auto otherWires = word ^ (word & change);
             foreach (row, toggle; flips) {
                 auto coefficient = gate.at(row, column);
                 if (coefficient.re || coefficient.im) {
-                    auto target = (word & ~change) | toggle;
+                    auto target = otherWires | toggle;
                     auto current = updated.get(target, Complex64(0, 0));
                     updated[target] = current + coefficient * amplitude;
                 }
@@ -96,7 +124,7 @@ final class Statevector {
         }
         // Keep cancellation leftovers below roundoff out of the sparse map.
         // Measurement samples are taken from the resulting norm.
-        ulong[] zeroes;
+        Word[] zeroes;
         foreach (word, amplitude; updated)
             if (norm(amplitude) <= 1e-30) zeroes ~= word;
         foreach (word; zeroes) updated.remove(word);
@@ -107,14 +135,13 @@ final class Statevector {
 
     bool measure(size_t wire) {
         spend(amplitudes.length);
-        auto bit = 1UL << wire;
         double[2] probabilities = [0.0, 0.0];
-        foreach (word, amplitude; amplitudes) probabilities[(word & bit) != 0] += norm(amplitude);
+        foreach (word, amplitude; amplitudes) probabilities[bitAt(word, wire)] += norm(amplitude);
         auto result = uniform(0.0, probabilities[0] + probabilities[1], random) >= probabilities[0];
         auto scale = sqrt(probabilities[result]);
-        ulong[] rejected;
+        Word[] rejected;
         foreach (word, ref amplitude; amplitudes) {
-            if (((word & bit) != 0) != result) rejected ~= word;
+            if (bitAt(word, wire) != result) rejected ~= word;
             else amplitude /= scale;
         }
         foreach (word; rejected) amplitudes.remove(word);
@@ -127,6 +154,8 @@ final class Statevector {
 
     JSONValue json(size_t outputWidth) {
         assert(outputWidth >= width);
+        if (outputWidth && amplitudes.length > 100_000_000 / outputWidth)
+            throw new Exception("simulation basis labels exceed the output size limit");
         JSONValue[] states;
         auto words = amplitudes.keys;
         words.sort();
@@ -135,7 +164,7 @@ final class Statevector {
             auto basis = new char[outputWidth];
             basis[width .. $] = '0';
             foreach (index; 0 .. width)
-                basis[index] = (word >> index) & 1 ? '1' : '0';
+                basis[index] = bitAt(word, index) ? '1' : '0';
             states ~= JSONValue(["basis": JSONValue(basis.idup), "re": JSONValue(amplitude.re),
                                  "im": JSONValue(amplitude.im)]);
         }

@@ -76,6 +76,8 @@ x q[3]; p(theta) q[3]; U(theta,theta/2,-theta) q[4];
 """
         targets = ['--cx-u', '--tk2', '--cx-rx', '--cz-sx', '--aqt', '--iqm', '--quantinuum-h',
                    '--google-sycamore', '--ionq-aria']
+        if 'FakeFez routing: available' in cli('', '--help').stdout:
+            targets.append('--fez')
         run_flags = ('--input=theta=-0.63', '--run', '--json')
         original = json.loads(cli(source, *run_flags).stdout)['statevector']
         for target in targets:
@@ -86,7 +88,7 @@ x q[3]; p(theta) q[3]; U(theta,theta/2,-theta) q[4];
                 self.assertIsNotNone(report['depth'])
                 actual = json.loads(cli(report['qasm3'], *run_flags).stdout)['statevector']
                 for a, b in zip(original, actual, strict=True):
-                    self.assertEqual(a['basis'], b['basis'])
+                    self.assertEqual(a['basis'].ljust(len(b['basis']), '0'), b['basis'])
                     self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']))
 
     def test_quantum_array_declarations_are_equivalent_to_registers(self):
@@ -100,6 +102,20 @@ bit[2] b = measure q;"""
         self.assertEqual(output, expected)
         invalid = cli(HEADER + 'array[qubit,2,2] q;', check=False)
         self.assertIn('one register dimension', invalid.stderr)
+
+    def test_sparse_simulation_keeps_high_bits_and_controlled_phases(self):
+        source = HEADER + """qubit[130] q;
+x q[129]; cx q[129],q[63];
+bit b = measure q[63]; reset q[63];
+if (b) x q[64];
+h q[0]; ctrl @ gphase(pi/4) q[129];
+"""
+        report = json.loads(cli(source, '--run', '--json').stdout)
+        self.assertEqual(report['clbits'], '1')
+        suffix = '0'*63 + '1' + '0'*64 + '1'
+        self.assertEqual([state['basis'] for state in report['statevector']], ['0'+suffix, '1'+suffix])
+        for state in report['statevector']:
+            self.assertAlmostEqual(complex(state['re'], state['im']), 0.5+0.5j)
 
     def test_array_inputs_specialize_gates_and_outputs_preserve_shape(self):
         source = HEADER + """input array[int[8], 2, 2] data;
