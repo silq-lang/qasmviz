@@ -109,7 +109,7 @@ private struct Lexer {
 }
 
 enum Type { bit, bool_, int_, uint_, float_, angle, qubit }
-enum ExprKind { name, integer, decimal, boolean, unary, binary, cast_, index }
+enum ExprKind { name, integer, decimal, boolean, unary, binary, cast_, index, call }
 class Expr {
     ExprKind kind;
     Span span;
@@ -117,6 +117,7 @@ class Expr {
     Expr left, right;
     Type castType;
     Expr castWidth;
+    Expr[] arguments;
     uint height;
 
     this(ExprKind kind, Span span, string text, Expr left = null, Expr right = null) {
@@ -138,7 +139,13 @@ struct Reference {
     Expr index;
 }
 
-enum Op { include, declare, assign, measure, reset, barrier, gate, if_, block, for_, while_, break_, continue_ }
+struct Formal {
+    Type type;
+    Expr width;
+    string name;
+}
+
+enum Op { include, declare, assign, measure, reset, barrier, gate, if_, block, for_, while_, break_, continue_, gateDef, subroutine, call, return_ }
 class Statement {
     Op op;
     Span span;
@@ -151,6 +158,8 @@ class Statement {
     Reference[] wires;
     Expr[] arguments;
     string modifier;
+    Formal[] formals;
+    bool returnsValue;
     Statement[] body, alternative;
 
     this(Op op, Span span) {
@@ -278,6 +287,44 @@ private struct Parser {
             result = new Statement(Op.include, span);
             if (next.kind != Kind.quoted) throw new Diagnostic(next.span, "expected an include path");
             result.name = take().text;
+        } else if (accept("def") || accept("gate")) {
+            const gate = previous.text == "gate";
+            result = new Statement(gate ? Op.gateDef : Op.subroutine, span);
+            result.name = identifier().text;
+            if (accept("(")) {
+                if (next.text != ")") {
+                    do {
+                        Formal formal;
+                        if (gate) formal.type = Type.angle;
+                        else {
+                            auto keyword = identifier();
+                            if (!readType(keyword.text, formal.type))
+                                throw new Diagnostic(keyword.span, "unsupported subroutine parameter type");
+                            formal.width = width();
+                        }
+                        formal.name = identifier().text;
+                        result.formals ~= formal;
+                    } while (accept(","));
+                }
+                require(")");
+            } else if (!gate) throw new Diagnostic(next.span, "expected subroutine parameters");
+            if (gate) {
+                do result.formals ~= Formal(Type.qubit, null, identifier().text);
+                while (accept(","));
+            } else if (accept("->")) {
+                auto keyword = identifier();
+                if (!readType(keyword.text, result.type) || result.type == Type.qubit)
+                    throw new Diagnostic(keyword.span, "unsupported subroutine return type");
+                result.size = width();
+                result.returnsValue = true;
+            }
+            result.body = block();
+            result.span.end = previous.span.end;
+            return result;
+        } else if (accept("return")) {
+            result = new Statement(Op.return_, span);
+            if (accept("measure")) result.wires = [reference()];
+            else if (next.text != ";") result.value = expression();
         } else if (accept("if")) {
             result = new Statement(Op.if_, span);
             require("(");
@@ -378,17 +425,25 @@ private struct Parser {
                     if (head.index !is null) throw new Diagnostic(head.span, "expected a gate name");
                 }
                 result.name = head.name;
-                if (accept("(")) {
-                    if (next.text != ")") {
-                        do result.arguments ~= expression();
-                        while (accept(","));
-                    }
-                    require(")");
-                }
+                const hasArguments = next.text == "(";
+                if (hasArguments) result.arguments = arguments();
                 if (next.text != ";") result.wires = operands();
+                else if (hasArguments && !result.modifier.length && result.name != "gphase")
+                    result.op = Op.call;
             }
         }
         result.span.end = require(";").span.end;
+        return result;
+    }
+
+    Expr[] arguments() {
+        require("(");
+        Expr[] result;
+        if (next.text != ")") {
+            do result ~= expression();
+            while (accept(","));
+        }
+        require(")");
         return result;
     }
 
@@ -418,9 +473,14 @@ private struct Parser {
             if (left.height > 256) throw new Diagnostic(token.span, "expression exceeds 256 levels");
             require(")");
         } else if (token.kind == Kind.word) {
-            left = new Expr(ExprKind.name, token.span, token.text);
-            auto index = width();
-            if (index !is null) left = new Expr(ExprKind.index, token.span, token.text, left, index);
+            if (next.text == "(") {
+                left = new Expr(ExprKind.call, token.span, token.text);
+                left.arguments = arguments();
+            } else {
+                left = new Expr(ExprKind.name, token.span, token.text);
+                auto index = width();
+                if (index !is null) left = new Expr(ExprKind.index, token.span, token.text, left, index);
+            }
         } else {
             throw new Diagnostic(token.span, "expected a classical expression");
         }

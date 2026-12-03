@@ -1,0 +1,391 @@
+module inlining;
+
+import syntax;
+import std.algorithm : canFind;
+import std.array : appender, join;
+import std.format : format;
+
+Program expandDefinitions(Program program, size_t limit) {
+    foreach (stmt; program.statements) {
+        if (stmt.op == Op.subroutine || stmt.op == Op.gateDef)
+            return parse(new Expander(program, limit).run());
+    }
+    return program;
+}
+
+string typeName(Type type) {
+    final switch (type) {
+        case Type.qubit: return "qubit";
+        case Type.bit: return "bit";
+        case Type.bool_: return "bool";
+        case Type.int_: return "int";
+        case Type.uint_: return "uint";
+        case Type.float_: return "float";
+        case Type.angle: return "angle";
+    }
+}
+
+private struct Name {
+    string text;
+    Type type;
+    bool register, boundElement;
+    bool stable;
+}
+
+private struct Definition {
+    Statement node;
+    Name[string] globals;
+}
+
+private struct ReturnFrame {
+    string destination;
+    string finished;
+    bool active, returnsValue;
+}
+
+private class Expander {
+    Program program;
+    string prefix = "__qasmviz_";
+    size_t nextName, limit, generated;
+    Definition[string] definitions;
+    string[] callStack;
+    typeof(appender!string()) source;
+
+    this(Program program, size_t limit) {
+        this.program = program;
+        this.limit = limit;
+        while (program.source.canFind(prefix)) prefix ~= "_";
+        source = appender!string();
+    }
+
+    string run() {
+        source.put("OPENQASM 3.0;\n");
+        block(program.statements, null, ReturnFrame.init, true);
+        return source.data;
+    }
+
+    string fresh() { return format!"%s%s"(prefix, nextName++); }
+
+    void line(string text) {
+        source.put(text);
+        source.put("\n");
+    }
+
+    void spend(Span span) {
+        if (callStack.length && ++generated > limit)
+            throw new Diagnostic(span, "definition expansion exceeds --max-inline-statements");
+    }
+
+    string typeText(Type type, Expr width, Name[string] names) {
+        auto bracket = width is null ? "" : "[" ~ expr(width, names) ~ "]";
+        return typeName(type) ~ bracket;
+    }
+
+    string expr(Expr expression, Name[string] names) {
+        if (expression is null) return "";
+        final switch (expression.kind) {
+            case ExprKind.integer, ExprKind.decimal, ExprKind.boolean:
+                return expression.text;
+            case ExprKind.name:
+                return names.get(expression.text, Name(expression.text)).text;
+            case ExprKind.index:
+                return selected(expression.text, expression.right, expression.span, names);
+            case ExprKind.unary:
+                return "(" ~ expression.text ~ expr(expression.left, names) ~ ")";
+            case ExprKind.binary:
+                auto left = expr(expression.left, names);
+                auto right = expr(expression.right, names);
+                return format!"(%s %s %s)"(left, expression.text, right);
+            case ExprKind.cast_:
+                return typeText(expression.castType, expression.castWidth, names) ~ "(" ~ expr(expression.left, names) ~ ")";
+            case ExprKind.call:
+                if (expression.text in definitions)
+                    throw new Diagnostic(expression.span, "subroutine calls must be whole expressions, casts or negations");
+                string[] args;
+                foreach (argument; expression.arguments) args ~= expr(argument, names);
+                return expression.text ~ "(" ~ args.join(", ") ~ ")";
+        }
+    }
+
+    string selected(string name, Expr index, Span span, Name[string] names) {
+        auto actual = names.get(name, Name(name));
+        if (index is null) return actual.text;
+        if (actual.boundElement)
+            throw new Diagnostic(span, "cannot index a scalar qubit parameter");
+        return actual.text ~ "[" ~ expr(index, names) ~ "]";
+    }
+
+    string refText(Reference operand, Name[string] names) {
+        return selected(operand.name, operand.index, operand.span, names);
+    }
+
+    string[] wires(Reference[] operands, Name[string] names) {
+        string[] result;
+        foreach (operand; operands) result ~= refText(operand, names);
+        return result;
+    }
+
+    void block(Statement[] statements, Name[string] active, ReturnFrame frame, bool top = false) {
+        Name[string] names = active.dup;
+        bool[string] locals;
+        foreach (stmt; statements) {
+            spend(stmt.span);
+            final switch (stmt.op) {
+                case Op.include:
+                    line("include " ~ stmt.name ~ ";");
+                    break;
+                case Op.subroutine, Op.gateDef:
+                    if (!top || stmt.name in definitions || stmt.name in names)
+                        throw new Diagnostic(stmt.span, "definition must have a unique global name");
+                    validateDefinition(stmt);
+                    definitions[stmt.name] = Definition(stmt, names.dup);
+                    break;
+                case Op.declare:
+                    if (stmt.name in locals || top && stmt.name in definitions)
+                        throw new Diagnostic(stmt.span, "duplicate declaration of " ~ stmt.name);
+                    locals[stmt.name] = true;
+                    auto binding = top ? stmt.name : fresh();
+                    auto declaration = (stmt.constant ? "const " : "") ~
+                        typeText(stmt.type, stmt.size, names) ~ " " ~ binding;
+                    if (stmt.value !is null) declaration ~= " = " ~ value(stmt.value, names);
+                    if (stmt.wires.length) declaration ~= " = measure " ~ refText(stmt.wires[0], names);
+                    line(declaration ~ ";");
+                    names[stmt.name] = Name(binding, stmt.type, stmt.size !is null, false, stmt.constant);
+                    break;
+                case Op.assign:
+                    auto replacement = value(stmt.value, names);
+                    line(format!"%s %s %s;"(refText(stmt.target, names), stmt.name, replacement));
+                    break;
+                case Op.measure:
+                    auto target = stmt.target.name.length ? refText(stmt.target, names) ~ " = " : "";
+                    line(target ~ "measure " ~ refText(stmt.wires[0], names) ~ ";");
+                    break;
+                case Op.reset, Op.barrier:
+                    line((stmt.op == Op.reset ? "reset " : "barrier ") ~ wires(stmt.wires, names).join(", ") ~ ";");
+                    break;
+                case Op.gate:
+                    if (auto definition = stmt.name in definitions) {
+                        inlineGate(stmt, *definition, names);
+                        break;
+                    }
+                    string[] arguments;
+                    foreach (arg; stmt.arguments) arguments ~= expr(arg, names);
+                    auto params = arguments.length ? "(" ~ arguments.join(", ") ~ ")" : "";
+                    auto modifier = stmt.modifier.length ? stmt.modifier ~ " @ " : "";
+                    auto operands = stmt.wires.length ? " " ~ wires(stmt.wires, names).join(", ") : "";
+                    line(modifier ~ stmt.name ~ params ~ operands ~ ";");
+                    break;
+                case Op.call:
+                    auto definition = stmt.name in definitions;
+                    if (definition is null || definition.node.op != Op.subroutine)
+                        throw new Diagnostic(stmt.span, "unknown subroutine " ~ stmt.name);
+                    expandSubroutine(stmt.span, *definition, stmt.arguments, names);
+                    break;
+                case Op.return_:
+                    if (!frame.active) throw new Diagnostic(stmt.span, "return requires a subroutine");
+                    if (frame.returnsValue != (stmt.value !is null || stmt.wires.length != 0))
+                        throw new Diagnostic(stmt.span, "return value does not match subroutine signature");
+                    if (stmt.value !is null) {
+                        auto text = value(stmt.value, names);
+                        line(frame.destination ~ " = " ~ text ~ ";");
+                    }
+                    if (stmt.wires.length) line(frame.destination ~ " = measure " ~ refText(stmt.wires[0], names) ~ ";");
+                    if (frame.finished.length) {
+                        line(frame.finished ~ " = true;");
+                        line("break;");
+                    }
+                    break;
+                case Op.if_:
+                    auto guard = value(stmt.value, names);
+                    line("if (" ~ guard ~ ") {");
+                    block(stmt.body, names, frame);
+                    if (stmt.alternative.length) {
+                        line("} else {");
+                        block(stmt.alternative, names, frame);
+                    }
+                    line("}");
+                    break;
+                case Op.block:
+                    line("{");
+                    block(stmt.body, names, frame);
+                    line("}");
+                    break;
+                case Op.for_:
+                    auto iterator = fresh();
+                    string domain;
+                    if (stmt.loopValues.length) {
+                        string[] values;
+                        foreach (item; stmt.loopValues) values ~= expr(item, names);
+                        domain = "{" ~ values.join(", ") ~ "}";
+                    } else {
+                        auto step = stmt.step is null ? "" : expr(stmt.step, names) ~ ":";
+                        domain = "[" ~ expr(stmt.first, names) ~ ":" ~ step ~ expr(stmt.last, names) ~ "]";
+                    }
+                    line(format!"for %s %s in %s {"(typeText(stmt.type, stmt.size, names), iterator, domain));
+                    auto child = names.dup;
+                    child[stmt.name] = Name(iterator, stmt.type, false, false, true);
+                    block(stmt.body, child, frame);
+                    line("}");
+                    if (frame.finished.length && containsReturn(stmt.body)) line("if (" ~ frame.finished ~ ") { break; }");
+                    break;
+                case Op.while_:
+                    if (hasCall(stmt.value)) {
+                        line("while (true) {");
+                        auto guard = value(stmt.value, names);
+                        line("if (!(" ~ guard ~ ")) { break; }");
+                    } else line("while (" ~ expr(stmt.value, names) ~ ") {");
+                    block(stmt.body, names, frame);
+                    line("}");
+                    if (frame.finished.length && containsReturn(stmt.body)) line("if (" ~ frame.finished ~ ") { break; }");
+                    break;
+                case Op.break_, Op.continue_:
+                    line(stmt.op == Op.break_ ? "break;" : "continue;");
+                    break;
+            }
+        }
+    }
+
+    static void validateDefinition(Statement stmt) {
+        bool[string] names;
+        foreach (formal; stmt.formals) {
+            if (formal.name in names) throw new Diagnostic(stmt.span, "duplicate formal parameter");
+            names[formal.name] = true;
+        }
+        if (stmt.op == Op.gateDef) {
+            foreach (item; stmt.body) {
+                if (item.op != Op.gate && item.op != Op.barrier)
+                    throw new Diagnostic(item.span, "a gate definition needs a unitary body");
+            }
+        } else if (stmt.returnsValue && !alwaysReturns(stmt.body)) {
+            throw new Diagnostic(stmt.span, "a value-returning subroutine needs a return on every path");
+        }
+    }
+
+    static bool containsReturn(Statement[] statements) {
+        foreach (stmt; statements)
+            if (stmt.op == Op.return_ || containsReturn(stmt.body) || containsReturn(stmt.alternative)) return true;
+        return false;
+    }
+
+    static bool alwaysReturns(Statement[] statements) {
+        foreach (stmt; statements) {
+            if (stmt.op == Op.return_) return true;
+            if (stmt.op == Op.block && alwaysReturns(stmt.body)) return true;
+            if (stmt.op == Op.if_ && alwaysReturns(stmt.body) && alwaysReturns(stmt.alternative)) return true;
+            if (stmt.op == Op.break_ || stmt.op == Op.continue_) return false;
+        }
+        return false;
+    }
+
+    bool hasCall(Expr e) {
+        if (e is null) return false;
+        if (e.kind == ExprKind.call && e.text in definitions) return true;
+        if (hasCall(e.left) || hasCall(e.right)) return true;
+        foreach (argument; e.arguments)
+            if (hasCall(argument)) return true;
+        return false;
+    }
+
+    string value(Expr e, Name[string] names) {
+        if (e.kind == ExprKind.call) {
+            if (auto definition = e.text in definitions) {
+                if (definition.node.op != Op.subroutine || !definition.node.returnsValue)
+                    throw new Diagnostic(e.span, "expression requires a value-returning subroutine");
+                return expandSubroutine(e.span, *definition, e.arguments, names);
+            }
+        } else if (e.kind == ExprKind.cast_ && hasCall(e.left)) {
+            return typeText(e.castType, e.castWidth, names) ~ "(" ~ value(e.left, names) ~ ")";
+        } else if (e.kind == ExprKind.unary && hasCall(e.left)) {
+            return "(" ~ e.text ~ value(e.left, names) ~ ")";
+        }
+        return expr(e, names);
+    }
+
+    void enter(Span span, string name) {
+        if (callStack.length >= 32 || callStack.canFind(name))
+            throw new Diagnostic(span, "recursive or excessively nested call to " ~ name);
+        callStack ~= name;
+    }
+
+    void inlineGate(Statement stmt, Definition definition, Name[string] names) {
+        auto gate = definition.node;
+        if (gate.op != Op.gateDef || stmt.modifier.length)
+            throw new Diagnostic(stmt.span, "modifiers on user-defined gates are unsupported");
+        if (gate.formals.length != stmt.arguments.length + stmt.wires.length)
+            throw new Diagnostic(stmt.span, "incorrect gate operand or parameter count");
+        auto child = definition.globals.dup;
+        foreach (i, formal; gate.formals) {
+            if (i < stmt.arguments.length) {
+                if (formal.type == Type.qubit) throw new Diagnostic(stmt.span, "incorrect gate parameter count");
+                child[formal.name] = Name("(" ~ expr(stmt.arguments[i], names) ~ ")", formal.type);
+            } else {
+                if (formal.type != Type.qubit) throw new Diagnostic(stmt.span, "incorrect gate operand count");
+                auto operand = stmt.wires[i - stmt.arguments.length];
+                auto actual = names.get(operand.name, Name.init);
+                if (actual.type != Type.qubit || actual.register && operand.index is null)
+                    throw new Diagnostic(operand.span, "user-defined gates currently require scalar operands");
+                child[formal.name] = Name(refText(operand, names), Type.qubit, false, operand.index !is null);
+            }
+        }
+        enter(stmt.span, stmt.name);
+        scope(exit) callStack.length -= 1;
+        block(gate.body, child, ReturnFrame.init);
+    }
+
+    bool isStable(Expr expression, Name[string] names) {
+        if (expression is null) return true;
+        if (expression.kind == ExprKind.call || expression.kind == ExprKind.index) return false;
+        if (expression.kind == ExprKind.name && !names.get(expression.text, Name.init).stable) return false;
+        return isStable(expression.left, names) && isStable(expression.right, names);
+    }
+
+    string expandSubroutine(Span span, Definition definition, Expr[] arguments, Name[string] names) {
+        auto sub = definition.node;
+        if (arguments.length != sub.formals.length)
+            throw new Diagnostic(span, "incorrect subroutine argument count");
+        string[] copied;
+        auto child = definition.globals.dup;
+        bool[string] actualWires;
+        foreach (i, formal; sub.formals) {
+            auto argument = arguments[i];
+            if (formal.type == Type.qubit) {
+                if (argument.kind != ExprKind.name && argument.kind != ExprKind.index)
+                    throw new Diagnostic(argument.span, "expected a qubit argument");
+                auto actual = names.get(argument.text, Name.init);
+                auto index = argument.kind == ExprKind.index ? argument.right : null;
+                if (actual.type != Type.qubit || !isStable(index, names) ||
+                    (formal.width !is null) != (actual.register && index is null))
+                    throw new Diagnostic(argument.span, "quantum argument must have the requested shape and a stable index");
+                if (formal.width !is null)
+                    throw new Diagnostic(argument.span, "register subroutine arguments require a scalar view");
+                auto selection = selected(argument.text, index, argument.span, names);
+                if (selection in actualWires) throw new Diagnostic(argument.span, "overlapping subroutine arguments");
+                actualWires[selection] = true;
+                child[formal.name] = Name(selection, Type.qubit, false, index !is null);
+            } else {
+                auto initializer = value(argument, names);
+                auto copy = fresh();
+                copied ~= typeText(formal.type, formal.width, child) ~ " " ~ copy ~ " = " ~ initializer ~ ";";
+                child[formal.name] = Name(copy, formal.type, formal.width !is null);
+            }
+        }
+
+        enter(span, sub.name);
+        scope(exit) callStack.length -= 1;
+        auto destination = sub.returnsValue ? fresh() : "";
+        if (destination.length) line(typeText(sub.type, sub.size, child) ~ " " ~ destination ~ ";");
+        line("{");
+        foreach (declaration; copied) line(declaration);
+        const early = sub.body.length && containsReturn(sub.body[0 .. $-1]) ||
+                     sub.body.length && sub.body[$-1].op != Op.return_ && containsReturn(sub.body[$-1 .. $]);
+        auto finished = early ? fresh() : "";
+        if (early) {
+            line("bool " ~ finished ~ " = false;");
+            line("for int " ~ fresh() ~ " in [0:0] {");
+        }
+        block(sub.body, child, ReturnFrame(destination, finished, true, sub.returnsValue));
+        if (early) line("}");
+        line("}");
+        return destination;
+    }
+}

@@ -122,6 +122,40 @@ for int k in [1:3] { if (k == 2) continue; t q; if (k == 3) break; s q; }"""
             self.assertEqual(compiled.returncode, 2)
             self.assertIn('approximate synthesis', compiled.stderr)
 
+    def test_nested_subroutines_expand_on_all_paths_and_respect_the_budget(self):
+        source = (ROOT / 'tests/circuits/mbu-subroutines.qasm').read_text()
+        for target in ([], ['--clifford-t']):
+            out = json.loads(cli(source, *target, '--dump', '--cost', '--json').stdout)
+            self.assertNotIn('def ', out['qasm3'])
+            self.assertEqual(out['width'], 11)
+            self.assertEqual(out['measurements'], {'lower': 12, 'upper': 12})
+        result = cli(source, '--max-inline-statements=3', check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('--max-inline-statements', result.stderr)
+
+    def test_an_early_return_exits_nested_loops_and_keeps_lexical_bindings(self):
+        source = HEADER + """qubit q; const int initial = 1;
+def f(qubit p, int n) -> bit {
+  for int i in [0:2] {
+    if (n == initial) { x p; return measure p; }
+    t p;
+  }
+  return false;
+}
+bit r;
+{ int initial = 7; r = f(q, 1); }
+if (r) { s q; }"""
+        out = json.loads(cli(source, '--clifford-t', '--dump', '--cost', '--json').stdout)
+        self.assertIn('break;', out['qasm3'])
+        self.assertEqual(out['expected-counts']['t-count'], {'numerator': 0, 'denominator': 1})
+        self.assertEqual(out['expected-counts']['measurements'], {'numerator': 1, 'denominator': 1})
+
+    def test_recursive_quantum_subroutines_get_a_diagnostic(self):
+        source = HEADER + 'def f(qubit p) { f(p); } qubit q; f(q);'
+        reply = cli(source, '--clifford-t', '--dump', check=False)
+        self.assertEqual(reply.returncode, 2)
+        self.assertIn('recursive', reply.stderr)
+
     def test_unsupported_synthesis_and_malformed_inputs_have_locations(self):
         for body, message in [
             ('qubit q; float a; rz(a) q;', 'finite loop domain or one scalar bit'),

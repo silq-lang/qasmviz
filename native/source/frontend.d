@@ -2,6 +2,7 @@ module frontend;
 
 import approximation : Approximation;
 import exact : ArithmeticLimit, Rational;
+import inlining : expandDefinitions;
 import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, signature;
 import syntax;
 import singlewire : AnalysisUnavailable, State, apply, outcomes;
@@ -125,13 +126,14 @@ private struct Edit {
 struct Options {
     bool cliffordT;
     size_t maxLoopVariants = 256;
+    size_t maxInlineStatements = 10_000;
     size_t maxWidth;
     uint optimization = 3;
     double epsilon = 1e-10;
 }
 
 Result analyze(Program program, Options options) {
-    auto analysis = new Frontend(program, options);
+    auto analysis = new Frontend(expandDefinitions(program, options.maxInlineStatements), options);
     return analysis.run();
 }
 
@@ -208,6 +210,7 @@ private class Frontend {
         }
         if (expression.kind == ExprKind.cast_ && expression.castType == Type.qubit)
             throw new Diagnostic(expression.span, "invalid classical cast to qubit");
+        foreach (arg; expression.arguments) checkExpr(arg, runtime);
         checkExpr(expression.left, runtime);
         checkExpr(expression.right, runtime);
         checkExpr(expression.castWidth, runtime);
@@ -242,7 +245,7 @@ private class Frontend {
                 if (e.text == "pi" || e.text == "π") return new Number(Rational(1), true, true);
                 if (e.text == "tau" || e.text == "τ") return new Number(Rational(2), true, true);
                 return null;
-            case ExprKind.index:
+            case ExprKind.index, ExprKind.call:
                 return null;
             case ExprKind.unary:
                 auto a = known(e.left, shot);
@@ -432,6 +435,8 @@ private class Frontend {
                 case Op.for_, Op.while_:
                     loop(stmt, counts);
                     break;
+                case Op.gateDef, Op.subroutine, Op.call, Op.return_:
+                    throw new Diagnostic(stmt.span, "unresolved user-defined operation");
                 case Op.break_, Op.continue_:
                     if (!loopDepth) throw new Diagnostic(stmt.span, "loop control requires an enclosing loop");
                     break;
@@ -911,6 +916,8 @@ private class Frontend {
                     case Op.for_, Op.while_:
                         next ~= executeLoop(stmt, shot);
                         continue;
+                    case Op.gateDef, Op.subroutine, Op.call, Op.return_:
+                        throw new AnalysisUnavailable();
                     case Op.break_:
                         shot.flow = Flow.break_;
                         break;

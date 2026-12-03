@@ -19,7 +19,7 @@ class OracleTests(unittest.TestCase):
     def test_supported_shared_conformance_cases(self):
         names = {
             'logical-output-wires', 'negative-controlled-phase', 'conditional-execution-bounds',
-            'classical-integer-dataflow', 'logical-integer-feedback',
+            'classical-integer-dataflow', 'logical-integer-feedback', 'inlined-measurements-in-loop',
         }
         self.assertTrue(names <= {case['name'] for case in MANIFEST['cases']})
         for case in MANIFEST['cases']:
@@ -45,6 +45,14 @@ class OracleTests(unittest.TestCase):
                     getattr(reference, gate)(angle, 0)
                     error = np.linalg.norm(Operator(parse(outcome.stdout.replace(f"const float[64] theta = {angle};", ""))).data - Operator(reference).data, 2)
                     self.assertLessEqual(error, eps)
+
+    def test_gate_definition_substitutes_parameters_and_wire_order(self):
+        source = ('OPENQASM 3.0; include "stdgates.inc"; '
+                  'gate own(a) c,t { p(a) t; cx c,t; gphase(-pi/4); } '
+                  'qubit[3] q; own(pi/4) q[2],q[0];')
+        output = subprocess.run([BINARY, '--clifford-t', '--dump'], input=source,
+                                text=True, capture_output=True, check=True).stdout
+        np.testing.assert_allclose(Operator(parse(output)).data, Operator(parse(source)).data, atol=1e-12)
 
     def test_exact_unitaries_including_global_phase(self):
         gates = ['h q[0]', 'x q[0]', 'y q[0]', 'z q[0]', 'sx q[0]', 'cy q[0],q[1]',

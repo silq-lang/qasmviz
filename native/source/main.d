@@ -53,6 +53,7 @@ int main(string[] args) {
                         options.optimization = level;
                         break;
                     case "--width": options.maxWidth = positive(); break;
+                    case "--max-inline-statements": options.maxInlineStatements = positive(); break;
                     case "--eps":
                         auto epsilon = to!double(value());
                         if (!isFinite(epsilon) || epsilon < 0 || epsilon > 1)
