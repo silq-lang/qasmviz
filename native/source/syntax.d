@@ -572,12 +572,13 @@ private struct Parser {
         } else if (accept("extern")) {
             result = new Statement(Op.extern_, span);
             result.name = identifier().text;
-            require("(");
-            if (next.text != ")") {
-                do result.formals ~= formalType(true);
-                while (accept(",") && next.text != ")");
+            if (accept("(")) {
+                if (next.text != ")") {
+                    do result.formals ~= formalType(true);
+                    while (accept(",") && next.text != ")");
+                }
+                require(")");
             }
-            require(")");
             if (accept("->")) {
                 auto keyword = identifier();
                 if (!readType(keyword.text, result.type) || result.type == Type.qubit)

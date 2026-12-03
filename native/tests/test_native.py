@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from shutil import which
 import subprocess
 import sys
 import tempfile
@@ -1779,6 +1780,60 @@ qubit q; bool take = pick(3); if (take) { t q; }"""
         self.assertIn('extern choose(int[16]) -> bool;', report['qasm3'])
         self.assertEqual(report['t-count'], {'lower': 0, 'upper': 1})
         self.assertIn('requires a host implementation', cli(source, '--run', check=False).stderr)
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and which('cc'), 'requires a C shared library')
+    def test_host_library_executes_typed_externs_with_quantum_feedback(self):
+        plugin = r"""
+#include "qasmviz_host.h"
+#include <stdio.h>
+#include <string.h>
+
+int qasmviz_host_call_v1(const char *name, const char *args, const char **reply, size_t *size) {
+    static int calls;
+    static char integer[32];
+    if (strcmp(name, "advance") == 0) {
+        snprintf(integer, sizeof integer, "%d", ++calls);
+        *reply = integer;
+    } else if (strcmp(name, "flip") == 0 && strcmp(args, "[1,\"0010\"]") == 0) {
+        *reply = "true";
+    } else if (strcmp(name, "rotation") == 0) {
+        ++calls;
+        *reply = "\"1000\"";
+    } else if (strcmp(name, "record") == 0 && strcmp(args, "[1]") == 0) {
+        ++calls;
+        *reply = "null";
+    } else return 1;
+    *size = strlen(*reply);
+    return 0;
+}
+"""
+        source = HEADER + """extern advance -> int[16];
+extern flip(int[16], bit[4]) -> bool;
+extern rotation() -> angle[4];
+extern record(int[16]);
+output int[16] attempts;
+qubit[2] q;
+int[16] mark = advance();
+if (flip(mark, "0010")) { x q[1]; t q[1]; }
+rx(rotation()) q[0];
+if (false && advance() > 0) { x q[1]; }
+record(mark); attempts = advance();
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'host.c').write_text(plugin)
+            subprocess.run(['cc', '-shared', '-fPIC', '-I', str(ROOT / 'native/include'),
+                            str(root / 'host.c'), '-o', str(root / 'host.so')], check=True, capture_output=True)
+            host = '--host-library=' + str(root / 'host.so')
+            report = json.loads(cli(source, host, '--run', '--cost', '--json').stdout)
+            self.assertEqual(report['run']['outputs']['attempts'], 4)
+            state, = report['run']['statevector']
+            self.assertEqual(state['basis'], '11')
+            self.assertAlmostEqual(complex(state['re'], state['im']), (1-1j) / 2**0.5)
+            self.assertEqual(report['t-count'], {'lower': 0, 'upper': None})
+            invalid = cli(HEADER + 'extern advance -> bool; output bool b; b = advance();',
+                          host, '--run', check=False)
+            self.assertIn('outside its declared type', invalid.stderr)
 
     def test_calibration_bodies_are_preserved_as_opaque_source(self):
         source = HEADER + """defcalgrammar "openpulse";

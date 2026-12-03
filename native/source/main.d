@@ -3,6 +3,7 @@ module main;
 import approximation : hasGridSynth;
 import basis : parseBasis;
 import frontend : Bound, Options, Result, analyze;
+import host : HostLibrary;
 import includes : resolveIncludes;
 import routing : hasFakeFez;
 import syntax : Diagnostic, parse;
@@ -24,6 +25,7 @@ int main(string[] args) {
     try {
         bool dump, json, cost, noCost, positional;
         Options options;
+        string hostLibrary;
         bool loopLimit, epsilonSet;
         string[] paths;
         for (size_t i = 1; i < args.length; ++i) {
@@ -51,6 +53,7 @@ int main(string[] args) {
                         writeln("--clifford-t lowers supported operations to Clifford+T.");
                         writeln("--eps sets the error budget per approximated Rz rotation (default 1e-10).");
                         writeln("--input NAME=VALUE binds an OpenQASM input for simulation or specialization.");
+                        writeln("--host-library FILE provides OpenQASM extern implementations for --run.");
                         writeln("--legacy-u interprets OpenQASM 3 U with the OpenQASM 2 and Qiskit phase convention.");
                         writeln("Approximate synthesis: ", hasGridSynth ? "available" : "build with GRIDSYNTH=1");
                         writeln("FakeFez routing: ", hasFakeFez ? "available" : "build with FEZ=1");
@@ -97,6 +100,11 @@ int main(string[] args) {
                         if (name in options.inputs) throw new Exception("multiple bindings for input " ~ name);
                         options.inputs[name] = assignment[equals+1 .. $];
                         break;
+                    case "--host-library":
+                        if (hostLibrary.length) throw new Exception("only one --host-library may be supplied");
+                        hostLibrary = value();
+                        if (!hostLibrary.length) throw new Exception("--host-library requires a file path");
+                        break;
                     case "--eps":
                         auto epsilon = to!double(value());
                         if (!isFinite(epsilon) || epsilon < 0 || epsilon > 1)
@@ -131,6 +139,11 @@ int main(string[] args) {
         }
         if (epsilonSet && !options.cliffordT) throw new Exception("--eps requires --clifford-t");
         if (loopLimit && !options.cliffordT) throw new Exception("--max-loop-variants requires --clifford-t");
+        if (hostLibrary.length) {
+            if (!options.simulate) throw new Exception("--host-library requires --run");
+            options.host = new HostLibrary(hostLibrary);
+        }
+        scope(exit) if (options.host !is null) options.host.close();
         if (!paths.length) paths = ["-"];
         const selectedOutput = options.show || dump || options.dump2 || options.simulate || cost || json;
         options.defaultShow = !selectedOutput && paths.length == 1;

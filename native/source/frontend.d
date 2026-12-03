@@ -10,6 +10,7 @@ import drawing : Drawing, DrawingUnavailable;
 import exact : ArithmeticLimit, Rational;
 import inlining : expandDefinitions, sizedTypeName, typeName;
 import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, canonicalName, signature;
+import host : HostLibrary;
 import matrix_lowering : lowerMatrix;
 import syntax;
 import target : NativeTarget, namedTargetGates, targetDefinitions;
@@ -29,7 +30,7 @@ import std.array : appender, join, replace;
 import std.bigint : BigInt;
 import std.conv : to;
 import std.format : format;
-import std.json : JSONValue;
+import std.json : JSONType, JSONValue;
 import std.math : PI, abs, isFinite, isNaN, remainder, round, signbit;
 
 struct Bound {
@@ -145,6 +146,12 @@ private struct PoweredDefinition {
 private struct GateArguments {
     Angle[] angles;
     Matrix matrix;
+}
+
+private struct ExternalSignature {
+    Binding[] parameters;
+    Binding result;
+    bool hasArrays;
 }
 
 private struct TimedBlock {
@@ -267,6 +274,7 @@ struct Options {
     uint optimization = 3;
     double epsilon = 1e-10;
     string[string] inputs;
+    HostLibrary host;
 }
 
 Result analyze(Program program, Options options) {
@@ -315,7 +323,7 @@ private class Frontend {
     bool[Statement] terminationPoints;
     size_t[BigInt][Statement] switchLabels;
     Induction[Statement] inductions;
-    Statement[string] externs;
+    ExternalSignature[string] externs;
     bool[string] calibrated;
     bool[string] calibratedReadouts;
     Statement anyMeasureCalibration;
@@ -686,7 +694,7 @@ private class Frontend {
             throw new Diagnostic(expression.span, "invalid classical cast to " ~ typeName(expression.castType));
         if (expression.kind == ExprKind.call) {
             if (auto foreign = expression.text in externs) {
-                if (expression.arguments.length != foreign.formals.length || !foreign.returnsValue)
+                if (expression.arguments.length != foreign.parameters.length || foreign.result is null)
                     throw new Diagnostic(expression.span, "extern expression requires its declared arguments and a return value");
                 result.dynamic = true;
             } else {
@@ -793,11 +801,8 @@ private class Frontend {
                 auto pattern = whole.angleWidth ? angleBits(whole) : whole.value.numerator;
                 return new Number(Rational(((pattern >> value.toLong()) & 1) == 1));
             case ExprKind.call:
-                if (e.text in externs) {
-                    if (shot !is null && shot.simulation !is null)
-                        throw new Diagnostic(e.span, "extern " ~ e.text ~ " requires a host implementation");
-                    return null;
-                }
+                if (auto foreign = e.text in externs)
+                    return shot !is null && shot.simulation !is null ? invokeExtern(e, *foreign, shot) : null;
                 if (e.text == "sizeof") return arraySize(e, shot);
                 if (e.text == "mod" || e.text == "pow") {
                     if (e.arguments.length != 2) return null;
@@ -996,6 +1001,106 @@ private class Frontend {
         auto exact = isFinite(value) ? doubleRational(value) : Rational(0);
         return new Number(exact, false, true, false, 0, value, false, TimingUnit.none,
                           width == 32 ? 32 : 64);
+    }
+
+    Binding externType(Type type, Expr declaration, Span span) {
+        auto binding = new Binding;
+        binding.type = type;
+        if (declaration is null) return binding;
+        checkExpr(declaration);
+        auto width = integer(declaration, "extern width must be a constant integer");
+        if (width <= 0 || width > 4096 || type == Type.bool_ || type == Type.duration || type == Type.stretch)
+            throw new Diagnostic(span, "invalid extern type width");
+        if ((type == Type.float_ || type == Type.complex_) && width != 32 && width != 64)
+            throw new Diagnostic(span, "extern floating-point width must be 32 or 64");
+        if (type == Type.bit) {
+            binding.array = true;
+            binding.size = cast(size_t)width;
+        } else binding.valueWidth = cast(size_t)width;
+        return binding;
+    }
+
+    static BigInt externInteger(JSONValue value) {
+        if (value.type == JSONType.integer) return BigInt(value.integer);
+        if (value.type == JSONType.uinteger) return BigInt(value.uinteger);
+        if (value.type == JSONType.string && value.str.length && value.str.length <= 1235) return BigInt(value.str);
+        throw new AnalysisUnavailable();
+    }
+
+    static double externReal(JSONValue value) {
+        switch (value.type) {
+            case JSONType.float_: return value.floating;
+            case JSONType.integer: return cast(double)value.integer;
+            case JSONType.uinteger: return cast(double)value.uinteger;
+            case JSONType.string:
+                if (value.str == "NaN") return double.nan;
+                if (value.str == "Infinity") return double.infinity;
+                if (value.str == "-Infinity") return -double.infinity;
+                break;
+            default: break;
+        }
+        throw new AnalysisUnavailable();
+    }
+
+    static BigInt externBits(JSONValue value, size_t width, Span span) {
+        if (value.type != JSONType.string || value.str.length != width) throw new AnalysisUnavailable();
+        foreach (digit; value.str) if (digit != '0' && digit != '1') throw new AnalysisUnavailable();
+        return digits(value.str, 2, span);
+    }
+
+    static Number* externResult(Binding type, JSONValue value, Span span) {
+        if (type is null) {
+            if (!value.isNull) throw new AnalysisUnavailable();
+            return null;
+        }
+        switch (type.type) {
+            case Type.bool_:
+                if (value.type != JSONType.true_ && value.type != JSONType.false_) throw new AnalysisUnavailable();
+                return new Number(Rational(value.type == JSONType.true_));
+            case Type.uint_, Type.int_:
+                return stored(type, new Number(Rational(externInteger(value), BigInt(1))));
+            case Type.bit:
+                auto bits = type.array ? externBits(value, type.size, span) : externInteger(value);
+                return stored(type, new Number(Rational(bits, BigInt(1))));
+            case Type.float_: return floatingNumber(externReal(value), type.valueWidth);
+            case Type.complex_: return complexNumber(externReal(value["re"]), externReal(value["im"]), type.valueWidth);
+            case Type.angle:
+                if (!type.valueWidth) return floatingNumber(externReal(value));
+                return fromAngleBits(externBits(value, type.valueWidth, span), type.valueWidth);
+            case Type.duration, Type.stretch:
+                auto unit = value["unit"].str;
+                auto amount = value["value"];
+                auto denominator = externInteger(amount["denominator"]);
+                if (denominator <= 0 || unit != "dt" && unit != "ns") throw new AnalysisUnavailable();
+                return duration(Rational(externInteger(amount["numerator"]), denominator),
+                                unit == "dt" ? TimingUnit.dt : TimingUnit.ns);
+            default: throw new AnalysisUnavailable();
+        }
+    }
+
+    Number* invokeExtern(Expr call, ExternalSignature foreign, Shot shot) {
+        if (options.host is null)
+            throw new Diagnostic(call.span, "extern " ~ call.text ~ " requires a host implementation");
+        if (foreign.hasArrays)
+            throw new Diagnostic(call.span, "extern array arguments are unavailable in ideal simulation");
+        auto args = new JSONValue[foreign.parameters.length];
+        foreach (i, type; foreign.parameters) {
+            try {
+                auto value = scalarValue(known(call.arguments[i], shot), type);
+                if (type.type == Type.angle && type.valueWidth)
+                    args[i] = JSONValue(bitString(angleBits(value), type.valueWidth));
+                else args[i] = scalarOutput(type, value);
+            } catch (AnalysisUnavailable) {
+                throw new Diagnostic(call.arguments[i].span, "extern argument does not match its declared type or width");
+            }
+        }
+        try {
+            return externResult(foreign.result, options.host.call(call.text, args), call.span);
+        } catch (AnalysisUnavailable) {
+            throw new Diagnostic(call.span, "extern " ~ call.text ~ " returned a value outside its declared type");
+        } catch (Exception exc) {
+            throw new Diagnostic(call.span, "extern " ~ call.text ~ ": " ~ exc.msg);
+        }
     }
 
     static Number* asFloat(Number* value, size_t width) {
@@ -1341,9 +1446,12 @@ private class Frontend {
         return expr !is null && (expr.kind == ExprKind.set || expr.kind == ExprKind.range);
     }
 
-    size_t arrayIndex(Expr expression, size_t width, Shot shot) {
+    size_t arrayIndex(Expr expression, size_t width, Shot shot, bool shapeOnly = false) {
         auto value = known(expression, shot);
-        if (value is null) throw new AnalysisUnavailable();
+        if (value is null) {
+            if (shapeOnly && width) return 0;
+            throw new AnalysisUnavailable();
+        }
         if (value.inPi || value.timing || value.fractional || !value.value.isInteger())
             throw new Diagnostic(expression.span, "array index must be an integer");
         auto index = value.value.numerator;
@@ -1378,7 +1486,7 @@ private class Frontend {
             else {
                 if (item.kind == ExprKind.set)
                     throw new Diagnostic(item.span, "classical arrays use integer indices or ranges");
-                auto index = shapeOnly && extent && known(item, shot) is null ? 0 : arrayIndex(item, extent, shot);
+                auto index = arrayIndex(item, extent, shot, shapeOnly);
                 result.append(ArrayAxis(extent, IndexSpan(cast(long)index, 1, 1)));
             }
         }
@@ -2036,7 +2144,7 @@ private class Frontend {
                 return ["+", "-", "*", "/", "%", "**", "&", "|", "^", "<<", ">>"].canFind(value.text) &&
                     integerExpression(value.left) && integerExpression(value.right);
             case ExprKind.call:
-                if (auto foreign = value.text in externs) return foreign.returnsValue && integerType(foreign.type);
+                if (auto foreign = value.text in externs) return foreign.result !is null && integerType(foreign.result.type);
                 return value.text == "popcount" || value.text == "sizeof";
             default: return false;
         }
@@ -2399,19 +2507,21 @@ private class Frontend {
             case Op.extern_:
                 if (scopes.length != 1 || stmt.name in externs || lookup(stmt.name) !is null || recognizedGate(stmt.name))
                     throw new Diagnostic(stmt.span, "extern requires a unique global name");
+                ExternalSignature foreign;
                 foreach (argument; stmt.formals) {
-                    checkExpr(argument.width);
+                    foreign.parameters ~= externType(argument.type, argument.width, stmt.span);
+                    foreign.hasArrays |= argument.access != ArrayAccess.none;
                     checkExpr(argument.rank);
                     foreach (dimension; argument.dimensions) checkExpr(dimension);
                 }
-                checkExpr(stmt.size);
-                externs[stmt.name] = stmt;
+                if (stmt.returnsValue) foreign.result = externType(stmt.type, stmt.size, stmt.span);
+                externs[stmt.name] = foreign;
                 break;
             case Op.expression_:
                 auto expression = stmt.value;
-                auto foreign = expression.kind == ExprKind.call ? externs.get(expression.text, null) : null;
-                if (foreign !is null && !foreign.returnsValue) {
-                    if (foreign.formals.length != expression.arguments.length)
+                auto foreign = expression.kind == ExprKind.call ? expression.text in externs : null;
+                if (foreign !is null && foreign.result is null) {
+                    if (foreign.parameters.length != expression.arguments.length)
                         throw new Diagnostic(stmt.span, "incorrect argument count for " ~ expression.text);
                     foreach (argument; expression.arguments) checkExpr(argument);
                     result.dynamic = true;
@@ -3177,8 +3287,11 @@ private class Frontend {
     }
 
     Number* arrayElement(Expr expression, Binding type, Shot shot) {
-        auto value = known(expression, shot);
-        if (type.type == Type.duration) {
+        return scalarValue(known(expression, shot), type);
+    }
+
+    static Number* scalarValue(Number* value, Binding type) {
+        if (type.type == Type.duration || type.type == Type.stretch) {
             if (value is null || !value.timing) throw new AnalysisUnavailable();
             return value;
         }
@@ -3674,7 +3787,7 @@ private class Frontend {
             if (value !is null && (value.inPi || value.value.isZero())) {
                 angles ~= Angle(value.value);
             } else {
-                auto radians = numericValue(arg, shot);
+                auto radians = value is null ? numericValue(arg, shot) : asDouble(value);
                 if (!isFinite(radians))
                     throw new SynthesisError(arg.span, "expected a finite constant rotation angle");
                 angles ~= angleFromRadians(radians);
@@ -3786,7 +3899,7 @@ private class Frontend {
             auto value = known(mod.parameter, shot);
             if (value !is null && (value.timing || value.complexValue))
                 throw new SynthesisError(mod.span, "gate power needs a real exponent");
-            auto exponent = numericValue(mod.parameter, shot);
+            auto exponent = value is null ? numericValue(mod.parameter, shot) : asDouble(value);
             if (!isFinite(exponent)) throw new SynthesisError(mod.span, "gate power needs a finite exponent");
             exponents ~= Exponent(exponent, value !is null && !value.inPi ? &value.value : null);
         }

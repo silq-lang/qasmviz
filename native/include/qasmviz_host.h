@@ -1,0 +1,31 @@
+#ifndef QASMVIZ_HOST_H
+#define QASMVIZ_HOST_H
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Export this function from a shared library passed to --host-library.
+ * arguments is a null-terminated JSON array, in declaration order.
+ * On success return zero and set reply and reply_size to one JSON value.
+ * The reply buffer must remain valid until the next call. Return a nonzero
+ * status on failure. Calls are synchronous during ideal simulation.
+ *
+ * A void result uses null. Integers use JSON integers or decimal strings.
+ * A scalar bit uses 0 or 1. Packed bits and sized angles use binary strings
+ * with the low bit last.
+ * An unsized angle is in radians. Reals may use "NaN", "Infinity" and
+ * "-Infinity". Complex values have re and im fields. Durations have a unit
+ * (ns or dt) and a value with integer numerator and denominator fields.
+ */
+int qasmviz_host_call_v1(const char *name, const char *arguments,
+                        const char **reply, size_t *reply_size);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
