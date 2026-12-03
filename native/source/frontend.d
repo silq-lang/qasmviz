@@ -353,7 +353,7 @@ private class Frontend {
         logicalWidth = result.width;
         if (options.hardware.layout !is null) result.width = options.hardware.layout.width;
         if (result.width == 1 || canTerminate) countBasedDepthBounds();
-        if (result.width <= 65_536) analyzeDepth();
+        analyzeDepth();
         if (result.dynamic && result.width <= 8 && !options.hardware.flag.length && !opaquePulses) analyzeExpectations();
         if (options.simulate) result.run = simulate();
         auto buffer = appender!string;
@@ -2861,18 +2861,27 @@ private class Frontend {
         return result;
     }
 
-    size_t[] affected(Statement stmt) {
-        if (auto prior = stmt in effectSets) return *prior;
+    size_t[] affected(Statement stmt, bool budgeted = false) {
+        if (auto prior = stmt in effectSets) {
+            if (budgeted) spendSchedule((*prior).length);
+            return *prior;
+        }
         bool[size_t] set;
+        auto statics = new Shot();
         void add(Statement item) {
+            if (budgeted) spendSchedule();
             if (item.op == Op.alias_) return;
-            if ((item.op == Op.barrier || item.op == Op.delay) && !item.wires.length)
+            if ((item.op == Op.barrier || item.op == Op.delay) && !item.wires.length) {
+                if (budgeted) spendSchedule(result.width);
                 foreach (wire; 0 .. result.width) set[wire] = true;
+            }
             foreach (operand; item.wires) {
                 auto binding = operands[operand.span.begin];
+                if (budgeted) chargeWires(operand, binding);
                 try {
-                    foreach (wire; runtimeWires(operand, new Shot())) set[wire] = true;
+                    foreach (wire; runtimeWires(operand, statics)) set[wire] = true;
                 } catch (AnalysisUnavailable) {
+                    if (budgeted) spendSchedule(binding.size);
                     if (binding.wireView.length)
                         foreach (wire; binding.wireView) set[wire.id] = true;
                     else foreach (wire; binding.first .. binding.first + binding.size) set[wire] = true;
@@ -2921,10 +2930,10 @@ private class Frontend {
         scheduleWork -= amount;
     }
 
-    size_t[] timedWires(Statement stmt, Shot statics) {
-        if (!stmt.wires.length) return affected(stmt);
+    size_t[] timedWires(Statement stmt, Shot statics, bool budgeted = false) {
+        if (!stmt.wires.length) return affected(stmt, budgeted);
         size_t[] wires;
-        foreach (operand; stmt.wires) wires ~= runtimeWires(operand, statics);
+        foreach (operand; stmt.wires) wires ~= runtimeWires(operand, statics, budgeted);
         return wires;
     }
 
@@ -3020,7 +3029,7 @@ private class Frontend {
                 case Op.measure:
                     if (arm) throw new AnalysisUnavailable();
                     node = new ScheduleNode(LayerKind.measure);
-                    node.wires = runtimeWires(stmt.wires[0], statics);
+                    node.wires = runtimeWires(stmt.wires[0], statics, true);
                     auto target = destinations.get(stmt, null);
                     if (target !is null)
                         foreach (offset; readoutOffsets(stmt.target, target, statics))
@@ -3035,7 +3044,7 @@ private class Frontend {
                     if (arm) throw new AnalysisUnavailable();
                     auto keys = guardBits(stmt.value, statics);
                     if (!keys.length) throw new AnalysisUnavailable();
-                    auto wires = affected(stmt);
+                    auto wires = affected(stmt, true);
                     Binding test;
                     try { test = switchRegister(stmt, statics); }
                     catch (Qasm2ExportError) {}
@@ -3050,6 +3059,7 @@ private class Frontend {
                         if (stmt.cases.length > 128) throw new AnalysisUnavailable();
                         auto fallback = schedule(stmt.alternative, statics, true);
                         foreach_reverse (candidate; stmt.cases) {
+                            spendSchedule(wires.length);
                             node = new ScheduleNode(LayerKind.choice);
                             node.keys = keys;
                             node.wires = wires;
@@ -3062,24 +3072,22 @@ private class Frontend {
                     break;
                 case Op.reset:
                     node = new ScheduleNode(LayerKind.reset);
-                    node.wires = runtimeWires(stmt.wires[0], statics);
+                    node.wires = runtimeWires(stmt.wires[0], statics, true);
                     break;
                 case Op.barrier:
                     node = new ScheduleNode(LayerKind.fence);
                     node.instruction = "barrier";
-                    if (!stmt.wires.length) {
-                        foreach (i; 0 .. result.width) node.wires ~= i;
-                    } else foreach (operand; stmt.wires) node.wires ~= runtimeWires(operand, statics);
+                    node.wires = timedWires(stmt, statics, true);
                     break;
                 case Op.delay:
                     node = new ScheduleNode(LayerKind.gates);
                     node.instruction = "delay";
-                    node.layers = [Layer(timedWires(stmt, statics), [1, 0, 0])];
+                    node.layers = [Layer(timedWires(stmt, statics, true), [1, 0, 0])];
                     node.counts["delays"] = 1;
                     break;
                 case Op.box:
                     auto boundary = new ScheduleNode(LayerKind.fence);
-                    boundary.wires = affected(stmt);
+                    boundary.wires = affected(stmt, true);
                     output ~= boundary;
                     output ~= schedule(stmt.body, statics, arm);
                     output ~= boundary;
@@ -3135,7 +3143,7 @@ private class Frontend {
                                 node.events ~= Primitive("unsupported", operandList);
                             } else node.events ~= lowered;
                         }
-                    });
+                    }, true);
                     break;
                 case Op.block:
                     output ~= schedule(stmt.body, statics, arm);
@@ -3155,7 +3163,7 @@ private class Frontend {
                             node.keys = [bit.key];
                             node.positiveGuard = bit.positive;
                         }
-                        node.wires = affected(stmt);
+                        node.wires = affected(stmt, true);
                         node.yes = schedule(stmt.body, statics, true);
                         node.no = schedule(stmt.alternative, statics, true);
                     }
@@ -3193,7 +3201,7 @@ private class Frontend {
 
     void analyzeDepth() {
         try {
-            scheduleWork = 4096 + min(program.source.length, 500_000) * 16;
+            scheduleWork = sourceWork(4096, 16);
             auto nodes = schedule(program.statements, new Shot());
             Clock lower, upper;
             lower.visit(nodes, false);
@@ -3208,7 +3216,7 @@ private class Frontend {
                 if (basis.virtualZ) result.depthBounds["depth"] = Bound(report.pulseDepth, report.pulseDepth);
             }
             if (result.dynamic && !opaquePulses) {
-                auto budget = new ProofBudget(2048 + min(program.source.length, 500_000) * 24);
+                auto budget = new ProofBudget(sourceWork(2048, 24));
                 auto trace = traceReadouts(nodes, budget);
                 if (trace.activeCount) {
                     result.counts["mcm-count"] = Bound(trace.activeCount, trace.activeCount);
@@ -3234,6 +3242,11 @@ private class Frontend {
         } catch (ArithmeticLimit) {
         } catch (SynthesisError) {
         }
+    }
+
+    size_t sourceWork(size_t base, size_t rate) const {
+        auto bytes = program.source.length;
+        return bytes > (size_t.max - base) / rate ? size_t.max : base + bytes * rate;
     }
 
     static void countNodeGate(ref ulong[string] counts, string name, size_t arity) {
@@ -3263,7 +3276,7 @@ private class Frontend {
 
     void analyzeExpectations() {
         auto initial = new Shot();
-        auto budget = new ProofBudget(2048 + min(program.source.length, 500_000) * 24);
+        auto budget = new ProofBudget(sourceWork(2048, 24));
         initial.exact = new ExactVector(budget);
         Shot[] paths;
         try {
@@ -3765,8 +3778,14 @@ private class Frontend {
         shot.knownBits[target] = shot.knownBits.get(target, BigInt(0)) | mask;
     }
 
-    size_t[] runtimeWires(Reference operand, Shot shot) {
+    void chargeWires(Reference operand, Binding binding) {
+        if (auto view = operand.span.begin in selections) spendSchedule((*view).length);
+        else spendSchedule(operand.index is null ? binding.size : 1);
+    }
+
+    size_t[] runtimeWires(Reference operand, Shot shot, bool budgeted = false) {
         auto address = operands[operand.span.begin];
+        if (budgeted) chargeWires(operand, address);
         size_t[] result;
         if (auto view = operand.span.begin in selections) {
             foreach (wire; *view) result ~= wire.id;
@@ -3781,11 +3800,11 @@ private class Frontend {
         return result;
     }
 
-    void visitGate(Statement stmt, Shot shot, scope void delegate(size_t[], Wire[]) visitor) {
+    void visitGate(Statement stmt, Shot shot, scope void delegate(size_t[], Wire[]) visitor, bool budgeted = false) {
         size_t copies = 1;
         size_t[][] operands;
         foreach (operand; stmt.wires) {
-            auto actual = runtimeWires(operand, shot);
+            auto actual = runtimeWires(operand, shot, budgeted);
             copies = max(copies, actual.length);
             operands ~= actual;
         }

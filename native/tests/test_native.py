@@ -1090,7 +1090,7 @@ seen=measure q; if(seen){t q;}"""
 
     def test_ripple_adder_expected_counts_do_not_need_a_state_vector(self):
         source = (ROOT / 'tests/circuits/adder-31.qasm').read_text()
-        for padding in (0, 100):
+        for padding in (0, 100, 100_000):
             with self.subTest(padding=padding):
                 circuit = source if not padding else source.replace(
                     'qubit[31] q;', f'qubit[{padding}] unused; qubit[31] q;')
@@ -1101,6 +1101,12 @@ seen=measure q; if(seen){t q;}"""
                 self.assertEqual(expected['2q-count'], {'numerator': 291, 'denominator': 2})
                 self.assertEqual(expected['gate-counts']['cp'], {'numerator': 9, 'denominator': 2})
                 self.assertEqual(result['expected-depths']['depth'], {'numerator': 279, 'denominator': 2})
+
+    def test_wide_broadcast_keeps_counts_without_materializing_a_schedule(self):
+        source = HEADER + 'qubit[10000000] q; h q;'
+        result = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(result['gate-count'], {'lower': 10000000, 'upper': 10000000})
+        self.assertIsNone(result['depth'])
 
     def test_streamed_diagonal_feedback_scales_across_many_reused_bits(self):
         source = HEADER + 'qubit[256] q; bit b; ' + (
