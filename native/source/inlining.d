@@ -1034,7 +1034,6 @@ private class Expander {
         }
         void invoke(Reference[] actual, Control[] selected, Name[string] scope_) {
             if (variablePower && !repeatedPower) {
-                countExpansion(stmt.span, 1);
                 auto name = canonicalName(gateName);
                 auto exponents_ = parameters[0 .. exponents.length];
                 if (definition !is null) {
@@ -1046,12 +1045,15 @@ private class Expander {
                     if (name == "cu3") {
                         writeEulerPower("u3", arguments, targets[1 .. 2], selected ~ Control(targets[0]),
                                         modifiers, exponents_, inheritedInverse, stmt.span);
-                    } else if (eulerGate(name) || name == "cu") {
-                        if (name == "cu" && selected.length)
-                            throw new Diagnostic(stmt.span, "a fractional cu gate already has one control");
+                    } else if (name == "cu") {
+                        writeEulerPower(name, arguments, targets[1 .. 2], selected ~ Control(targets[0]),
+                                        modifiers, exponents_, inheritedInverse, stmt.span);
+                    } else if (eulerGate(name)) {
                         writeEulerPower(name, arguments, targets, selected, modifiers, exponents_, inheritedInverse, stmt.span);
-                    } else poweredGate(name, arguments, targets, selected, modifiers,
-                                       exponents_, inheritedInverse, stmt.span);
+                    } else {
+                        countExpansion(stmt.span, 1);
+                        poweredGate(name, arguments, targets, selected, modifiers, exponents_, inheritedInverse, stmt.span);
+                    }
                 }
             } else if (repeatedPower) {
                 repeatGate(parameters[0 .. exponents.length], inverse, stmt.span, (adjoint) {
@@ -1251,11 +1253,20 @@ private class Expander {
 
     void writeEulerPower(string name, string[] args, string[] wires, Control[] controls,
                          GateModifier[] modifiers, string[] exponents, bool inverse, Span span) {
-        if (controls.length > 1)
-            throw new Diagnostic(span, "real powers of Euler gates support at most one control");
+        if (controls.length > 1) {
+            controlledPower(name, args, wires, controls, modifiers, exponents, inverse, span);
+            return;
+        }
+        countExpansion(span, 1);
         string[] prefix;
+        const flip = name == "cu" && controls.length && controls[0].negative;
+        if (flip) {
+            countExpansion(span, 2);
+            writeGate("x", [], [controls[0].wire]);
+        }
+        scope(exit) if (flip) writeGate("x", [], [controls[0].wire]);
         if (controls.length) {
-            prefix ~= controls[0].negative ? "negctrl" : "ctrl";
+            if (name != "cu") prefix ~= controls[0].negative ? "negctrl" : "ctrl";
             wires = [controls[0].wire] ~ wires;
         }
         if (inverse) prefix ~= "inv";
@@ -1265,6 +1276,45 @@ private class Expander {
             else if (modifier.name == "pow") prefix ~= "pow(" ~ exponents[exponent++] ~ ")";
         }
         writeGate(name, args, wires, prefix.join(" @ "));
+    }
+
+    void controlledPower(string name, string[] args, string[] wires, Control[] controls,
+                         GateModifier[] modifiers, string[] exponents, bool inverse, Span span) {
+        string[] positive;
+        bool[string] seen;
+        foreach (control; controls) {
+            if (control.wire in seen || wires.canFind(control.wire))
+                throw new Diagnostic(span, "overlapping control and target operands");
+            seen[control.wire] = true;
+            positive ~= control.wire;
+            if (control.negative) {
+                countExpansion(span, 2);
+                writeGate("x", [], [control.wire]);
+            }
+        }
+        scope(exit) foreach_reverse (control; controls)
+            if (control.negative) writeGate("x", [], [control.wire]);
+        if (reserveAncillas(controls.length - 1)) {
+            conjunction(positive, span, (control) =>
+                writeEulerPower(name, args, wires, [Control(control)], modifiers, exponents, inverse, span));
+            return;
+        }
+        auto half = [GateModifier(span, "pow")];
+        if (inverse) half ~= GateModifier(span, "inv");
+        half ~= modifiers;
+        auto halfExponents = ["0.5"] ~ exponents;
+        auto last = [Control(positive[$-1])];
+        Control[] preceding;
+        foreach (wire; positive[0 .. $-1]) preceding ~= Control(wire);
+        // With W² = U, a controlled W, a conditional flip of the last
+        // control, and the adjoint of that controlled W implement the
+        // correction that leaves U only when all controls are set.
+        countExpansion(span, 2);
+        writeEulerPower(name, args, wires, last, half, halfExponents, false, span);
+        builtinGate("x", [], [last[0].wire], preceding, false, span);
+        writeEulerPower(name, args, wires, last, half, halfExponents, true, span);
+        builtinGate("x", [], [last[0].wire], preceding, false, span);
+        writeEulerPower(name, args, wires, preceding, half, halfExponents, false, span);
     }
 
     void retainPoweredGate(Definition definition, Span span, size_t parameters, size_t wires) {

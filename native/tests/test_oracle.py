@@ -193,6 +193,26 @@ class OracleTests(unittest.TestCase):
             matrix = Operator(parse(approx.replace('const float before = 0.2;', ''))).data
             self.assertLessEqual(np.linalg.norm(matrix - expected, 2), 1e-4)
 
+    def test_fractional_gates_with_multiple_controls_preserve_every_branch(self):
+        from qiskit.circuit.library import UGate, UnitaryGate
+
+        base = np.exp(0.55j) * Operator(UGate(1.1, 0.2, -0.5)).data
+        phases, vectors = np.linalg.eig(base)
+        powered = vectors @ np.diag(np.exp(0.43j * np.angle(phases))) @ np.linalg.inv(vectors)
+        header = 'OPENQASM 3.0; include "stdgates.inc"; qubit[3] q; '
+        for operation, expected in (
+            ('negctrl @ ctrl @ pow(0.43) @ U(1.1,0.2,-0.5) q[0],q[1],q[2];',
+             Operator(UnitaryGate(powered).control(2, ctrl_state=2)).data),
+            ('ctrl @ pow(0.5) @ cu(0,0,pi,pi) q[0],q[1],q[2];', np.diag([1, 1, 1, 1j, 1, 1, 1, 1])),
+        ):
+            for extra in ([], ['--width=4']):
+                with self.subTest(operation=operation, flags=extra):
+                    result = subprocess.check_output([BINARY, '--cx-rx', '--dump', *extra],
+                                                     input=header+operation, text=True)
+                    matrix = Operator(parse(result)).data
+                    np.testing.assert_allclose(matrix[:8, :8], expected, atol=1e-12, rtol=0)
+                    np.testing.assert_allclose(matrix[8:, :8], 0, atol=1e-12, rtol=0)
+
     def test_fractional_custom_gate_powers_compose_bounded_loops_in_order(self):
         from qiskit import QuantumCircuit
 
