@@ -4504,9 +4504,13 @@ private class Frontend {
             matchingCalibrations(stmt.name, stmt.arguments, stmt.wires, false).length != 0;
         if (matched) {
             if (targeted && hasPulseModel()) {
-                if (runtime.length || runtimeWires)
-                    throw new Diagnostic(stmt.span, "pulse unitary lowering requires static operands and arguments");
-                capturePulseUnitary(stmt);
+                if (dynamicAddresses)
+                    throw new Diagnostic(stmt.span, "pulse unitary lowering requires fixed qubit aliases");
+                Bound[string] ignored;
+                auto replacement = runtime.length ?
+                    "{\n" ~ specialize(stmt, runtime, parameters, ignored, () => compilePulseUnitary(stmt)) ~ "}" :
+                    compilePulseUnitary(stmt);
+                rotationEdits ~= Edit(stmt.span, replacement);
                 return;
             }
             if (targeted || options.simulate && !hasPulseModel())
@@ -4668,8 +4672,9 @@ private class Frontend {
         return true;
     }
 
-    string specialize(Statement stmt, Binding[] runtime, Binding[] parameters, ref Bound[string] counts) {
-        if (!options.hardware.isFez && !parameters.length && runtime.length == 1 && stmt.wires.length &&
+    string specialize(Statement stmt, Binding[] runtime, Binding[] parameters, ref Bound[string] counts,
+                       scope string delegate() calibration = null) {
+        if (calibration is null && !options.hardware.isFez && !parameters.length && runtime.length == 1 && stmt.wires.length &&
             loopOperandsInRange(stmt.wires, runtime[0]))
             return lower(stmt, counts, true);
 
@@ -4678,7 +4683,7 @@ private class Frontend {
             ulong total = 1;
             auto allowed = min(options.maxLoopVariants, 1_000_000);
             foreach (binding; inputs) {
-                const canUseResidues = !options.hardware.flag.length && runtime.length == 1 &&
+                const canUseResidues = calibration is null && !options.hardware.flag.length && runtime.length == 1 &&
                     parameters.length == 1 && binding is parameters[0];
                 GateDomain domain;
                 try { domain = gateDomain(binding, stmt.span); }
@@ -4704,13 +4709,16 @@ private class Frontend {
         const savedAddedGates = addedGates;
         auto savedDefinitions = definitionsNeeded.dup;
         const addressChoices = runtime.length != parameters.length;
-        bool canKeepAddresses() { return addressChoices && !options.hardware.isFez && symbolicOperands(stmt); }
+        bool canKeepAddresses() {
+            return calibration is null && addressChoices && !options.hardware.isFez && symbolicOperands(stmt);
+        }
         GateDomain[] domains;
         bool symbolic;
         try {
             domains = plan(runtime);
             if (!domains.length) return "";
         } catch (SynthesisError exc) {
+            if (calibration !is null) throw exc;
             if (auto recipe = parametricRecipe(stmt)) {
                 bool indirect = stmt.wires.canFind!(wire => wire.index !is null &&
                     wire.span.begin !in selections && known(wire.index) is null);
@@ -4736,7 +4744,7 @@ private class Frontend {
         }
 
         string compile(size_t level, ref Bound[string] combined) {
-            if (level == domains.length) return lower(stmt, combined, symbolic);
+            if (level == domains.length) return calibration is null ? lower(stmt, combined, symbolic) : calibration();
             auto domain = domains[level];
             auto binding = domain.binding;
             auto previous = binding.value;
@@ -7516,7 +7524,7 @@ private class Frontend {
         return value;
     }
 
-    void capturePulseUnitary(Statement stmt) {
+    string compilePulseUnitary(Statement stmt) {
         auto requested = known(stmt.size);
         if (stmt.size !is null && requested is null)
             throw new Diagnostic(stmt.span, "pulse unitary lowering requires a static duration");
@@ -7569,7 +7577,7 @@ private class Frontend {
             throw new Diagnostic(stmt.span, "pulse model " ~ stmt.name ~ ": " ~ error.msg);
         }
         replacement.put("}");
-        rotationEdits ~= Edit(stmt.span, replacement.data);
+        return replacement.data;
     }
 
     void simulatePulseBlock(Statement stmt, Shot shot) {

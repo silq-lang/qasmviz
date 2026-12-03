@@ -2915,6 +2915,45 @@ if (m) { shift(pi/2)[5ns] $1; }
             bad = cli(source.replace('{ shift(', '{ bad_phase('), host, '--clifford-t', '--dump', check=False)
             self.assertIn('pulse model matrix is not unitary', bad.stderr)
 
+    def test_host_unitary_lowering_specializes_measurement_selected_calibrations(self):
+        if not which('cc'):
+            self.skipTest('C compiler required for a test pulse library')
+        plugin = r'''
+#include "qasmviz_host.h"
+#include <string.h>
+int qasmviz_pulse_call_v1(const char *name, const char *context, const char **reply, size_t *size) {
+    static const char identity[] = "{\"unitary\":null}";
+    static const char phase[] = "{\"unitary\":[[{\"re\":1,\"im\":0},{\"re\":0,\"im\":0}],"
+                         "[{\"re\":0,\"im\":0},{\"re\":0.7071067811865476,\"im\":0.7071067811865476}]]}";
+    if (strcmp(name, "shift")) return 1;
+    if (strstr(context, "identity_variant")) *reply = identity;
+    else if (strstr(context, "phase_variant")) *reply = phase;
+    else return 2;
+    *size = strlen(*reply);
+    return 0;
+}
+'''
+        source = HEADER + """defcalgrammar "device";
+defcal shift(0) $1 { identity_variant(); }
+defcal shift(1) $1 { phase_variant(); }
+input bool flip;
+if (flip) { x $0; }
+bit m = measure $0; h $1;
+shift(int(m)) $1;
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            host = host_option(directory, plugin)
+            report = json.loads(cli(source, host, '--clifford-t', '--dump', '--cost', '--json').stdout)
+            self.assertIn('if (m)', report['qasm3'])
+            self.assertEqual(report['t-count'], {'lower': 0, 'upper': 1})
+            for flip in ('true', 'false'):
+                args = ('--input=flip=' + flip, '--run', '--json')
+                expected = json.loads(cli(source, host, *args).stdout)
+                lowered = json.loads(cli(report['qasm3'], *args).stdout)
+                for a, b in zip(expected['statevector'], lowered['statevector'], strict=True):
+                    self.assertEqual(a['basis'], b['basis'])
+                    self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']))
+
     def test_host_pulse_models_return_typed_readouts_and_feed_back(self):
         if not which('cc'):
             self.skipTest('C compiler required for a test pulse library')
