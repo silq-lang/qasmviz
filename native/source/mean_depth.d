@@ -29,6 +29,11 @@ private struct Outcomes {
     Rational* probability;
 }
 
+private struct Predicate {
+    size_t[2] inputs;
+    ubyte trueCases;
+}
+
 /// A scheduling max is tractable when one input dominates, or their ordering
 /// depends on a small set of readouts with a proven joint distribution.
 /// A conditional adds a weighted bit to the mean only when its arms share
@@ -39,6 +44,7 @@ private final class DepthExpressions {
     private size_t[Conditional] conditions;
     private Rational*[size_t] probabilities;
     private bool[size_t] independent;
+    private Predicate[size_t] predicates;
     private size_t next = 1;
     Depth zero;
 
@@ -50,6 +56,62 @@ private final class DepthExpressions {
         source.offset += weight;
         if (weight && source.mean !is null) source.mean = (*source.mean + Rational(weight)).boxed();
         return source;
+    }
+
+    void readout(size_t sample, Rational* probability, bool isolated) {
+        if (!sample || probability is null) return;
+        probabilities[sample] = probability;
+        if (isolated) independent[sample] = true;
+    }
+
+    void definePredicate(size_t sample, Predicate predicate) {
+        predicates[sample] = predicate;
+    }
+
+    private bool joint(size_t first, size_t second, out Rational[4] masses) {
+        auto firstP = probabilities.get(first, null), secondP = probabilities.get(second, null);
+        if (firstP is null || secondP is null) return false;
+        if (max(first, second) in independent) {
+            Rational[2] a = [Rational(1) - *firstP, *firstP], b = [Rational(1) - *secondP, *secondP];
+            foreach (i; 0 .. masses.length) masses[i] = a[i & 1] * b[i >> 1];
+            return true;
+        }
+        if (first !in predicates && second !in predicates) return false;
+        Predicate[2] events = [predicates.get(first, Predicate([first, 0], 0b1010)),
+                               predicates.get(second, Predicate([second, 0], 0b1010))];
+        size_t[4] inputs;
+        size_t count;
+        foreach (event; events) foreach (key; event.inputs) {
+            if (!key) continue;
+            size_t i;
+            while (i < count && inputs[i] != key) ++i;
+            if (i == count) inputs[count++] = key;
+        }
+        sort(inputs[0 .. count]);
+        Rational[2][4] weights;
+        foreach (i, key; inputs[0 .. count]) {
+            auto p = probabilities.get(key, null);
+            if (p is null || i && key !in independent) return false;
+            weights[i] = [Rational(1) - *p, *p];
+        }
+        size_t[2][2] positions;
+        foreach (i, event; events)
+            foreach (j, input; event.inputs)
+                foreach (k, key; inputs[0 .. count])
+                    if (input == key) positions[i][j] = 1U << k;
+        masses[] = Rational(0);
+        foreach (assignment; 0 .. (1U << count)) {
+            auto weight = Rational(1);
+            foreach (i; 0 .. count) weight = weight * weights[i][assignment >> i & 1];
+            size_t outcome;
+            foreach (i, event; events) {
+                auto slot = ((assignment & positions[i][0]) != 0 ? 1 : 0) +
+                            ((assignment & positions[i][1]) != 0 ? 2 : 0);
+                if (event.trueCases & (1U << slot)) outcome |= 1U << i;
+            }
+            masses[outcome] = masses[outcome] + weight;
+        }
+        return true;
     }
 
     private bool maximum(Depth a, Depth b, out Depth result) {
@@ -102,16 +164,13 @@ private final class DepthExpressions {
             return true;
         }
         if (differing != 2 || a.mean is null) return false;
-        auto xSample = samples[changes[0]], ySample = samples[changes[1]];
-        if (max(xSample, ySample) !in independent) return false;
-        auto xProbability = probabilities.get(xSample, null), yProbability = probabilities.get(ySample, null);
-        if (xProbability is null || yProbability is null) return false;
-        Rational[2] xWeights = [Rational(1) - *xProbability, *xProbability];
-        Rational[2] yWeights = [Rational(1) - *yProbability, *yProbability];
+        Rational[4] weights;
+        if (!joint(samples[changes[0]], samples[changes[1]], weights)) return false;
         auto mean = *a.mean;
-        foreach (i, xWeight; xWeights) foreach (j, yWeight; yWeights) {
-            auto difference = gap + (i ? deltas[changes[0]] : 0) + (j ? deltas[changes[1]] : 0);
-            if (difference < 0) mean = mean + xWeight * yWeight * Rational(-difference);
+        foreach (outcome, weight; weights) {
+            auto difference = gap + (outcome & 1 ? deltas[changes[0]] : 0) +
+                                    (outcome & 2 ? deltas[changes[1]] : 0);
+            if (difference < 0) mean = mean + weight * Rational(-difference);
         }
         result = Depth(max(a.low, b.low), max(a.high, b.high), 0, next++, mean.boxed());
         return true;
@@ -229,8 +288,7 @@ private final class DepthExpressions {
         if (probability !is null) {
             if (probability.isZero()) return absent;
             if (*probability == Rational(1)) return present;
-            probabilities[sample] = probability;
-            if (isolated) independent[sample] = true;
+            readout(sample, probability, isolated);
         }
         auto lo = min(absent.low, present.low), hi = max(absent.high, present.high);
         if (absent.expression == present.expression) {
@@ -335,6 +393,7 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
                                      independent.length && independent[i]);
                 }
                 // A new classical destination still waits for the current physical readout.
+                expressions.readout(sample.ordinal, sample.probability, sample.independent);
                 basisReadouts[wire] = sample;
                 if (node.keys.length) bits[node.keys[i]] = sample;
             }
@@ -365,9 +424,24 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
                 if (!other.valid) return null;
                 auto ready = expressions.latest([measurement.ready, other.ready]);
                 auto probability = feedback.branchProbabilities.get(node, null);
-                // The compound event may share outcomes with either input or
-                // with other guards. Only its marginal is available here.
+                Readout[2] inputs = [measurement, other];
+                Predicate predicate;
+                foreach (i, input; inputs) {
+                    if (input.probability is null ||
+                        !input.probability.isZero() && *input.probability != Rational(1))
+                        predicate.inputs[i] = input.ordinal;
+                }
+                foreach (assignment; 0 .. node.guardOutcomes.length) {
+                    size_t slot;
+                    foreach (i, input; inputs) {
+                        bool value = predicate.inputs[i] ? (assignment & (1U << i)) != 0
+                                                         : input.probability !is null && !input.probability.isZero();
+                        if (value != input.inverted) slot |= 1U << i;
+                    }
+                    if (node.guardOutcomes[slot]) predicate.trueCases |= cast(ubyte)(1U << assignment);
+                }
                 measurement = Readout(++sequence, ready, probability, true);
+                expressions.definePredicate(measurement.ordinal, predicate);
                 positive = true;
             }
             Depth[size_t] yes, no;

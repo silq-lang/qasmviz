@@ -1101,7 +1101,7 @@ if (m[0] != m[1]) { t q[10]; }"""
         self.assertIsNone(result.get('expected-counts', {}).get('t-count'))
         self.assertNotIn('t-depth', result.get('expected-depths', {}))
 
-    def test_expected_depth_of_compound_and_overlapping_single_readout_events_is_unknown(self):
+    def test_expected_depth_uses_a_joint_distribution_for_overlapping_guards(self):
         source = HEADER + """qubit[12] q;
 for int i in [0:9] { h q[i]; }
 bit[10] m = measure q[0:9];
@@ -1109,7 +1109,8 @@ if (m[0] && m[1]) { t q[10]; }
 if (m[0]) { t q[11]; }"""
         result = json.loads(cli(source, '--clifford-t', '--cost', '--json').stdout)
         self.assertEqual(result['expected-counts']['t-count'], {'numerator': 3, 'denominator': 4})
-        self.assertNotIn('t-depth', result.get('expected-depths', {}))
+        self.assertEqual(result['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 2})
+        self.assertEqual(result['expected-depths']['depth'], {'numerator': 5, 'denominator': 2})
 
     def test_real_powers_of_user_defined_phase_gates_follow_feedback(self):
         source = HEADER + """gate own(theta) wire { p(theta) wire; }
