@@ -31,6 +31,7 @@ struct GateSite {
     string name;
     Wire[] wires;
     Angle[] arguments;
+    double phase = 0;
 
     bool sameOperands(GateSite other) const {
         if (wires.length != other.wires.length) return false;
@@ -49,10 +50,15 @@ struct GateSite {
     }
 
     string source(string original) {
-        string[] actual;
+        string[] actual, parameters;
         foreach (wire; statement.wires) actual ~= original[wire.span.begin .. wire.span.end];
-        auto parameter = arguments.length ? "(" ~ arguments[0].turnsOfPi.piText().replace("pi", piLiteral) ~ ")" : "";
-        return name ~ parameter ~ " " ~ actual.join(", ") ~ ";";
+        foreach (angle; arguments)
+            parameters ~= angle.exact ? angle.turnsOfPi.piText().replace("pi", piLiteral) :
+                                         format!"%.17g"(angle.radians);
+        auto parameter = parameters.length ? "(" ~ parameters.join(", ") ~ ")" : "";
+        auto gate = name ~ parameter ~ " " ~ actual.join(", ") ~ ";";
+        if (phase) gate ~= format!"\ngphase(%.17g);"(phase);
+        return gate;
     }
 }
 
@@ -110,7 +116,8 @@ private bool merge(ref GateSite left, GateSite right, out bool identity) {
     return true;
 }
 
-Edit[] simplifyGates(Program program, uint level, scope GateSite delegate(Statement) site) {
+Edit[] simplifyGates(Program program, uint level, scope GateSite delegate(Statement) site,
+                     scope bool delegate(ref GateSite, GateSite) rebase = null) {
     Edit[Statement] changes;
     const window = level == 1 ? 1 : 12;
     void block(Statement[] body) {
@@ -133,7 +140,8 @@ Edit[] simplifyGates(Program program, uint level, scope GateSite delegate(Statem
                 if (!current.overlaps(previous)) continue;
                 if (current.sameOperands(previous)) {
                     bool identity = inversePair(previous, current);
-                    if (identity || level == 3 && merge(previous, current, identity)) {
+                    if (identity || level == 3 && (merge(previous, current, identity) ||
+                        rebase !is null && current.wires.length == 1 && rebase(previous, current))) {
                         changes[stmt] = Edit(stmt.span, "");
                         auto earlier = previous.statement;
                         changes[earlier] = Edit(earlier.span, identity ? "" : previous.source(program.source));

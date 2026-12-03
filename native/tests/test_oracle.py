@@ -250,6 +250,35 @@ class OracleTests(unittest.TestCase):
         compiled = subprocess.check_output([BINARY, '--cx-u', '--dump'], input=source, text=True)
         np.testing.assert_allclose(Operator(parse(compiled)).data, Operator(expected).data, atol=1e-12, rtol=0)
 
+    def test_hardware_optimization_fuses_single_qubit_sequences_with_their_phase(self):
+        import json
+        from qiskit import QuantumCircuit
+
+        source = 'include "stdgates.inc"; qubit q; rz(-0.33) q; h q; ry(0.17) q; t q;'
+        reference = QuantumCircuit(1)
+        reference.rz(-0.33, 0)
+        reference.h(0)
+        reference.ry(0.17, 0)
+        reference.t(0)
+        for level, count in ((0, 4), (3, 1)):
+            result = json.loads(subprocess.check_output(
+                [BINARY, '--cx-u', f'--opt={level}', '--dump', '--cost', '--json'],
+                input=source, text=True))
+            self.assertEqual(result['gate-count'], {'lower': count, 'upper': count})
+            np.testing.assert_allclose(Operator(parse(result['qasm3'])).data,
+                                       Operator(reference).data, atol=1e-12, rtol=0)
+
+        source = 'qubit q; U(0.4,0.5,0.6) q; U(0.7,-0.8,0.9) q;'
+        reference = QuantumCircuit(1)
+        reference.u(0.4, 0.5, 0.6, 0)
+        reference.u(0.7, -0.8, 0.9, 0)
+        reference.global_phase = (0.4 + 0.7) / 2
+        result = json.loads(subprocess.check_output(
+            [BINARY, '--cx-u', '--opt=3', '--dump', '--cost', '--json'], input=source, text=True))
+        self.assertEqual(result['gate-count'], {'lower': 1, 'upper': 1})
+        np.testing.assert_allclose(Operator(parse(result['qasm3'])).data,
+                                   Operator(reference).data, atol=1e-12, rtol=0)
+
     def test_fractional_custom_gate_powers_compose_bounded_loops_in_order(self):
         from qiskit import QuantumCircuit
 

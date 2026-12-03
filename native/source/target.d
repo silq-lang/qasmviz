@@ -15,6 +15,10 @@ private enum Pair { cx, cz, ecr, iswap, rxx, rzz, tk2, zzphase, xxphase, sqrtIsw
 struct PulseBasis {
     string one, two;
     bool virtualZ, weightedX;
+
+    bool isVirtual(string name) const {
+        return virtualZ && ["rz", "p", "u1", "id"].canFind(name);
+    }
 }
 
 struct NativeTarget {

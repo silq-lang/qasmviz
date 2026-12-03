@@ -394,7 +394,8 @@ private class Frontend {
         }
         if (!optimizedSource && targeted && options.optimization) {
             auto statics = new Shot();
-            auto changes = simplifyGates(program, options.optimization, (stmt) => gateSite(stmt, statics));
+            auto changes = simplifyGates(program, options.optimization, (stmt) => gateSite(stmt, statics),
+                                         options.hardware.flag.length ? &mergeHardwareSingles : null);
             if (changes.length) {
                 auto next = options;
                 next.noCancelSwaps = true;
@@ -461,7 +462,7 @@ private class Frontend {
 
     GateSite gateSite(Statement stmt, Shot statics) {
         if (stmt.op != Op.gate || stmt.modifier.length || !stmt.wires.length || stmt.annotations.length ||
-            stmt.size !is null) return GateSite.init;
+            stmt.modifiers.length || stmt.size !is null) return GateSite.init;
         try {
             Wire[] wires;
             foreach (operand; stmt.wires) wires ~= scalarWire(operand, statics);
@@ -471,6 +472,43 @@ private class Frontend {
         } catch (SynthesisError) {
             return GateSite.init;
         }
+    }
+
+    bool mergeHardwareSingles(ref GateSite left, GateSite right) {
+        Matrix matrix(GateSite site) {
+            double[] angles;
+            foreach (angle; site.arguments) angles ~= angle.numeric();
+            return unitary(site.name, angles);
+        }
+
+        auto angles = euler(matrix(right) * matrix(left));
+        auto candidate = left;
+        candidate.name = stdgates ? "u3" : "U";
+        candidate.arguments = [angleFromRadians(angles.theta), angleFromRadians(angles.phi),
+                               angleFromRadians(angles.lambda)];
+        candidate.phase += right.phase + angles.phase;
+        if (!stdgates) candidate.phase -= angles.theta / 2;
+
+        auto basis = options.hardware.pulses();
+        struct Cost {
+            size_t physical, total;
+        }
+        Cost cost(GateSite site) {
+            Cost result;
+            foreach (gate; options.hardware.lower(site.name, "", site.arguments, site.wires, site.statement.span)) {
+                if (gate.name == "gphase") continue;
+                ++result.total;
+                if (!basis.isVirtual(gate.name))
+                    result.physical += basis.weightedX && gate.name == "x" ? 2 : 1;
+            }
+            return result;
+        }
+        auto a = cost(left), b = cost(right), fused = cost(candidate);
+        auto physical = a.physical + b.physical;
+        if (fused.physical > physical || fused.physical == physical && fused.total >= a.total + b.total)
+            return false;
+        left = candidate;
+        return true;
     }
 
     string cancelSwaps() {

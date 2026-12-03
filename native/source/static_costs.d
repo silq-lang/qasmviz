@@ -14,7 +14,6 @@ struct StaticCosts {
 }
 
 private enum rotations = ["rx", "ry", "rz", "p", "U", "u1", "u2", "u3", "s", "sdg", "t", "tdg"];
-private enum virtualGates = ["rz", "p", "u1", "id"];
 
 private string soleEntangler(ScheduleNode[] nodes) {
     string name;
@@ -65,7 +64,7 @@ StaticCosts staticCosts(ScheduleNode[] nodes, PulseBasis basis, bool cliffordT, 
                 }
                 foreach (gate; node.selected) {
                     if (gate.name == "gphase") continue;
-                    bool idle = basis.virtualZ && virtualGates.canFind(gate.name);
+                    bool idle = basis.isVirtual(gate.name);
                     if (idle) { ++virtual_[gate.name]; ++virtualCount; }
                     else { ++physical[gate.name]; ++physicalCount; }
                     size_t[] wires;
