@@ -470,6 +470,24 @@ if (flags[0] && flags[1]) { x q; }
         self.assertEqual(result['outputs']['flags'], [1, 1])
         self.assertEqual(result['statevector'][0]['basis'], '1')
 
+    def test_measurements_can_write_bit_array_elements_at_runtime_indices(self):
+        source = HEADER + """qubit[3] q; x q[1];
+bit pick = measure q[1];
+output array[bit[2],2] recorded;
+recorded[int(pick)] = measure q[0:1];
+if (recorded[int(pick)][1]) { t q[2]; }
+output array[bit,2] flags;
+measure q[1] -> flags[1];
+"""
+        result = json.loads(cli(source, '--cost', '--run', '--json').stdout)
+        self.assertEqual(result['run']['outputs']['recorded'], [None, '10'])
+        self.assertEqual(result['run']['outputs']['flags'], [None, 1])
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
+        self.assertEqual(result['expected-depths']['depth'], {'numerator': 4, 'denominator': 1})
+        self.assertIn('E[depth]: 4', cli(source, '--cost').stdout)
+        invalid = cli(source.replace('bit[2],2', 'bit[3],2'), '--dump', check=False)
+        self.assertIn('bit target of the same width', invalid.stderr)
+
     def test_multidimensional_arrays_keep_copies_and_measurement_paths_independent(self):
         source = HEADER + """array[int[8],2,2] data = {{1,2},{3,4}};
 array[int[8],2,2] copied;

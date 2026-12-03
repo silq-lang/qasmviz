@@ -1678,19 +1678,33 @@ private class Frontend {
                 return Bound(1, 1);
             }
             if (pulse.size !is null) {
-                operandWidth(target, Type.bit);
-                validateBitTargets(target, binding);
+                measurementTargetWidth(target, binding);
                 return measured;
             }
         }
         if (!target.name.length) return measured;
-        auto writable = operandWidth(target, Type.bit);
-        auto width = Bound(max(measured.lower, writable.lower), min(measured.upper, writable.upper));
         auto binding = requireBinding(target);
+        auto writable = measurementTargetWidth(target, binding);
+        auto width = Bound(max(measured.lower, writable.lower), min(measured.upper, writable.upper));
         if (binding.immutableValue || width.lower > width.upper)
             throw new Diagnostic(target.span, "measurement needs a writable bit target of the same width");
-        validateBitTargets(target, binding);
         return width;
+    }
+
+    Bound measurementTargetWidth(Reference target, Binding binding) {
+        if (!binding.dimensions.length) {
+            auto width = operandWidth(target, Type.bit);
+            validateBitTargets(target, binding);
+            return width;
+        }
+        auto position = axes(target.index);
+        if (binding.type != Type.bit || position.length != binding.dimensions.length ||
+            position.canFind!(part => slice(part)))
+            throw new Diagnostic(target.span, "array measurement requires one bit or bit-register element");
+        checkExpr(target.index);
+        validateArrayAddress(target, binding);
+        auto width = max(1, binding.valueWidth);
+        return Bound(width, width);
     }
 
     void checkCalibrationResult(Statement stmt, ref Bound[string] counts) {
@@ -4026,7 +4040,7 @@ private class Frontend {
         }
         if (auto constant = known(expression, statics)) return ScalarOutcomes(constant, constant);
         auto binding = reads.get(expression.kind == ExprKind.index ? expression.left : expression, null);
-        if (binding is null || binding.immutableValue) return ScalarOutcomes.init;
+        if (binding is null || binding.immutableValue || binding.dimensions.length) return ScalarOutcomes.init;
         ScalarOutcomes select(ScalarOutcomes values) {
             foreach (i, key; keys) if (key == values.key) {
                 auto selected = sample & (1U << i) ? values.whenOne : values.whenZero;
@@ -4188,6 +4202,7 @@ private class Frontend {
                     node = new ScheduleNode(LayerKind.measure);
                     node.wires = runtimeWires(stmt.wires[0], statics, true);
                     auto target = destinations.get(stmt, null);
+                    if (target !is null && target.dimensions.length) throw new AnalysisUnavailable();
                     if (target !is null)
                         foreach (offset; measurementOffsets(stmt, target, statics, node.wires.length))
                             node.keys ~= bitAddress(target, offset).key;
@@ -4552,7 +4567,10 @@ private class Frontend {
                 auto depth = fraction(sums.get("depth:" ~ name, Quadratic(0)));
                 if (!depth.isNull) result.expectedDepths[name] = depth;
             }
-            if (result.expectedDepths.length) result.expectedDepths["initial-state"] = JSONValue("zero");
+            if (result.expectedDepths.length) {
+                if (!serial) countBasedDepthBounds(false);
+                result.expectedDepths["initial-state"] = JSONValue("zero");
+            }
         } catch (AnalysisUnavailable) {
         } catch (ArithmeticLimit) {
         } catch (SynthesisError) {
@@ -5288,7 +5306,8 @@ private class Frontend {
                             auto wires = runtimeWires(stmt.wires[0], statics);
                             auto selection = measurementOffsets(stmt, target, statics, wires.length);
                             foreach (i, wire; wires) {
-                                auto label = target is null ? "M" : target.size == 1 ? "M→" ~ target.name :
+                                auto label = target is null ? "M" : target.dimensions.length ? "M→" ~ text(stmt.target.span) :
+                                             target.size == 1 ? "M→" ~ target.name :
                                              format!"M→%s[%s]"(target.name, selection[i]);
                                 diagram.gate(label, [wire]);
                             }
@@ -5510,6 +5529,7 @@ private class Frontend {
                 case Op.measure:
                     auto binding = destinations.get(stmt, null);
                     if (binding is null) throw new Qasm2ExportError("discarded measurements require a destination");
+                    if (binding.dimensions.length) throw new Qasm2ExportError("OpenQASM 2 cannot measure into arrays");
                     auto wires = runtimeWires(stmt.wires[0], statics);
                     auto offsets = measurementOffsets(stmt, binding, statics, wires.length);
                     foreach (i, q; wires) {
@@ -5608,7 +5628,8 @@ private class Frontend {
         }
     }
 
-    Shot[] measureAll(size_t[] wires, Binding target, size_t[] offsets, Shot first, bool reset) {
+    Shot[] measureAll(size_t[] wires, Binding target, size_t[] offsets, Shot first, bool reset,
+                      size_t arrayCell = size_t.max) {
         Shot[] paths = [first];
         foreach (i, wire; wires) {
             Shot[] next;
@@ -5618,7 +5639,8 @@ private class Frontend {
                     shot.clock.apply(Layer.operation([wire], 0));
                 } else {
                     ++shot.counts["measurements"];
-                    shot.clock.measure(wire, target is null ? [] : [bitAddress(target, offsets[i]).key]);
+                    auto keys = target is null || arrayCell != size_t.max ? [] : [bitAddress(target, offsets[i]).key];
+                    shot.clock.measure(wire, keys);
                 }
                 auto measured = shot.exact.measure(wire);
                 auto alternate = measured[0] !is null && measured[1] !is null ? shot.fork() : shot;
@@ -5626,7 +5648,7 @@ private class Frontend {
                     if (state is null) continue;
                     auto path = bit == 1 ? alternate : shot;
                     path.exact = state;
-                    if (target !is null) writeBit(target, offsets[i], bit == 1, path);
+                    if (target !is null) writeMeasurementBit(target, arrayCell, offsets[i], bit == 1, path);
                     if (reset && bit == 1) state.gate("x", [wire]);
                     next ~= path;
                 }
@@ -5640,20 +5662,48 @@ private class Frontend {
         auto target = destinations.get(stmt, null);
         auto wires = runtimeWires(stmt.wires[0], shot);
         auto offsets = measurementOffsets(stmt, target, shot, wires.length);
+        size_t arrayCell = size_t.max;
+        if (target !is null && target.dimensions.length)
+            arrayCell = elementAddress(axes(stmt.target.index), target, shot);
         if (shot.simulation !is null) {
             foreach (i, wire; wires) {
                 auto measured = shot.simulation.measure(wire);
-                if (target !is null) writeBit(target, offsets[i], measured, shot);
+                if (target !is null) writeMeasurementBit(target, arrayCell, offsets[i], measured, shot);
             }
             return [shot];
         }
         auto dependencies = guardBits(stmt.wires[0].index, shot) ~ guardBits(stmt.target.index, shot);
+        if (arrayCell != size_t.max) dependencies ~= target.readySlot + arrayCell;
         shot.clock.sync(wires, dependencies);
-        return measureAll(wires, target, offsets, shot, false);
+        auto paths = measureAll(wires, target, offsets, shot, false, arrayCell);
+        if (arrayCell != size_t.max)
+            foreach (path; paths) path.clock.capture(wires, target.readySlot + arrayCell);
+        return paths;
+    }
+
+    void writeMeasurementBit(Binding target, size_t arrayCell, size_t bit, bool measured, Shot shot) {
+        if (arrayCell == size_t.max) {
+            writeBit(target, bit, measured, shot);
+            return;
+        }
+        auto data = writableArray(target, shot);
+        auto earlier = data.elements[arrayCell];
+        auto value = earlier is null ? BigInt(0) : earlier.value.numerator;
+        auto mask = BigInt(1) << bit;
+        value = measured ? value | mask : value & ~mask;
+        data.elements[arrayCell] = typedBitPattern(target, value);
     }
 
     size_t[] measurementOffsets(Statement stmt, Binding target, Shot shot, size_t width) {
         if (target is null) return [];
+        if (target.dimensions.length) {
+            if (target.type != Type.bit || width > 4096) throw new AnalysisUnavailable();
+            if (width != max(1, target.valueWidth))
+                throw new Diagnostic(stmt.span, "measurement needs a writable bit target of the same width");
+            auto offsets = new size_t[width];
+            foreach (i, ref offset; offsets) offset = i;
+            return offsets;
+        }
         if (stmt.target.index is null && target.size != width)
             throw new Diagnostic(stmt.span, "measurement needs a writable bit target of the same width");
         auto offsets = readoutOffsets(stmt.target, target, shot);

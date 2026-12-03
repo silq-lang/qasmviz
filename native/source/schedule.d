@@ -101,6 +101,12 @@ struct Clock {
         foreach (key; keys) bits[key] = ready;
     }
 
+    void capture(size_t[] wires, size_t key) {
+        auto ready = bits.get(key, ulong[3].init);
+        foreach (wire; wires) mergeMax(ready, qubits.get(wire, ulong[3].init));
+        bits[key] = ready;
+    }
+
     void visit(ScheduleNode[] nodes, bool upper, bool measurementDepth = false) {
         foreach (node; nodes) {
             final switch (node.kind) {
