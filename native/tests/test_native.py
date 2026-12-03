@@ -2022,6 +2022,30 @@ mark(2) q[0];
         invalid = source.replace('prepare q;', 'inv @ prepare q;')
         self.assertIn('subroutine call cannot use gate modifiers', cli(invalid, '--dump', check=False).stderr)
 
+    def test_reference_grammar_quotes_postfix_register_widths_and_switch_defaults(self):
+        source = """OPENQASM 3.1;
+include 'stdgates.inc';
+defcalgrammar 'openpulse';
+def apply(qreg wires[2], creg flags[2]) {
+    switch (int(flags[0])) {
+        default { x wires[0]; }
+        case 1 { x wires[1]; }
+    }
+    switch (0) { default { t wires[0]; } }
+    switch (0) {}
+}
+qubit[2] q; bit[2] flags = "00";
+apply(q, flags);
+"""
+        result = json.loads(cli(source, '--clifford-t', '--run', '--cost', '--json').stdout)
+        self.assertEqual(result['run']['statevector'][0]['basis'], '10')
+        self.assertEqual(result['t-count'], {'lower': 1, 'upper': 1})
+        default_only = HEADER + 'input int selector; qubit q; switch (selector) { default { t q; } }'
+        result = json.loads(cli(default_only, '--cost', '--json').stdout)
+        self.assertEqual(result['t-count'], {'lower': 1, 'upper': 1})
+        duplicate = default_only.replace('t q; }', 't q; } default {}')
+        self.assertIn('duplicate switch default', cli(duplicate, '--dump', check=False).stderr)
+
     def test_timing_constraints_survive_lowering_without_changing_the_ideal_state(self):
         source = """OPENQASM 3.1; include "stdgates.inc";
 qubit[2] q; output duration programmed;

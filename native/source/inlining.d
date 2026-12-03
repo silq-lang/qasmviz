@@ -392,7 +392,7 @@ private class Expander {
             scope(exit) if (group) line("}");
             final switch (stmt.op) {
                 case Op.include:
-                    if (!legacyU || (stmt.name != "\"qelib1.inc\"" && stmt.name != "\"stdgates.inc\""))
+                    if (!legacyU || !["qelib1.inc", "stdgates.inc"].canFind(stmt.name[1 .. $-1]))
                         line("include " ~ stmt.name ~ ";");
                     break;
                 case Op.subroutine, Op.gateDef:

@@ -134,11 +134,11 @@ private struct Lexer {
                 if (!peek.isDigit) throw new Diagnostic(span, "expected exponent digits");
                 while (peek.isDigit || peek == '_') advance();
             }
-        } else if (c == '"') {
+        } else if (c == '"' || c == '\'') {
             kind = Kind.quoted;
             advance();
-            while (cursor < source.length && peek != '"' && peek != '\n') advance();
-            if (peek != '"') throw new Diagnostic(span, "unterminated string");
+            while (cursor < source.length && peek != c && peek != '\n') advance();
+            if (peek != c) throw new Diagnostic(span, "unterminated string");
             advance();
         } else {
             kind = Kind.symbol;
@@ -370,7 +370,8 @@ private struct Parser {
         }
         auto keyword = identifier();
         auto valid = readType(keyword.text, formal.type);
-        if (formal.access == ArrayAccess.none && (keyword.text == "creg" || keyword.text == "qreg")) {
+        const legacyRegister = formal.access == ArrayAccess.none && (keyword.text == "creg" || keyword.text == "qreg");
+        if (legacyRegister) {
             formal.type = keyword.text == "creg" ? Type.bit : Type.qubit;
             valid = true;
         }
@@ -388,6 +389,10 @@ private struct Parser {
                 while (accept(",") && next.text != "]");
             }
             require("]");
+        }
+        if (!external) {
+            formal.name = identifier().text;
+            if (legacyRegister && formal.width is null) formal.width = width();
         }
         return formal;
     }
@@ -594,9 +599,8 @@ private struct Parser {
                 if (next.text != ")") {
                     do {
                         Formal formal;
-                        if (gate) formal.type = Type.angle;
+                        if (gate) formal = Formal(Type.angle, null, identifier().text);
                         else formal = formalType(false);
-                        formal.name = identifier().text;
                         result.formals ~= formal;
                     } while (accept(",") && next.text != ")");
                 }
@@ -641,17 +645,19 @@ private struct Parser {
             result.value = expression();
             require(")");
             require("{");
-            do {
-                require("case");
-                SwitchArm arm;
-                do arm.labels ~= expression();
-                while (accept(",") && next.text != "{");
-                arm.body = block();
-                result.cases ~= arm;
-            } while (next.text == "case");
-            if (accept("default")) {
-                result.hasDefault = true;
-                result.alternative = block();
+            while (next.text != "}") {
+                if (accept("default")) {
+                    if (result.hasDefault) throw new Diagnostic(previous.span, "duplicate switch default");
+                    result.hasDefault = true;
+                    result.alternative = block();
+                } else {
+                    require("case");
+                    SwitchArm arm;
+                    do arm.labels ~= expression();
+                    while (accept(",") && next.text != "{");
+                    arm.body = block();
+                    result.cases ~= arm;
+                }
             }
             result.span.end = require("}").span.end;
             return result;
@@ -901,6 +907,7 @@ private struct Parser {
         } else if (token.text == "!" || token.text == "-" || token.text == "~") {
             left = new Expr(ExprKind.unary, token.span, token.text, expression(11));
         } else if (token.kind == Kind.quoted) {
+            if (token.text[0] != '"') throw new Diagnostic(token.span, "bitstrings require double quotes");
             left = new Expr(ExprKind.bits, token.span, token.text[1 .. $-1]);
         } else if (token.kind == Kind.integer || token.kind == Kind.decimal) {
             left = new Expr(token.kind == Kind.integer ? ExprKind.integer : ExprKind.decimal,

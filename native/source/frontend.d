@@ -2790,6 +2790,7 @@ private class Frontend {
             }
         }
         switchLabels[stmt] = labels;
+        if (!stmt.cases.length) return nested(stmt.alternative, counts);
         Bound[string] selected;
         ValueDomains inferred;
         auto selector = known(stmt.value);
@@ -2851,7 +2852,7 @@ private class Frontend {
         final switch (stmt.op) {
             case Op.pragma_: break;
             case Op.include:
-                if (scopes.length != 1 || stmt.name != "\"stdgates.inc\"" || stdgates)
+                if (scopes.length != 1 || stmt.name[1 .. $-1] != "stdgates.inc" || stdgates)
                     throw new Diagnostic(stmt.span, "expected a single global stdgates.inc include");
                 stdgates = true;
                 includeEnd = stmt.span.end;
