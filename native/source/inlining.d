@@ -4,7 +4,7 @@ import syntax;
 import array_views : ArrayAxis, ArraySection, IndexSpan;
 import classical : integerLiteral, integerPower;
 import gates : Signature, canonicalName, signature;
-import std.algorithm : canFind;
+import std.algorithm : canFind, max, min, reverse;
 import std.array : appender, join;
 import std.bigint : BigInt;
 import std.format : format;
@@ -58,6 +58,12 @@ private struct Name {
     ArrayAxis[] arrayView;
     size_t elementWidth;
     bool readonlyArray;
+    QubitRegion[] qubits;
+}
+
+private struct QubitRegion {
+    string registerName;
+    IndexSpan indices;
 }
 
 private struct Control {
@@ -331,6 +337,8 @@ private class Expander {
                         declared.constantInteger = integerConstant(stmt.value, names);
                     if (stmt.type == Type.qubit && stmt.size !is null)
                         declared.extent = registerExtent(stmt.size, names);
+                    if (stmt.type == Type.qubit && (stmt.size is null || declared.extent))
+                        declared.qubits = [QubitRegion(binding, IndexSpan(0, 1, declared.extent ? declared.extent : 1))];
                     if (stmt.dimensions.length) {
                         declared.arrayShape = arrayShape(stmt.dimensions, names);
                         declared.elementWidth = elementWidth(stmt.size, names);
@@ -358,6 +366,16 @@ private class Expander {
                             length += width;
                         }
                         aliased.extent = length;
+                    }
+                    if (source.type == Type.qubit) {
+                        foreach (part; stmt.wires) {
+                            auto region = quantumRegions(part, names);
+                            if (!region.length) {
+                                aliased.qubits = null;
+                                break;
+                            }
+                            aliased.qubits ~= region;
+                        }
                     }
                     names[stmt.name] = aliased;
                     break;
@@ -760,6 +778,60 @@ private class Expander {
         if (a < 0 || a > lastIndex || b < 0 || b > lastIndex) return 0;
         if (*step < 0 ? b > a : b < a) return 0;
         return cast(size_t)((b - a) / *step + 1).toLong();
+    }
+
+    QubitRegion[] quantumRegions(Reference operand, Name[string] names) {
+        if (operand.name.isPhysical) {
+            auto address = integerLiteral(operand.name[1 .. $], operand.span);
+            if (address < 0 || address >= int.max) throw new Diagnostic(operand.span, "physical qubit address is out of range");
+            return [QubitRegion("$", IndexSpan(address.toLong(), 1, 1))];
+        }
+        auto actual = names.get(operand.name, Name.init);
+        if (!actual.qubits.length || operand.index is null) return actual.qubits;
+        auto width = actual.register ? actual.extent : 1;
+        auto index = operand.index;
+        if (!width) return null;
+        if (index.kind == ExprKind.range) {
+            foreach (endpoint; index.arguments)
+                if (endpoint !is null && integerConstant(endpoint, names) is null) return null;
+            return selectQubits(actual.qubits, staticArraySpan(index, width, names));
+        }
+        auto items = index.kind == ExprKind.set ? index.arguments : [index];
+        QubitRegion[] result;
+        foreach (item; items) {
+            auto position = integerConstant(item, names);
+            if (position is null) return null;
+            auto selected = normalizedIndex(*position, width, item.span);
+            result ~= selectQubits(actual.qubits, IndexSpan(cast(long)selected, 1, 1));
+        }
+        return result;
+    }
+
+    static QubitRegion[] selectQubits(QubitRegion[] view, IndexSpan selection) {
+        if (!selection.length) return [];
+        QubitRegion[] result;
+        long start;
+        auto direction = selection.step > 0 ? 1 : -1;
+        auto stride = selection.step * direction;
+        auto first = selection.first * direction;
+        auto last = cast(long)selection.at(selection.length - 1) * direction;
+        foreach (part; view) {
+            auto end = start + cast(long)part.indices.length - 1;
+            auto lo = direction > 0 ? start : -end;
+            auto hi = direction > 0 ? end : -start;
+            if (lo <= last && hi >= first) {
+                auto from = (max(lo, first) - first + stride - 1) / stride;
+                auto to = (min(hi, last) - first) / stride;
+                if (from <= to) {
+                    auto local = cast(long)selection.at(cast(size_t)from) - start;
+                    auto length = cast(size_t)(to - from + 1);
+                    result ~= QubitRegion(part.registerName, part.indices.within(IndexSpan(local, selection.step, length)));
+                }
+            }
+            start = end + 1;
+        }
+        if (direction < 0) result.reverse();
+        return result;
     }
 
     void emitGate(Statement stmt, Name[string] names, Control[] inherited = null, bool inverse = false) {
@@ -1253,6 +1325,7 @@ private class Expander {
             throw new Diagnostic(span, "incorrect subroutine argument count");
         auto child = definition.globals.dup;
         bool[string] actualWires;
+        IndexSpan[][string] borrowedQubits;
         Name[][string] mutableArrays;
         auto destination = sub.returnsValue ? fresh() : "";
         if (destination.length) line(typeText(sub.type, sub.size, child) ~ " " ~ destination ~ ";");
@@ -1291,6 +1364,13 @@ private class Expander {
                 auto selection = selected(argument.text, index, argument.span, names);
                 if (selection in actualWires) throw new Diagnostic(argument.span, "overlapping subroutine arguments");
                 actualWires[selection] = true;
+                auto regions = quantumRegions(operand, names);
+                foreach (region; regions) {
+                    foreach (earlier; borrowedQubits.get(region.registerName, []))
+                        if (earlier.overlaps(region.indices))
+                            throw new Diagnostic(argument.span, "overlapping subroutine arguments");
+                    borrowedQubits[region.registerName] ~= region.indices;
+                }
                 if (vector) {
                     auto width = registerExtent(formal.width, child);
                     if (!width || width != selectedExtent(operand, names))
@@ -1300,6 +1380,7 @@ private class Expander {
                     child[formal.name] = Name(alias_, Type.qubit, true);
                     child[formal.name].extent = width;
                 } else child[formal.name] = Name(selection, Type.qubit, false, index !is null);
+                child[formal.name].qubits = regions;
             } else {
                 auto initializer = value(argument, names);
                 auto copy = fresh();

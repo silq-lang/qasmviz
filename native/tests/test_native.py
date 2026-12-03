@@ -816,6 +816,24 @@ p(pi/4) q;
         self.assertIn('@vendor.second\n{', result['qasm3'])
         self.assertGreater(result['gate-count']['lower'], 0)
 
+    def test_inlining_checks_qubit_overlap_through_nested_register_aliases(self):
+        source = HEADER + """def mark(qubit a, qubit b) { x a; x b; }
+def pair(qubit[3] a, qubit[3] b) { mark(a[2], b[1]); }
+qubit[6] q;
+let view = q[4:-2:0] ++ q[5:-2:1];
+pair(view[0:2], view[3:5]);
+"""
+        result = json.loads(cli(source, '--clifford-t', '--run', '--json').stdout)
+        self.assertEqual(result['statevector'][0]['basis'], '100100')
+        for bad in ('pair(view[0:2], q[0:2]);', 'pair(view[4:-2:0], q[0:2]);', 'mark(q[2], view[1]);'):
+            with self.subTest(bad=bad):
+                invalid = source.replace('pair(view[0:2], view[3:5]);', bad)
+                self.assertIn('overlapping subroutine arguments', cli(invalid, '--dump', check=False).stderr)
+
+    def test_two_spellings_of_the_same_physical_qubit_overlap(self):
+        source = HEADER + 'def mark(qubit a, qubit b) { x a; x b; } mark($2, $02);'
+        self.assertIn('overlapping subroutine arguments', cli(source, '--dump', check=False).stderr)
+
     def test_local_cliffords_and_swap_cannot_generate_cx(self):
         reply = cli(HEADER + 'qubit q; h q;', '--clifford-t-ext=[h,s,swap]', '--dump', check=False)
         self.assertEqual(reply.returncode, 2)
