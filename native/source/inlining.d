@@ -187,6 +187,11 @@ private class Expander {
             case ExprKind.name:
                 return selected(expression.text, null, expression.span, names, runtime);
             case ExprKind.index:
+                if (expression.left.kind != ExprKind.name) {
+                    auto left = expr(expression.left, names, runtime, snapshot || runtime && hasCall(expression.right));
+                    string[] indices = expressionList(axes(expression.right), names, runtime, snapshot);
+                    return "(" ~ left ~ ")[" ~ indices.join("][") ~ "]";
+                }
                 auto access = selected(expression.text, expression.right, expression.span, names, runtime, snapshot);
                 auto array = names.get(expression.text, Name.init);
                 auto indices = axes(expression.right);

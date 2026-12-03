@@ -825,6 +825,10 @@ private struct Parser {
         } else {
             throw new Diagnostic(token.span, "expected a classical expression");
         }
+        if (next.text == "[") {
+            auto index = subscripts();
+            left = new Expr(ExprKind.index, token.span, left.kind == ExprKind.name ? left.text : "", left, index);
+        }
         left.span = token.span;
         left.span.end = previous.span.end;
         while (true) {

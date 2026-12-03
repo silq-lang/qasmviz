@@ -638,6 +638,21 @@ ordered = values[0][4:-2:0]; phase_bits = bit[4](angles[0]);
         self.assertIn('][{1, 7}]', report['qasm3'])
         self.assertEqual(json.loads(cli(report['qasm3'], '--run', '--json').stdout), report['run'])
 
+    def test_indexing_casts_concatenations_and_returned_readouts(self):
+        source = HEADER + """def acquire(qubit[2] wires) -> bit[2] { return measure wires; }
+qubit[3] q; x q[0];
+output bit measured; output bit[2] low; output bit[2] joined; output bit nested;
+measured = acquire(q[0:1])[0];
+low = bit[4](uint[4](13))[2:-1:1];
+joined = ("10" ++ "01")[2:-1:1];
+nested = uint[8](210)[3:4][1];
+if (measured && nested) { x q[2]; }
+"""
+        report = json.loads(cli(source, '--clifford-t', '--run', '--dump', '--json').stdout)
+        self.assertEqual(report['run']['outputs'], {'measured': 1, 'low': '01', 'joined': '11', 'nested': 1})
+        self.assertEqual(report['run']['statevector'][0]['basis'], '101')
+        self.assertEqual(json.loads(cli(report['qasm3'], '--run', '--json').stdout), report['run'])
+
     def test_array_view_cannot_index_other_elements_of_the_root_array(self):
         source = HEADER + """def update(mutable array[int, 2] data, int at) { data[at] = 10; }
 array[int, 5] a = {0,0,0,0,0}; update(a[1:2], 2);"""

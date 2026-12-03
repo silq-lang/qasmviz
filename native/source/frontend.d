@@ -645,6 +645,7 @@ private class Frontend {
                 if (e.text == "euler" || e.text == "ℇ") return floatingNumber(2.718281828459045);
                 return null;
             case ExprKind.index:
+                if (e.left.kind != ExprKind.name) return computedIndex(e, shot);
                 auto binding = shot is null ? lookup(e.text) : reads.get(e.left, null);
                 if (binding is null) return null;
                 if (binding.dimensions.length) {
@@ -1290,6 +1291,7 @@ private class Frontend {
     size_t bitConcatWidth(Expr e, Number* value) {
         if (value.bits) return value.integerWidth;
         if (e.kind == ExprKind.cast_ && e.castType == Type.bit) return 1;
+        if (e.kind == ExprKind.index && e.left.kind != ExprKind.name) return 1;
         auto binding = arraySource(e);
         if (binding is null) return 0;
         if (binding.type == Type.bit || e.kind == ExprKind.index && bitAddressable(binding.type) && binding.valueWidth &&
@@ -1400,6 +1402,27 @@ private class Frontend {
         BigInt result = BigInt(0);
         foreach (i, index; offsets) result |= ((raw >> index) & 1) << i;
         return new Number(Rational(result, BigInt(1)), false, false, true, offsets.length, double.nan, true);
+    }
+
+    Number* computedIndex(Expr expression, Shot shot) {
+        auto value = known(expression.left, shot);
+        try {
+            foreach (part; axes(expression.right)) {
+                if (value is null) return null;
+                auto width = value.angleWidth ? value.angleWidth : value.integerWidth;
+                if (!width || width > 4096 || value.complexValue || value.timing)
+                    throw new Diagnostic(part.span, "indexing a computed value requires a sized bit, integer or angle expression");
+                if (slice(part)) value = selectedBits(value, selectionOffsets(part, width, shot));
+                else {
+                    auto index = arrayIndex(part, width, shot);
+                    auto pattern = value.angleWidth ? angleBits(value) : value.value.numerator;
+                    value = new Number(Rational(((pattern >> index) & 1) == 1));
+                }
+            }
+            return value;
+        } catch (AnalysisUnavailable) {
+            return null;
+        }
     }
 
     size_t operandSize(Reference operand, Type type) {
@@ -2826,7 +2849,7 @@ private class Frontend {
         size_t[] result;
         if (expression is null) return result;
         if (expression.kind == ExprKind.call && expression.text == "sizeof") return [];
-        if (expression.kind == ExprKind.name || expression.kind == ExprKind.index) {
+        if (expression.kind == ExprKind.name || expression.kind == ExprKind.index && expression.left.kind == ExprKind.name) {
             auto binding = reads.get(expression.kind == ExprKind.name ? expression : expression.left, null);
             if (binding is null) return [];
             if (expression.kind == ExprKind.index) result ~= guardBits(expression.right, shot);
