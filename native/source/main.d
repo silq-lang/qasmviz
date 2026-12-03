@@ -4,6 +4,7 @@ import approximation : hasGridSynth;
 import basis : parseBasis;
 import frontend : Bound, Options, Result, analyze;
 import syntax : Diagnostic, parse;
+import target : parseTarget;
 import std.algorithm : max, sort;
 import std.array : appender, join;
 import std.process : environment;
@@ -51,9 +52,16 @@ int main(string[] args) {
                         return 0;
                     case "--clifford-t":
                     case "--clifford-t-ext":
-                        if (options.cliffordT) throw new Exception("at most one target may be specified");
+                        if (options.cliffordT || options.hardware.flag.length) throw new Exception("at most one target may be specified");
                         options.cliffordT = true;
                         if (flag == "--clifford-t-ext") options.basis = parseBasis(split < 0 ? "all" : value());
+                        break;
+                    case "--cx-u", "--cx-sx", "--cz-sx", "--ecr-sx", "--iswap-rx", "--rzz-rx",
+                         "--rxx-rx", "--cx-rx", "--cz-rx", "--ibm-eagle", "--ibm-heron",
+                         "--ibm-heron-frac", "--rigetti":
+                        if (options.cliffordT || options.hardware.flag.length)
+                            throw new Exception("at most one target may be specified");
+                        options.hardware = parseTarget(flag);
                         break;
                     case "--opt":
                         auto level = to!uint(value());

@@ -104,7 +104,17 @@ Matrix unitary(string name, const(double)[] args = null) {
         case "cx", "CX": return controlled(unitary("x"));
         case "cy": return controlled(unitary("y"));
         case "cz": return controlled(unitary("z"));
-        case "cp": return controlled(unitary("p", args));
+        case "cp", "cu1": return controlled(unitary("p", args));
+        case "rzz", "rxx":
+            auto word = Matrix.identity(4);
+            foreach (i; 0 .. 4) {
+                if (name == "rzz") word.at(i, i) = cis((i == 0 || i == 3 ? -1 : 1) * args[0] / 2);
+                else {
+                    word.at(i, i) = Complex64(cos(args[0] / 2), 0);
+                    word.at(i, i ^ 3) = Complex64(0, -sin(args[0] / 2));
+                }
+            }
+            return word;
         case "swap", "iswap":
             auto swap = Matrix.identity(4);
             swap.at(1, 1) = swap.at(2, 2) = Complex64(0, 0);

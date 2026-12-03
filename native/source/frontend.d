@@ -9,6 +9,7 @@ import exact : ArithmeticLimit, Rational;
 import inlining : expandDefinitions;
 import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, signature;
 import syntax;
+import target : NativeTarget, targetDefinitions;
 import simulation : Statevector;
 import schedule : Clock, Layer, LayerKind, Metric, ScheduleNode;
 import qasm2 : Qasm2Writer, Qasm2ExportError;
@@ -138,6 +139,7 @@ struct Options {
     bool cliffordT, simulate, dump2, show, defaultShow;
     long folding = -1;
     CliffordBasis basis;
+    NativeTarget hardware;
     size_t maxLoopVariants = 256;
     size_t maxInlineStatements = 10_000;
     size_t maxWidth;
@@ -160,6 +162,7 @@ private class Frontend {
     CliffordBasis canonical;
     size_t emitted, variants, loopDepth, executed, readySlots, scheduleWork;
     bool cliffordT() const { return options.cliffordT; }
+    bool targeted() const { return cliffordT || options.hardware.flag.length; }
     Binding[string][] scopes;
     Edit[] edits;
     Result result;
@@ -183,7 +186,7 @@ private class Frontend {
             throw new Exception(format!"circuit uses %s qubits, exceeding --width %s"(result.width, options.maxWidth));
         if (result.width == 1) singleWireBounds();
         if (result.width <= 65_536) analyzeDepth();
-        if (result.dynamic && result.width <= 8) analyzeExpectations();
+        if (result.dynamic && result.width <= 8 && !options.hardware.flag.length) analyzeExpectations();
         if (options.simulate) result.run = simulate();
         auto buffer = appender!string;
         if (!program.headerEnd) buffer.put("OPENQASM 3.0;\n");
@@ -192,12 +195,12 @@ private class Frontend {
             cursor = program.headerEnd;
             buffer.put(program.source[0 .. cursor]);
             buffer.put("\ninclude \"stdgates.inc\";\n");
-            buffer.put(cliffordDefinitions(definitionsNeeded.keys));
+            buffer.put(outputDefinitions());
         }
         if (includeEnd && definitionsNeeded.length) {
             buffer.put(program.source[cursor .. includeEnd]);
             buffer.put("\n");
-            buffer.put(cliffordDefinitions(definitionsNeeded.keys));
+            buffer.put(outputDefinitions());
             cursor = includeEnd;
         }
         foreach (edit; edits) {
@@ -213,6 +216,35 @@ private class Frontend {
             catch (DrawingUnavailable exc) { if (options.show) throw exc; }
         }
         return result;
+    }
+
+    string outputDefinitions() {
+        string[] named;
+        foreach (name; definitionsNeeded.keys) if (nonstandardCliffords.canFind(name)) named ~= name;
+        return cliffordDefinitions(named) ~ targetDefinitions(definitionsNeeded.keys);
+    }
+
+    static long primitiveT(Primitive primitive) {
+        if (primitive.name == "t" || primitive.name == "tdg") return 1;
+        if (primitive.name == "gphase" || cliffordNames.canFind(primitive.name)) return 0;
+        if (!["rx", "ry", "rz", "p", "U", "u3", "u2", "rxx", "rzz"].canFind(primitive.name)) return -1;
+        long total;
+        foreach (angle; primitive.parameters) {
+            double step = cast(double) PI / 4;
+            auto turns = angle / step;
+            if (!isFinite(turns) || abs(turns) > 1_000_000) return -1;
+            auto k = cast(long) round(turns);
+            if (angle != k * step) return -1;
+            total += k & 1;
+        }
+        return total;
+    }
+
+    static string primitiveLabel(Primitive primitive) {
+        if (!primitive.parameters.length) return primitive.name;
+        string[] arguments;
+        foreach (value; primitive.parameters) arguments ~= format!"%.17g"(value);
+        return primitive.name ~ "(" ~ arguments.join(", ") ~ ")";
     }
 
     Binding lookup(string name) {
@@ -632,7 +664,7 @@ private class Frontend {
             }
             // A zero-trip loop still has syntax and lexical scope. A dummy
             // iteration is unnecessary because no gate can execute.
-            if (iterator.domain.known && iterator.domain.length == 0 && cliffordT) {
+            if (iterator.domain.known && iterator.domain.length == 0 && targeted) {
                 edits ~= Edit(stmt.span, stmt.needsBraces ? "{}" : "");
                 return;
             }
@@ -663,7 +695,7 @@ private class Frontend {
     }
 
     void declare(Statement stmt, ref Bound[string] counts) {
-        if (stmt.name in scopes[$-1] || ((stdgates || cliffordT) && recognizedGate(stmt.name)))
+        if (stmt.name in scopes[$-1] || ((stdgates || targeted) && recognizedGate(stmt.name)))
             throw new Diagnostic(stmt.span, "duplicate declaration of " ~ stmt.name);
         auto binding = new Binding;
         binding.type = stmt.type;
@@ -780,13 +812,13 @@ private class Frontend {
                 result.dynamic = true;
             }
         } catch (SynthesisError exc) {
-            if (cliffordT || (runtimeWires && stmt.wires.length > 1)) throw exc;
+            if (targeted || (runtimeWires && stmt.wires.length > 1)) throw exc;
             // Known addresses must still be checked when the gate angle is unknown.
             if (!runtimeWires) validateBroadcast(stmt, copies);
             loweredCounts["t-count"] = Bound(0, 0, true);
         }
 
-        if (cliffordT) {
+        if (targeted) {
             if (stmt.needsBraces) replacement = "{\n" ~ replacement ~ "}";
             // Indent generated lines relative to the beginning of the source line.
             auto start = stmt.span.begin - (stmt.span.column - 1);
@@ -900,7 +932,9 @@ private class Frontend {
         return angles;
     }
 
-    Primitive[] decompose(Statement stmt, Angle[] angles, Wire[] wires) {
+    Primitive[] decompose(Statement stmt, Angle[] angles, Wire[] wires, bool logical = false) {
+        if (options.hardware.flag.length && !logical)
+            return options.hardware.lower(stmt.name, stmt.modifier, angles, wires, stmt.span);
         auto synthesis = Synthesis([], stmt.span, approximation);
         auto name = stmt.name == "CX" ? "cx" : stmt.name;
         const fixedClifford = !stmt.modifier.length && cliffordNames.canFind(name);
@@ -921,12 +955,12 @@ private class Frontend {
         validateBroadcast(stmt, copies);
         auto angles = anglesOf(stmt);
         auto replacement = appender!string;
-        foreach (i; 0 .. (cliffordT ? copies : 1)) {
+        foreach (i; 0 .. (targeted ? copies : 1)) {
             Wire[] wires;
             foreach (operand; stmt.wires) wires ~= wireAt(operand, i);
             auto operations = decompose(stmt, angles, wires);
             if (!operations.length) return "";
-            if (!cliffordT) {
+            if (!targeted) {
                 foreach (primitive; operations)
                     if (primitive.name == "t" || primitive.name == "tdg") add(counts, "t-count", copies);
                 return "";
@@ -939,11 +973,17 @@ private class Frontend {
                 } else {
                     string[] names;
                     foreach (wire; primitive.wires) names ~= wire.text;
-                    replacement.put(format!"%s %s;\n"(primitive.name, names.join(", ")));
-                    if (primitive.name == "t" || primitive.name == "tdg") add(counts, "t-count", 1);
+                    replacement.put(format!"%s %s;\n"(primitiveLabel(primitive), names.join(", ")));
+                    auto weight = primitiveT(primitive);
+                    if (weight < 0) {
+                        add(counts, "t-count", 0);
+                        counts["t-count"].unknownUpper = true;
+                    }
+                    else if (weight) add(counts, "t-count", cast(ulong) weight);
                     addGate(counts, primitive.name, primitive.wires.length, 1);
                     addedGates = true;
-                    if (nonstandardCliffords.canFind(primitive.name)) definitionsNeeded[primitive.name] = true;
+                    if (nonstandardCliffords.canFind(primitive.name) || primitive.name == "rxx" || primitive.name == "rzz")
+                        definitionsNeeded[primitive.name] = true;
                 }
             }
         }
@@ -1013,7 +1053,7 @@ private class Frontend {
 
     Layer[] gateLayers(size_t[] actual, Primitive[] lowered, bool tUnknown = false) {
         Layer[] layers;
-        if (!cliffordT || tUnknown) {
+        if (!targeted || tUnknown) {
             // The raw gate contributes one logical layer. Use its known
             // decomposition only for the weighted T schedule.
             layers ~= Layer(actual, [1, 0, cast(ulong)(actual.length == 2)], tUnknown,
@@ -1023,8 +1063,9 @@ private class Frontend {
             if (primitive.name == "gphase") continue;
             size_t[] wires;
             foreach (wire; primitive.wires) wires ~= wire.id;
-            auto weight = primitive.name == "t" || primitive.name == "tdg" ? 1UL : 0UL;
-            layers ~= cliffordT ? Layer.operation(wires, weight) : Layer(wires, [0, weight, 0], false, 0b010);
+            auto cost = primitiveT(primitive);
+            auto weight = cost < 0 ? 0UL : cast(ulong) cost;
+            layers ~= targeted ? Layer.operation(wires, weight, cost < 0) : Layer(wires, [0, weight, 0], false, 0b010);
         }
         return layers;
     }
@@ -1072,16 +1113,22 @@ private class Frontend {
                         bool unknown;
                         try { lowered = decompose(stmt, anglesOf(stmt, statics), operandList); }
                         catch (SynthesisError) { unknown = true; }
-                        if (unknown && cliffordT) throw new AnalysisUnavailable();
+                        if (unknown && targeted) throw new AnalysisUnavailable();
                         spendSchedule(1 + lowered.length);
                         node.layers ~= gateLayers(ids, lowered, unknown);
-                        if (cliffordT) {
+                        if (targeted) {
                             foreach (operation; lowered) {
                                 if (operation.name == "gphase") continue;
                                 countNodeGate(node.counts, operation.name, operation.wires.length);
-                                if (operation.name == "t" || operation.name == "tdg") ++node.counts["t-count"];
+                                auto cost = primitiveT(operation);
+                                if (cost < 0) node.unknownT = true;
+                                else node.counts["t-count"] += cast(ulong) cost;
                             }
-                            node.events ~= lowered;
+                            if (cliffordT) node.events ~= lowered;
+                            else {
+                                try { node.events ~= decompose(stmt, anglesOf(stmt, statics), operandList, true); }
+                                catch (SynthesisError) { node.events ~= Primitive("unsupported", operandList); }
+                            }
                         } else {
                             countNodeGate(node.counts, stmt.name, operandList.length);
                             foreach (operation; lowered)
@@ -1547,7 +1594,7 @@ private class Frontend {
         }
         visitGate(stmt, shot, (indices, wires) {
             if (shot.exact is null) {
-                if (!cliffordT || !wires.length) {
+                if (!targeted || !wires.length) {
                     double[] params;
                     foreach (angle; angles) params ~= angle.numeric();
                     shot.simulation.gate(stmt.name, indices, params, stmt.modifier);
@@ -1660,7 +1707,7 @@ private class Frontend {
                         if (!stmt.wires.length) break;
                         try {
                             visitGate(stmt, statics, (ids, wireList) {
-                                if (!cliffordT) {
+                                if (!targeted) {
                                     string[] angles;
                                     foreach (arg; stmt.arguments) angles ~= text(arg.span);
                                     auto label = stmt.name ~ (angles.length ? "(" ~ angles.join(", ") ~ ")" : "");
@@ -1669,7 +1716,7 @@ private class Frontend {
                                     if (gate.name == "gphase") continue;
                                     size_t[] wires;
                                     foreach (wire; gate.wires) wires ~= wire.id;
-                                    diagram.gate(gate.name, wires);
+                                    diagram.gate(primitiveLabel(gate), wires);
                                 }
                             });
                         } catch (AnalysisUnavailable) {
@@ -1788,7 +1835,7 @@ private class Frontend {
                 case Op.gate:
                     auto angles = anglesOf(stmt, statics);
                     visitGate(stmt, statics, (actual, wires) {
-                        if (!cliffordT || !wires.length) {
+                        if (!targeted || !wires.length) {
                             double[] parameters;
                             foreach (angle; angles) parameters ~= angle.numeric();
                             writer.gate(stmt.name, actual, parameters, guard, stmt.modifier);

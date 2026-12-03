@@ -84,6 +84,13 @@ final class Qasm2Writer {
             case "U": name = "u3"; break;
             case "p": name = "u1"; break;
             case "cp": name = "cu1"; break;
+            case "rxx", "rzz":
+                if (name == "rxx") foreach (wire; wires) gate("h", [wire], [], guard);
+                gate("cx", wires, [], guard);
+                gate("rz", wires[1 .. 2], angles, guard);
+                gate("cx", wires, [], guard);
+                if (name == "rxx") foreach (wire; wires) gate("h", [wire], [], guard);
+                return;
             case "swap":
                 gate("cx", wires, [], guard);
                 gate("cx", [wires[1], wires[0]], [], guard);

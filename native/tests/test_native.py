@@ -185,7 +185,8 @@ if (r) { s q; }"""
 x q[0]; c[0]=measure q[0]; for int i in [0:2] { x q[1]; }
 if (c == 1) { cx q[1],q[2]; d=measure q[2]; } else { x q[0]; }
 if (d) { ccx q[1],q[2],q[0]; ry(pi) q[1]; } else { h q[0]; }"""
-        for target in ([], ['--clifford-t'], ['--clifford-t-ext=[s,sx,cz]']):
+        for target in ([], ['--clifford-t'], ['--clifford-t-ext=[s,sx,cz]'],
+                       ['--ibm-eagle'], ['--rxx-rx']):
             report = json.loads(cli(src, *target, '--run', '--json').stdout)
             self.assertEqual(set(report), {'clbits', 'statevector'})
             self.assertEqual(report['clbits'], '101')

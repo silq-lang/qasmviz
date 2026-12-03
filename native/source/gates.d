@@ -19,7 +19,7 @@ bool signature(string name, out Signature result) {
         case "U", "u3": result = Signature(1, 3); return true;
         case "u2": result = Signature(1, 2); return true;
         case "cx", "CX", "cy", "cz", "swap", "iswap", "ecr", "dcx": result = Signature(2, 0); return true;
-        case "cp": result = Signature(2, 1); return true;
+        case "cp", "cu1", "rxx", "rzz": result = Signature(2, 1); return true;
         case "ccx": result = Signature(3, 0); return true;
         default: return false;
     }
@@ -246,7 +246,14 @@ struct Synthesis {
             case "swap":
                 emit("cx", qs[0], qs[1]); emit("cx", qs[1], qs[0]); emit("cx", qs[0], qs[1]);
                 break;
-            case "cp": cp(args[0], qs[0], qs[1]); break;
+            case "cp", "cu1": cp(args[0], qs[0], qs[1]); break;
+            case "rzz", "rxx":
+                if (name == "rxx") { emit("h", qs[0]); emit("h", qs[1]); }
+                emit("cx", qs[0], qs[1]);
+                rotate("rz", args[0], qs[1]);
+                emit("cx", qs[0], qs[1]);
+                if (name == "rxx") { emit("h", qs[0]); emit("h", qs[1]); }
+                break;
             case "ccx": ccx(qs[0], qs[1], qs[2]); break;
             default: throw new SynthesisError(span, format!"unsupported gate '%s'"(name));
         }

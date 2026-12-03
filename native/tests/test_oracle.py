@@ -84,6 +84,41 @@ class OracleTests(unittest.TestCase):
         import json
         self.assertEqual([entry['basis'] for entry in json.loads(shot.stdout)['statevector']], ['11000000000'])
 
+    def test_portable_and_superconducting_bases_preserve_unitaries(self):
+        bases = {
+            'cx-u': {'cx', 'u'}, 'cx-sx': {'cx', 'rz', 'sx'},
+            'cz-sx': {'cz', 'rz', 'sx'}, 'ecr-sx': {'ecr', 'rz', 'sx'},
+            'cx-rx': {'cx', 'rx', 'rz'}, 'cz-rx': {'cz', 'rx', 'rz'},
+            'iswap-rx': {'iswap', 'rx', 'rz'}, 'rxx-rx': {'rxx', 'rx', 'rz'},
+            'rzz-rx': {'rzz', 'rx', 'rz'}, 'rigetti': {'iswap', 'rx', 'rz'},
+            'ibm-eagle': {'ecr', 'id', 'rz', 'sx', 'x'},
+            'ibm-heron': {'cz', 'id', 'rz', 'sx', 'x'},
+            'ibm-heron-frac': {'cz', 'id', 'rz', 'sx', 'x', 'rx', 'rzz'},
+        }
+        circuits = [
+            'ry(pi) q[2]; U(0.57,pi/3,-0.147) q[0]; cp(0.33) q[0],q[1];',
+            'ccx q[2],q[1],q[0]; swap q[0],q[2];',
+            'negctrl @ rx(0.33) q[2],q[1]; negctrl @ gphase(pi/7) q[1];',
+        ]
+        self.check_bases(bases, circuits)
+
+    def check_bases(self, bases, circuits):
+        from qiskit import qasm2
+        for circuit in circuits:
+            source = 'OPENQASM 3.0; include "stdgates.inc"; qubit[3] q; ' + circuit
+            expected = Operator(parse(source)).data
+            for target, names in bases.items():
+                with self.subTest(target=target, circuit=circuit):
+                    outcome = subprocess.run([BINARY, '--' + target, '--dump'], input=source,
+                                             text=True, capture_output=True, check=True)
+                    compiled = parse(outcome.stdout)
+                    self.assertLessEqual(set(compiled.count_ops()), names)
+                    np.testing.assert_allclose(Operator(compiled).data, expected, atol=1e-12, rtol=0)
+                    outcome = subprocess.run([BINARY, '--' + target, '--dump2'], input=source,
+                                             text=True, capture_output=True, check=True)
+                    # OpenQASM 2 omits the circuit's overall phase.
+                    self.assertTrue(Operator(qasm2.loads(outcome.stdout, strict=True)).equiv(Operator(expected)))
+
     def test_exact_unitaries_including_global_phase(self):
         gates = ['h q[0]', 'x q[0]', 'y q[0]', 'z q[0]', 'sx q[0]', 'cy q[0],q[1]',
                  'ccx q[0],q[1],q[2]', 'swap q[2],q[0]', 'negctrl @ gphase(pi/4) q[0]',
