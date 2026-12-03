@@ -10,6 +10,7 @@ struct FeedbackResult {
     Rational*[string] counts;
     Rational*[][ScheduleNode] marginals;
     bool[][ScheduleNode] independent;
+    Rational*[ScheduleNode] branchProbabilities;
     bool partial;
 }
 
@@ -185,6 +186,7 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
             add("measurements", new Rational(cast(long) node.wires.length));
         } else if (node.kind == LayerKind.choice) {
             auto p = branchProbability(node, trace.guards[node], result);
+            if (node.guardOutcomes.length) result.branchProbabilities[node] = p;
             auto yes = node.yes, no = node.no;
             if (p !is null && (*p == Rational(0) || *p == Rational(1))) {
                 quantum(p.isZero() ? no : yes);

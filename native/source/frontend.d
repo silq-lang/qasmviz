@@ -3807,9 +3807,16 @@ private class Frontend {
     static ScalarOutcomes combineOutcomes(Span span, string operation, ScalarOutcomes lhs, ScalarOutcomes rhs) {
         if (!rhs.valid() || lhs.key != size_t.max && rhs.key != size_t.max && lhs.key != rhs.key)
             return ScalarOutcomes.init;
+        Number* evaluate(Number* left, Number* right) {
+            // The expression evaluator normally short-circuits these before
+            // calling binary(), separately for each known left operand.
+            if (operation == "&&") return new Number(Rational(!left.zero && !right.zero));
+            if (operation == "||") return new Number(Rational(!left.zero || !right.zero));
+            return binary(span, operation, left, right);
+        }
         try {
-            return ScalarOutcomes(binary(span, operation, lhs.whenZero, rhs.whenZero),
-                                  binary(span, operation, lhs.whenOne, rhs.whenOne), min(lhs.key, rhs.key));
+            return ScalarOutcomes(evaluate(lhs.whenZero, rhs.whenZero),
+                                  evaluate(lhs.whenOne, rhs.whenOne), min(lhs.key, rhs.key));
         } catch (Diagnostic) {
             return ScalarOutcomes.init;
         }

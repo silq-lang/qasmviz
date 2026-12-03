@@ -356,15 +356,25 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
                 bits[key] = value;
             }
         } else if (node.kind == LayerKind.choice) {
-            if (node.keys.length != 1 || node.complexGuard) return null;
-            auto measurement = node.keys[0] in bits;
-            if (measurement is null || !measurement.valid) return null;
+            if (node.complexGuard || !node.keys.length) return null;
+            auto measurement = bits.get(node.keys[0], Readout.init);
+            if (!measurement.valid) return null;
+            auto positive = node.positiveGuard != measurement.inverted;
+            if (node.guardOutcomes.length) {
+                auto other = bits.get(node.keys[1], Readout.init);
+                if (!other.valid) return null;
+                auto ready = expressions.latest([measurement.ready, other.ready]);
+                auto probability = feedback.branchProbabilities.get(node, null);
+                // The compound event may share outcomes with either input or
+                // with other guards. Only its marginal is available here.
+                measurement = Readout(++sequence, ready, probability, true);
+                positive = true;
+            }
             Depth[size_t] yes, no;
             foreach (wire; node.wires) {
                 auto start = expressions.latest([clocks.get(wire, zero), measurement.ready]);
                 yes[wire] = no[wire] = start;
             }
-            auto positive = node.positiveGuard != measurement.inverted;
             if (!arm(yes, positive ? node.yes : node.no) ||
                 !arm(no, positive ? node.no : node.yes)) return null;
             foreach (wire; node.wires)
