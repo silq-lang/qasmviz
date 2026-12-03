@@ -191,7 +191,7 @@ switch (int(b)) {
     case 3 { h q[1]; }
     default { x q[1]; }
 }"""
-        result = json.loads(cli(code, '--clifford-t', '--dump', '--dump2', '--cost', '--run', '--json').stdout)
+        result = json.loads(cli(code, '--clifford-t', '--opt', '0', '--dump', '--dump2', '--cost', '--run', '--json').stdout)
         self.assertIn('OPENQASM 3.1', result['qasm3'])
         self.assertIn('switch (int(b))', result['qasm3'])
         self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
@@ -286,6 +286,19 @@ if (d) { ccx q[1],q[2],q[0]; ry(pi) q[1]; } else { h q[0]; }"""
             self.assertEqual(report['clbits'], '101')
             self.assertEqual([entry['basis'] for entry in report['statevector']], ['001'])
             self.assertAlmostEqual(abs(complex(report['statevector'][0]['re'], report['statevector'][0]['im'])), 1)
+
+    def test_optimization_levels_cancel_gates_and_merge_phases(self):
+        source = HEADER + """qubit[2] q; bit b;
+h q[0]; h q[1]; h q[0]; h q[1];
+t q[0]; t q[0];
+h q[1]; h q[1];
+h q[0]; b = measure q[0]; h q[0];"""
+        counts = []
+        for level in range(4):
+            result = json.loads(cli(source, '--clifford-t', '--opt', str(level), '--cost', '--dump', '--json').stdout)
+            counts.append((result['gate-count']['upper'], result['t-count']['upper']))
+            self.assertIn('h q[0]; b = measure q[0]; h q[0];', result['qasm3'])
+        self.assertEqual(counts, [(10, 2), (8, 2), (4, 2), (3, 0)])
 
     def test_swap_prepass_preserves_feedback_and_final_wire_order(self):
         source = HEADER + """qubit[3] q; bit b;

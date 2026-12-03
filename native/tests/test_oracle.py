@@ -94,6 +94,15 @@ class OracleTests(unittest.TestCase):
                 np.testing.assert_allclose(Operator(parse(out)).data, Operator(parse(source)).data,
                                            atol=1e-12, rtol=0)
 
+    def test_phase_merging_preserves_the_scalar_phase_of_rotations(self):
+        source = ('OPENQASM 3.0; include "stdgates.inc"; qubit[2] q; '
+                  'rz(pi/2) q[0]; t q[1]; rz(pi/2) q[0]; t q[1]; '
+                  'cx q[0],q[1]; y q[1]; y q[1];')
+        out = subprocess.run([BINARY, '--clifford-t', '--opt=3', '--dump'], input=source,
+                             text=True, capture_output=True, check=True).stdout
+        self.assertNotIn('t q[1]', out)
+        np.testing.assert_allclose(Operator(parse(out)).data, Operator(parse(source)).data, atol=1e-12, rtol=0)
+
     def test_strict_qasm2_round_trip_expands_native_definitions_and_keeps_guards(self):
         from qiskit import qasm2
         source = (Path(__file__).resolve().parents[2] / 'tests/circuits/mbu-subroutines.qasm').read_text()

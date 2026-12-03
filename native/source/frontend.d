@@ -15,6 +15,7 @@ import simulation : Statevector;
 import schedule : Clock, Layer, LayerKind, Metric, ScheduleNode;
 import qasm2 : Qasm2Writer, Qasm2ExportError;
 import mean_depth : expectedDepth;
+import optimize : Edit, GateSite, applyEdits, simplifyGates;
 import probability : AnalysisUnavailable, ExactVector, ProofBudget, Quadratic;
 import routing : FezLayout;
 import std.algorithm : canFind, max, min, sort;
@@ -134,11 +135,6 @@ private class Shot {
     }
 }
 
-private struct Edit {
-    Span span;
-    string text;
-}
-
 struct Options {
     bool cliffordT, simulate, dump2, show, defaultShow, noCancelSwaps;
     long folding = -1;
@@ -191,7 +187,7 @@ private class Frontend {
         scopes.length = 1;
     }
 
-    Result run() {
+    Result run(bool optimizedSource = false) {
         if (options.hardware.isFez) prepareFez();
         block(program.statements, result.counts);
         if (options.maxWidth && result.width > options.maxWidth)
@@ -203,6 +199,16 @@ private class Frontend {
                 next.noCancelSwaps = true;
                 next.hardware.layout = null;
                 return new Frontend(parse(optimized), next).run();
+            }
+        }
+        if (!optimizedSource && targeted && options.optimization) {
+            auto statics = new Shot();
+            auto changes = simplifyGates(program, options.optimization, (stmt) => gateSite(stmt, statics));
+            if (changes.length) {
+                auto next = options;
+                next.noCancelSwaps = true;
+                next.hardware.layout = null;
+                return new Frontend(parse(applyEdits(program.source, changes)), next).run(true);
             }
         }
         logicalWidth = result.width;
@@ -246,6 +252,30 @@ private class Frontend {
         return result;
     }
 
+    Wire scalarWire(Reference operand, Shot statics) {
+        if (auto selected = operand.span.begin in selections) {
+            if ((*selected).length == 1) return (*selected)[0];
+            throw new AnalysisUnavailable();
+        }
+        auto binding = operands[operand.span.begin];
+        if (operand.index !is null) return boundWire(binding, offsetOf(operand, binding, statics));
+        if (binding.size != 1) throw new AnalysisUnavailable();
+        return boundWire(binding, 0);
+    }
+
+    GateSite gateSite(Statement stmt, Shot statics) {
+        if (stmt.op != Op.gate || stmt.modifier.length || !stmt.wires.length) return GateSite.init;
+        try {
+            Wire[] wires;
+            foreach (operand; stmt.wires) wires ~= scalarWire(operand, statics);
+            return GateSite(stmt, stmt.name == "CX" ? "cx" : stmt.name, wires, anglesOf(stmt, statics));
+        } catch (AnalysisUnavailable) {
+            return GateSite.init;
+        } catch (SynthesisError) {
+            return GateSite.init;
+        }
+    }
+
     string cancelSwaps() {
         // Only unconditional swaps can be propagated to the all-zero entry
         // state. Remap the earlier branch bodies while leaving their classical
@@ -253,21 +283,11 @@ private class Frontend {
         Wire[size_t] permutation;
         Edit[] changes;
         auto statics = new Shot();
-        Wire scalar(Reference operand) {
-            if (auto selected = operand.span.begin in selections) {
-                if ((*selected).length == 1) return (*selected)[0];
-                throw new AnalysisUnavailable();
-            }
-            auto binding = operands[operand.span.begin];
-            if (operand.index !is null) return boundWire(binding, offsetOf(operand, binding, statics));
-            if (binding.size != 1) throw new AnalysisUnavailable();
-            return boundWire(binding, 0);
-        }
 
         void remap(Statement stmt) {
             if (stmt.op != Op.alias_) {
                 foreach (operand; stmt.wires) {
-                    auto original = scalar(operand);
+                    auto original = scalarWire(operand, statics);
                     if (auto wire = original.id in permutation) {
                         import std.string : indexOf;
                         auto subscript = wire.text.indexOf('[');
@@ -286,7 +306,7 @@ private class Frontend {
         try {
             foreach_reverse (stmt; program.statements) {
                 if (stmt.op == Op.gate && stmt.name == "swap" && !stmt.modifier.length) {
-                    auto a = scalar(stmt.wires[0]), b = scalar(stmt.wires[1]);
+                    auto a = scalarWire(stmt.wires[0], statics), b = scalarWire(stmt.wires[1], statics);
                     auto left = permutation.get(a.id, a), right = permutation.get(b.id, b);
                     if (right.id == a.id) permutation.remove(a.id);
                     else permutation[a.id] = right;
@@ -298,17 +318,7 @@ private class Frontend {
         } catch (AnalysisUnavailable) {
             return "";
         }
-        if (!changes.length) return "";
-        changes.sort!((a, b) => a.span.begin < b.span.begin);
-        auto output = appender!string();
-        size_t cursor;
-        foreach (change; changes) {
-            output.put(program.source[cursor .. change.span.begin]);
-            output.put(change.text);
-            cursor = change.span.end;
-        }
-        output.put(program.source[cursor .. $]);
-        return output.data;
+        return changes.length ? applyEdits(program.source, changes) : "";
     }
 
     void prepareFez() {

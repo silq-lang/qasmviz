@@ -1,0 +1,150 @@
+module optimize;
+
+import exact : Rational;
+import gates : Angle, Wire;
+import syntax : Program, Span, Statement;
+import std.algorithm : canFind, sort;
+import std.array : appender, join;
+import std.format : format;
+
+struct Edit {
+    Span span;
+    string text;
+}
+
+string applyEdits(string source, Edit[] edits) {
+    edits.sort!((a, b) => a.span.begin < b.span.begin);
+    auto output = appender!string();
+    size_t cursor;
+    foreach (edit; edits) {
+        output.put(source[cursor .. edit.span.begin]);
+        output.put(edit.text);
+        cursor = edit.span.end;
+    }
+    output.put(source[cursor .. $]);
+    return output.data;
+}
+
+struct GateSite {
+    Statement statement;
+    string name;
+    Wire[] wires;
+    Angle[] arguments;
+
+    bool sameOperands(GateSite other) const {
+        if (wires.length != other.wires.length) return false;
+        foreach (i, wire; wires) if (wire.id != other.wires[i].id) return false;
+        return true;
+    }
+
+    bool overlaps(GateSite other) const {
+        foreach (a; wires)
+            foreach (b; other.wires)
+                if (a.id == b.id) return true;
+        return false;
+    }
+
+    string source(string original) {
+        string[] actual;
+        foreach (wire; statement.wires) actual ~= original[wire.span.begin .. wire.span.end];
+        auto parameter = arguments.length ? "(" ~ arguments[0].turnsOfPi.piText() ~ ")" : "";
+        return name ~ parameter ~ " " ~ actual.join(", ") ~ ";";
+    }
+}
+
+private bool inversePair(GateSite a, GateSite b) {
+    if (a.name == b.name && !a.arguments.length &&
+        ["h", "x", "y", "z", "cx", "cy", "cz", "ecr", "ccx", "swap"].canFind(a.name)) return true;
+    switch (a.name) {
+        case "t": return b.name == "tdg";
+        case "tdg": return b.name == "t";
+        case "s": return b.name == "sdg";
+        case "sdg": return b.name == "s";
+        case "sx": return b.name == "sxdg";
+        case "sxdg": return b.name == "sx";
+        default: return false;
+    }
+}
+
+private bool asPhase(ref GateSite site) {
+    long quarters;
+    switch (site.name) {
+        case "z": quarters = 4; break;
+        case "s": quarters = 2; break;
+        case "sdg": quarters = -2; break;
+        case "t": quarters = 1; break;
+        case "tdg": quarters = -1; break;
+        case "p", "u1": site.name = "p"; return true;
+        default: return false;
+    }
+    site.name = "p";
+    site.arguments = [Angle(Rational(quarters) / Rational(4))];
+    return true;
+}
+
+private bool merge(ref GateSite left, GateSite right, out bool identity) {
+    identity = false;
+    if (inversePair(left, right)) {
+        identity = true;
+        return true;
+    }
+    auto before = left;
+    if (!(asPhase(before) && asPhase(right)) &&
+        (before.name != right.name || !["rx", "ry", "rz", "p", "cp", "rzz", "rxx"].canFind(before.name)))
+        return false;
+    if (before.arguments.length != 1 || right.arguments.length != 1) return false;
+    auto a = before.arguments[0], b = right.arguments[0];
+    if (!a.exact || !b.exact) return false;
+    auto angle = a.turnsOfPi + b.turnsOfPi;
+    // A phase gate has period 2pi. Pauli rotations have period 4pi when
+    // their scalar phase is retained.
+    auto period = angle.denominator * (before.name == "p" || before.name == "cp" ? 2 : 4);
+    angle = Rational(angle.numerator % period, angle.denominator);
+    identity = angle.isZero();
+    left = before;
+    left.arguments = [Angle(angle)];
+    return true;
+}
+
+Edit[] simplifyGates(Program program, uint level, scope GateSite delegate(Statement) site) {
+    Edit[Statement] changes;
+    const window = level == 1 ? 1 : 12;
+    void block(Statement[] body) {
+        GateSite[] pending;
+        foreach (stmt; body) {
+            auto current = site(stmt);
+            if (current.statement is null) {
+                pending.length = 0;
+                block(stmt.body);
+                block(stmt.alternative);
+                foreach (arm; stmt.cases) block(arm.body);
+                continue;
+            }
+            if (current.name == "id") {
+                changes[stmt] = Edit(stmt.span, stmt.needsBraces ? "{\n}" : "");
+                continue;
+            }
+            bool handled;
+            foreach_reverse (i, ref previous; pending) {
+                if (!current.overlaps(previous)) continue;
+                if (current.sameOperands(previous)) {
+                    bool identity = inversePair(previous, current);
+                    if (identity || level == 3 && merge(previous, current, identity)) {
+                        changes[stmt] = Edit(stmt.span, "");
+                        auto earlier = previous.statement;
+                        changes[earlier] = Edit(earlier.span, identity ? "" : previous.source(program.source));
+                        if (identity) pending = pending[0 .. i] ~ pending[i+1 .. $];
+                        handled = true;
+                    }
+                }
+                break;
+            }
+            if (!handled) {
+                if (pending.length == window) pending = pending[1 .. $];
+                pending ~= current;
+            }
+        }
+    }
+    block(program.statements);
+    return changes.values;
+}
