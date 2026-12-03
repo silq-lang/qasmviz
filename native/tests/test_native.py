@@ -2114,6 +2114,24 @@ pow(exponent) @ cu(0,pi/3,pi/5,pi/4) q[0],q[1];
                 self.assertEqual(a['basis'], b['basis'])
                 self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), delta=2e-5)
 
+    def test_continuous_powers_resolve_static_inner_modifiers_in_order(self):
+        if 'Approximate synthesis: available' not in cli('', '--help').stdout:
+            self.skipTest('GridSynth submodule build is disabled')
+        source = HEADER + """input float[64] exponent; qubit[2] q; h q;
+negctrl @ inv @ pow(exponent) @ pow(2.0) @ U(0,0,3*pi/4) q[0],q[1];
+pow(exponent) @ inv @ pow(1.25) @ dcx q[0],q[1];
+"""
+        lowered = cli(source, '--clifford-t', '--eps=1e-5', '--max-loop-variants=1', '--dump').stdout
+        self.assertNotIn('pow(', lowered)
+        for exponent in ('0.37', '-0.61', '1e250'):
+            run = ('--input=exponent=' + exponent, '--run', '--json')
+            raw = {v['basis']: complex(v['re'], v['im'])
+                   for v in json.loads(cli(source, *run).stdout)['statevector']}
+            actual = {v['basis']: complex(v['re'], v['im'])
+                      for v in json.loads(cli(lowered, *run).stdout)['statevector']}
+            for basis in raw.keys() | actual.keys():
+                self.assertAlmostEqual(raw.get(basis, 0), actual.get(basis, 0), delta=2e-5)
+
     def test_continuous_powers_of_fixed_two_qubit_gates_replay_in_clifford_t(self):
         if 'Approximate synthesis: available' not in cli('', '--help').stdout:
             self.skipTest('GridSynth submodule build is disabled')

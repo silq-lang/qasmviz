@@ -5111,11 +5111,19 @@ private class Frontend {
     }
 
     bool capturePoweredRotation(Statement stmt) {
-        if (stmt.modifiers.length != 1 || stmt.modifiers[0].name != "pow" ||
-            stmt.arguments.canFind!(arg => known(arg) is null)) return false;
-        auto exponent = stmt.modifiers[0].parameter;
+        auto modifiers = stmt.modifiers;
+        bool invert;
+        while (modifiers.length && modifiers[0].name == "inv") {
+            invert = !invert;
+            modifiers = modifiers[1 .. $];
+        }
+        if (!modifiers.length || modifiers[0].name != "pow") return false;
+        auto exponent = modifiers[0].parameter;
         if (gateScalar(exponent) != GateScalar.floating || known(exponent) !is null || !symbolicOperands(stmt))
             return false;
+        auto inner = modifiers[1 .. $];
+        if (inner.canFind!(mod => mod.name == "pow" && known(mod.parameter) is null) ||
+            stmt.arguments.canFind!(arg => known(arg) is null)) return false;
         auto name = canonicalName(stmt.name);
         auto arguments = gateAngles(stmt);
         Matrix base;
@@ -5155,8 +5163,10 @@ private class Frontend {
         auto precision = rotationPrecision(epsilon);
         if (precision > 1000) throw new SynthesisError(stmt.span, "--eps is too small for runtime angle reduction");
         auto selectors = new string[phases.length];
+        auto transform = phaseTransform(inner);
         foreach (i, phase; phases) {
-            auto principal = principalAngle(phase);
+            auto principal = principalAngle(transform(phase));
+            if (invert) principal = principal.negated();
             if (principal.exact ? principal.turnsOfPi.isZero() : principal.radians == 0) continue;
             selectors[i] = principal.exact ? quantizedPiPower(replacement, stmt.span, sample, principal.turnsOfPi, precision) :
                 quantizedRotation(replacement, format!"(%.17g) * %s"(principal.radians, sample), precision, 2);
@@ -5548,7 +5558,7 @@ private class Frontend {
                 throw new SynthesisError(stmt.span, "powered gate needs finite iterations within --max-inline-statements");
             }
         } else if (poweredMatrixGate(stmt.name)) base = unitary(stmt.name);
-        auto transform = phaseTransform(stmt, shot);
+        auto transform = phaseTransform(stmt.modifiers, shot);
         if (base.size > 2) {
             try {
                 return GateArguments(angles, transformEigenphases(base, (phase) => transform(Angle(phase)).numeric()));
@@ -5637,10 +5647,10 @@ private class Frontend {
         return matrix;
     }
 
-    Angle delegate(Angle) phaseTransform(Statement stmt, Shot shot) {
+    Angle delegate(Angle) phaseTransform(GateModifier[] modifiers, Shot shot = null) {
         struct Exponent { double value; Rational* exact; }
         Exponent[] exponents;
-        foreach_reverse (mod; stmt.modifiers) {
+        foreach_reverse (mod; modifiers) {
             if (mod.name == "inv") continue;
             auto value = known(mod.parameter, shot);
             if (value !is null && (value.timing || value.complexValue))
@@ -5653,7 +5663,7 @@ private class Frontend {
 
         Angle transform(Angle phase) {
             size_t i;
-            foreach_reverse (mod; stmt.modifiers) {
+            foreach_reverse (mod; modifiers) {
                 if (mod.name == "inv") {
                     phase = phase.negated();
                     continue;
