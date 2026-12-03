@@ -2,7 +2,7 @@ module mean_depth;
 
 import exact : Rational;
 import basis_facts : diagonal;
-import feedback : FeedbackResult;
+import feedback : FeedbackResult, Measured = Readout;
 import probability : ProofBudget;
 import schedule : Layer, LayerKind, ScheduleNode;
 import std.algorithm : max, min, sort;
@@ -329,6 +329,8 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
     size_t sequence;
     Readout[size_t] bits;
     Readout[size_t] basisReadouts;
+    Readout[Measured] linkedSamples;
+    foreach (link; feedback.aliases) linkedSamples[link.source] = Readout.init;
     Depth[size_t] clocks;
     auto zero = expressions.zero;
 
@@ -371,7 +373,7 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
         return true;
     }
 
-    foreach (node; nodes) {
+    foreach (position, node; nodes) {
         budget.spend(1);
         if (node.kind == LayerKind.measure) {
             auto probabilities = feedback.marginals.get(node, []);
@@ -382,10 +384,13 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
                 auto finish = expressions.add(expressions.latest(incoming), metric == 0 ? 1 : 0);
                 clocks[wire] = finish;
                 auto probability = probabilities.length ? probabilities[i] : null;
+                auto address = Measured(node, i, position);
                 Readout sample;
-                if (auto previous = wire in basisReadouts) {
+                if (auto link = address in feedback.aliases) {
+                    sample = linkedSamples[link.source];
+                    sample.inverted ^= link.inverted;
+                } else if (auto previous = wire in basisReadouts) {
                     sample = *previous;
-                    sample.ready = finish;
                     if (sample.probability is null && probability !is null)
                         sample.probability = sample.inverted ? (Rational(1) - *probability).boxed() : probability;
                 } else {
@@ -393,6 +398,8 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
                                      independent.length && independent[i]);
                 }
                 // A new classical destination still waits for the current physical readout.
+                sample.ready = finish;
+                if (auto linked = address in linkedSamples) *linked = sample;
                 expressions.readout(sample.ordinal, sample.probability, sample.independent);
                 basisReadouts[wire] = sample;
                 if (node.keys.length) bits[node.keys[i]] = sample;

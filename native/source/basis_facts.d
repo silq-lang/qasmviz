@@ -185,6 +185,12 @@ final class BasisFacts {
         return wires.get(wire, WireFacts.init).isolated;
     }
 
+    const(uint)[] readoutParity(size_t wire, out bool inverted) {
+        auto expression = wires.get(wire, WireFacts.init).expression;
+        inverted = expression.length && expression[0] == 0;
+        return inverted ? expression[1 .. $] : expression;
+    }
+
     void loseIsolation(size_t wire) {
         auto entry = wires.get(wire, WireFacts.init);
         if (!entry.isolated) return;

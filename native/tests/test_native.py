@@ -1112,6 +1112,32 @@ if (m[0]) { t q[11]; }"""
         self.assertEqual(result['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 2})
         self.assertEqual(result['expected-depths']['depth'], {'numerator': 5, 'denominator': 2})
 
+    def test_equal_and_inverted_basis_readouts_share_one_sample_in_the_stream(self):
+        for flip, equality_count in (('', 1), ('x q[1];', 0)):
+            with self.subTest(flip=flip):
+                source = HEADER + f"""qubit[13] q;
+for int i in [2:9] {{ h q[i]; }}
+h q[0]; cx q[0],q[1];
+bit first = measure q[0];
+{flip} bit other = measure q[1];
+if (first == other) {{ t q[10]; }}
+if (first) {{ t q[11]; }}
+if (other) {{ t q[12]; }}"""
+                result = json.loads(cli(source, '--cost', '--json').stdout)
+                self.assertEqual(result['expected-counts']['t-count'],
+                                 {'numerator': 1 + equality_count, 'denominator': 1})
+                self.assertEqual(result['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 1})
+
+    def test_new_basis_label_after_reset_does_not_reuse_an_older_measurement(self):
+        source = HEADER + """qubit[11] q;
+for int i in [1:9] { h q[i]; }
+h q[0]; bit first = measure q[0];
+reset q[0];
+h q[0]; bit other = measure q[0];
+if (first != other) { t q[10]; }"""
+        result = json.loads(cli(source, '--cost', '--json').stdout)
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
+
     def test_real_powers_of_user_defined_phase_gates_follow_feedback(self):
         source = HEADER + """gate own(theta) wire { p(theta) wire; }
 qubit[2] q; x q[0]; bit m = measure q[0]; h q[1];

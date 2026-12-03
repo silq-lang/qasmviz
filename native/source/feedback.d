@@ -11,12 +11,18 @@ struct FeedbackResult {
     Rational*[][ScheduleNode] marginals;
     bool[][ScheduleNode] independent;
     Rational*[ScheduleNode] branchProbabilities;
+    ReadoutAlias[Readout] aliases;
     bool partial;
 }
 
-private struct Readout {
+struct Readout {
     ScheduleNode measurement;
     size_t index, position;
+}
+
+struct ReadoutAlias {
+    Readout source;
+    bool inverted;
 }
 
 private struct BitValue {
@@ -106,6 +112,10 @@ private Rational* testProbability(bool absent, bool present, Rational* p) {
 }
 
 private Rational* branchProbability(ScheduleNode node, BitValue[2] values, ref FeedbackResult feedback) {
+    foreach (ref value; values) if (auto link = value.source in feedback.aliases) {
+        value.source = link.source;
+        value.inverted ^= link.inverted;
+    }
     Rational* probability(BitValue value) {
         if (value.constantKnown) return new Rational(value.constantBit != value.inverted ? 1 : 0);
         auto p = feedback.marginals[value.source.measurement][value.source.index];
@@ -146,6 +156,7 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
     if (!trace.supported) throw new AnalysisUnavailable();
     FeedbackResult result;
     auto facts = new BasisFacts(budget);
+    ReadoutAlias[const(uint)[]] previousParities;
 
     void add(string name, Rational* cost) {
         if (auto earlier = name in result.counts) {
@@ -170,17 +181,30 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
     foreach (i, node; nodes) {
         budget.spend(1);
         if (node.kind == LayerKind.measure) {
-            Rational*[] samples;
-            bool[] isolated;
-            foreach (j, _; node.keys) {
-                Rational* p;
-                if (Readout(node, j, i) in trace.observed)
-                    p = facts.probability(node.wires[j]);
-                samples ~= p;
-                isolated ~= p !is null && facts.independentReadout(node.wires[j]);
-            }
+            auto samples = new Rational*[node.keys.length];
+            auto isolated = new bool[node.keys.length];
             result.marginals[node] = samples;
             result.independent[node] = isolated;
+            foreach (j, _; node.keys) {
+                auto readout = Readout(node, j, i);
+                if (readout !in trace.observed) continue;
+                auto wire = node.wires[j];
+                auto probability = facts.probability(wire);
+                bool inverted;
+                auto parity = facts.readoutParity(wire, inverted);
+                if (parity.length && parity in previousParities) {
+                    auto earlier = previousParities[parity];
+                    earlier.inverted ^= inverted;
+                    auto first = &result.marginals[earlier.source.measurement][earlier.source.index];
+                    if (*first is null) *first = testProbability(earlier.inverted, !earlier.inverted, probability);
+                    samples[j] = testProbability(earlier.inverted, !earlier.inverted, *first);
+                    result.aliases[readout] = earlier;
+                } else {
+                    samples[j] = probability;
+                    isolated[j] = probability !is null && facts.independentReadout(wire);
+                    if (parity.length) previousParities[parity] = ReadoutAlias(readout, inverted);
+                }
+            }
             foreach (wire; node.wires) facts.loseIsolation(wire);
             facts.boundary();
             add("measurements", new Rational(cast(long) node.wires.length));
