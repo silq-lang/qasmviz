@@ -488,6 +488,30 @@ unknown = durationof({ box { delay[4ns] q[0]; h q[0]; } });
         self.assertIsNone(result['outputs']['unknown'])
         self.assertEqual(result['statevector'][0]['basis'], '000')
 
+    def test_openqasm_3_2_nop_marks_wires_for_box_boundaries(self):
+        prefix = """OPENQASM 3.2; include "stdgates.inc";
+gate spectator wire { nop wire; }
+qubit[2] q;
+"""
+        timing = """output duration elapsed; output duration inside;
+elapsed = durationof({
+    delay[4ns] q[1]; box { delay[3ns] q[0]; spectator q[1]; } delay[2ns] q[0];
+});
+inside = durationof({ box { delay[4ns] q[1]; nop q[0], q[1]; delay[3ns] q[0]; } });
+"""
+        report = json.loads(cli(prefix + timing, '--run', '--dump', '--json').stdout)
+        self.assertTrue(report['qasm3'].startswith('OPENQASM 3.2;'))
+        self.assertEqual(report['run']['outputs'], {
+            'elapsed': {'unit': 'ns', 'value': {'numerator': 9, 'denominator': 1}},
+            'inside': {'unit': 'ns', 'value': {'numerator': 4, 'denominator': 1}},
+        })
+        logical = 'h q[1]; h q[1]; box { x q[0]; spectator q[1]; } z q[0];'
+        self.assertEqual(json.loads(cli(prefix + logical, '--cost', '--json').stdout)['depth'], 4)
+        headerless = 'include "stdgates.inc"; qubit[2] q; x q[0]; z q[0]; nop q; h q[1];'
+        report = json.loads(cli(headerless, '--dump', '--cost', '--json').stdout)
+        self.assertTrue(report['qasm3'].startswith('OPENQASM 3.2;'))
+        self.assertEqual(report['depth'], 2)
+
     def test_durationof_schedules_broadcast_gates_as_individual_lanes(self):
         source = HEADER + """qubit[2] q; output duration elapsed;
 elapsed = durationof({ delay[5ns] q[0]; gphase(pi/4); x[3ns] q; delay[4ns] q[1]; });"""

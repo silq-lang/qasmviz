@@ -296,7 +296,9 @@ struct Program {
     bool hasAnnotations;
     size_t headerEnd;
     bool qasm2;
-    bool minorOne;
+    uint minorVersion;
+
+    string versionHeader() const { return format!"OPENQASM 3.%s;\n"(minorVersion); }
 }
 
 Program parse(string source, bool allowEmpty = false) {
@@ -310,7 +312,8 @@ private struct Parser {
     Lexer lexer;
     Token next, previous;
     uint nesting;
-    bool needsMinorOne, sawAnnotation, legacyVersion;
+    uint inferredMinorVersion;
+    bool sawAnnotation, legacyVersion;
 
     Token take() {
         previous = next;
@@ -367,18 +370,19 @@ private struct Parser {
         result.source = lexer.source;
         if (accept("OPENQASM")) {
             auto version_ = take();
-            if (version_.text != "3.0" && version_.text != "3.1" && version_.text != "3" && version_.text != "2.0")
-                throw new Diagnostic(version_.span, "expected OPENQASM 2.0, 3.0 or 3.1");
+            if (version_.text != "3.0" && version_.text != "3.1" && version_.text != "3.2" &&
+                version_.text != "3" && version_.text != "2.0")
+                throw new Diagnostic(version_.span, "expected OPENQASM 2.0, 3.0, 3.1 or 3.2");
             result.qasm2 = version_.text == "2.0";
             legacyVersion = result.qasm2;
-            result.minorOne = version_.text == "3.1";
+            result.minorVersion = version_.text == "3.2" ? 2 : version_.text == "3.1" ? 1 : 0;
             result.headerEnd = require(";").span.end;
         }
         while (next.kind != Kind.eof) result.statements ~= statement();
         result.hasAnnotations = sawAnnotation;
         if (!result.statements.length && !allowEmpty && !result.headerEnd)
             throw new Diagnostic(next.span, "expected an OpenQASM statement");
-        if (!result.headerEnd) result.minorOne = needsMinorOne;
+        if (!result.headerEnd) result.minorVersion = inferredMinorVersion;
         return result;
     }
 
@@ -712,7 +716,7 @@ private struct Parser {
             result.span.end = previous.span.end;
             return result;
         } else if (accept("switch")) {
-            needsMinorOne = true;
+            if (!inferredMinorVersion) inferredMinorVersion = 1;
             result = new Statement(Op.switch_, span);
             require("(");
             result.value = expression();
@@ -838,7 +842,7 @@ private struct Parser {
             result.span.end = previous.span.end;
             return result;
         } else if (accept("nop")) {
-            needsMinorOne = true;
+            inferredMinorVersion = 2;
             result = new Statement(Op.nop, span);
             if (next.text != ";") result.wires = operands();
         } else if (accept("barrier")) {

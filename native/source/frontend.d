@@ -553,7 +553,7 @@ private class Frontend {
         }
         if (options.simulate) result.run = simulate();
         auto buffer = appender!string;
-        if (!program.headerEnd) buffer.put(program.minorOne ? "OPENQASM 3.1;\n" : "OPENQASM 3.0;\n");
+        if (!program.headerEnd) buffer.put(program.versionHeader());
         size_t cursor;
         if (addedGates && !stdgates) {
             cursor = program.headerEnd;
@@ -3013,7 +3013,12 @@ private class Frontend {
                     schedule(timingBranch(stmt, budget));
                     continue;
                 }
-                if (stmt.op == Op.nop || stmt.op == Op.pragma_) continue;
+                if (stmt.op == Op.nop) {
+                    foreach (operand; stmt.wires)
+                        eachAddress(operand, (wire) => place(Rational(0), TimingUnit.init, [wire: true]));
+                    continue;
+                }
+                if (stmt.op == Op.pragma_) continue;
                 if (stmt.op != Op.barrier && ![Op.delay, Op.gate, Op.box, Op.measure, Op.reset].canFind(stmt.op))
                     throw new AnalysisUnavailable();
                 auto amount = Rational(0);
@@ -6073,9 +6078,10 @@ private class Frontend {
         }
         bool[size_t] set;
         auto statics = new Shot();
-        void add(Statement item) {
+        void add(Statement item, bool inBox = false) {
             if (budgeted) spendSchedule();
-            if (item.op == Op.alias_) return;
+            if (item.op == Op.alias_ || item.op == Op.nop && !inBox) return;
+            inBox |= item.op == Op.box;
             if ((item.op == Op.barrier || item.op == Op.delay) && !item.wires.length) {
                 if (budgeted) spendSchedule(result.width);
                 foreach (wire; 0 .. result.width) set[wire] = true;
@@ -6098,9 +6104,9 @@ private class Frontend {
                     }
                 }
             }
-            foreach (child; item.body) add(child);
-            foreach (child; item.alternative) add(child);
-            foreach (arm; item.cases) foreach (child; arm.body) add(child);
+            foreach (child; item.body) add(child, inBox);
+            foreach (child; item.alternative) add(child, inBox);
+            foreach (arm; item.cases) foreach (child; arm.body) add(child, inBox);
         }
         add(stmt);
         return effectSets[stmt] = set.keys;
@@ -6148,8 +6154,7 @@ private class Frontend {
         return wires;
     }
 
-    size_t[] scheduledWires(ScheduleNode[] first, ScheduleNode[] second = null) {
-        bool[size_t] touched;
+    size_t[] scheduledWires(ScheduleNode[] first, ScheduleNode[] second = null, bool[size_t] touched = null) {
         void add(size_t[] wires) {
             spendSchedule(wires.length);
             foreach (wire; wires) touched[wire] = true;
@@ -6337,7 +6342,7 @@ private class Frontend {
         return node;
     }
 
-    ScheduleNode[] schedule(Statement[] statements, Shot statics, bool arm = false) {
+    ScheduleNode[] schedule(Statement[] statements, Shot statics, bool arm = false, bool[size_t]* boxNops = null) {
         ScheduleNode[] output;
         foreach (stmt; statements) {
             if (statics.flow == Flow.end_) break;
@@ -6345,7 +6350,12 @@ private class Frontend {
             if (stmt.quantumCall !is null || stmt in calibratedMeasurements) throw new AnalysisUnavailable();
             ScheduleNode node;
             switch (stmt.op) {
-                case Op.include, Op.alias_, Op.nop, Op.extern_, Op.grammar, Op.defcal, Op.pragma_, Op.expression_, Op.gateDef: break;
+                case Op.include, Op.alias_, Op.extern_, Op.grammar, Op.defcal, Op.pragma_, Op.expression_, Op.gateDef: break;
+                case Op.nop:
+                    if (boxNops !is null)
+                        foreach (operand; stmt.wires)
+                            foreach (wire; runtimeWires(operand, statics, true)) (*boxNops)[wire] = true;
+                    break;
                 case Op.end_:
                     if (arm) throw new AnalysisUnavailable();
                     statics.flow = Flow.end_;
@@ -6379,7 +6389,7 @@ private class Frontend {
                 case Op.switch_:
                     auto selector = known(stmt.value, statics);
                     if (selector !is null) {
-                        output ~= schedule(selectArm(stmt, selector.value.numerator), statics, arm);
+                        output ~= schedule(selectArm(stmt, selector.value.numerator), statics, arm, boxNops);
                         break;
                     }
                     if (arm) throw new AnalysisUnavailable();
@@ -6392,17 +6402,17 @@ private class Frontend {
                         node = new ScheduleNode(LayerKind.choice);
                         node.keys = keys;
                         node.positiveGuard = true;
-                        node.yes = schedule(selectArm(stmt, BigInt(1)), statics, true);
-                        node.no = schedule(selectArm(stmt, BigInt(0)), statics, true);
+                        node.yes = schedule(selectArm(stmt, BigInt(1)), statics, true, boxNops);
+                        node.no = schedule(selectArm(stmt, BigInt(0)), statics, true, boxNops);
                         node.wires = scheduledWires(node.yes, node.no);
                     } else {
                         if (stmt.cases.length > 128) throw new AnalysisUnavailable();
-                        auto fallback = schedule(stmt.alternative, statics, true);
+                        auto fallback = schedule(stmt.alternative, statics, true, boxNops);
                         foreach_reverse (candidate; stmt.cases) {
                             node = new ScheduleNode(LayerKind.choice);
                             node.keys = keys;
                             node.complexGuard = true;
-                            node.yes = schedule(candidate.body, statics, true);
+                            node.yes = schedule(candidate.body, statics, true, boxNops);
                             node.no = fallback;
                             node.wires = scheduledWires(node.yes, node.no);
                             fallback = [node];
@@ -6425,9 +6435,10 @@ private class Frontend {
                     node.counts["delays"] = 1;
                     break;
                 case Op.box:
-                    auto contents = schedule(stmt.body, statics, arm);
+                    bool[size_t] idleWires;
+                    auto contents = schedule(stmt.body, statics, arm, &idleWires);
                     auto boundary = new ScheduleNode(LayerKind.fence);
-                    boundary.wires = scheduledWires(contents);
+                    boundary.wires = scheduledWires(contents, null, idleWires);
                     output ~= boundary;
                     output ~= contents;
                     output ~= boundary;
@@ -6503,12 +6514,12 @@ private class Frontend {
                     }, true);
                     break;
                 case Op.block:
-                    output ~= schedule(stmt.body, statics, arm);
+                    output ~= schedule(stmt.body, statics, arm, boxNops);
                     break;
                 case Op.if_:
                     auto guard = known(stmt.value, statics);
                     if (guard !is null) {
-                        output ~= schedule(guard.zero ? stmt.alternative : stmt.body, statics, arm);
+                        output ~= schedule(guard.zero ? stmt.alternative : stmt.body, statics, arm, boxNops);
                     } else {
                         if (arm) throw new AnalysisUnavailable();
                         node = new ScheduleNode(LayerKind.choice);
@@ -6520,8 +6531,8 @@ private class Frontend {
                             node.keys = [bit.key];
                             node.positiveGuard = bit.positive;
                         } else guardTable(stmt.value, statics, node);
-                        node.yes = schedule(stmt.body, statics, true);
-                        node.no = schedule(stmt.alternative, statics, true);
+                        node.yes = schedule(stmt.body, statics, true, boxNops);
+                        node.no = schedule(stmt.alternative, statics, true, boxNops);
                         node.wires = scheduledWires(node.yes, node.no);
                     }
                     break;
@@ -6535,7 +6546,7 @@ private class Frontend {
                     if (iterator is null && space.length) throw new AnalysisUnavailable();
                     foreach (i; 0 .. space.length) {
                         setIteration(statics, iterator, space, i, stmt.span);
-                        output ~= schedule(stmt.body, statics, arm);
+                        output ~= schedule(stmt.body, statics, arm, boxNops);
                         if (statics.flow == Flow.end_) break;
                     }
                     break;
@@ -6547,7 +6558,7 @@ private class Frontend {
                     spendSchedule(cast(size_t)iterations.length);
                     foreach (i; 0 .. iterations.length) {
                         setIteration(statics, counter, iterations, i, stmt.span);
-                        output ~= schedule(stmt.body[0 .. $-1], statics, arm);
+                        output ~= schedule(stmt.body[0 .. $-1], statics, arm, boxNops);
                     }
                     statics.values[counter] = new Number(Rational(iterations.first + iterations.length * iterations.step,
                                                                 BigInt(1)));

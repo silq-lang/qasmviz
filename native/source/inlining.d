@@ -168,7 +168,7 @@ private class Expander {
     }
 
     string run() {
-        source.put(program.minorOne ? "OPENQASM 3.1;\n" : "OPENQASM 3.0;\n");
+        source.put(program.versionHeader());
         if (legacyU) line("include \"stdgates.inc\";");
         block(program.statements, null, ReturnFrame.init, true);
         auto result = source.data;
