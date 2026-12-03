@@ -41,6 +41,7 @@ private struct Name {
     bool register, boundElement;
     bool stable;
     BigInt* constantInteger;
+    size_t extent;
 }
 
 private struct Control {
@@ -212,10 +213,13 @@ private class Expander {
                     line(declaration ~ ";");
                     if (top && stmt.type == Type.qubit && remainingRegisters && --remainingRegisters == 0)
                         ancillaInsert = source.data.length;
-                    names[stmt.name] = Name(binding, stmt.type, stmt.size !is null, false,
-                                            stmt.constant || stmt.direction == Direction.input);
+                    auto declared = Name(binding, stmt.type, stmt.size !is null, false,
+                                         stmt.constant || stmt.direction == Direction.input);
                     if (stmt.constant && (stmt.type == Type.int_ || stmt.type == Type.uint_))
-                        names[stmt.name].constantInteger = integerConstant(stmt.value, names);
+                        declared.constantInteger = integerConstant(stmt.value, names);
+                    if (stmt.type == Type.qubit && stmt.size !is null)
+                        declared.extent = registerExtent(stmt.size, names);
+                    names[stmt.name] = declared;
                     break;
                 case Op.alias_:
                     if (stmt.name in locals || top && stmt.name in definitions)
@@ -228,7 +232,17 @@ private class Expander {
                     auto array = stmt.wires.length > 1 ||
                         (first.index is null ? source.register :
                             first.index.kind == ExprKind.range || first.index.kind == ExprKind.set);
-                    names[stmt.name] = Name(binding, source.type, array);
+                    auto aliased = Name(binding, source.type, array);
+                    if (source.type == Type.qubit && array) {
+                        size_t length;
+                        foreach (part; stmt.wires) {
+                            auto width = selectedExtent(part, names);
+                            if (!width) { length = 0; break; }
+                            length += width;
+                        }
+                        aliased.extent = length;
+                    }
+                    names[stmt.name] = aliased;
                     break;
                 case Op.assign:
                     auto replacement = value(stmt.value, names);
@@ -435,6 +449,34 @@ private class Expander {
         return operand.index.kind == ExprKind.range || operand.index.kind == ExprKind.set;
     }
 
+    size_t registerExtent(Expr expression, Name[string] names) {
+        auto width = integerConstant(expression, names);
+        return width is null || *width <= 0 || *width > int.max ? 0 : cast(size_t)width.toLong();
+    }
+
+    size_t selectedExtent(Reference operand, Name[string] names) {
+        auto actual = names.get(operand.name, Name.init);
+        auto index = operand.index;
+        if (index is null) return actual.register ? actual.extent : 1;
+        if (index.kind == ExprKind.set) return index.arguments.length;
+        if (index.kind != ExprKind.range) return 1;
+        if (!actual.extent) return 0;
+        auto endpoints = index.arguments;
+        auto step = endpoints[1] is null ? new BigInt(1) : integerConstant(endpoints[1], names);
+        if (step is null || *step == 0) return 0;
+        auto lastIndex = cast(long)actual.extent - 1;
+        auto first = endpoints[0] is null ? new BigInt(*step > 0 ? 0 : lastIndex) :
+                                           integerConstant(endpoints[0], names);
+        auto last = endpoints[2] is null ? new BigInt(*step > 0 ? lastIndex : 0) :
+                                          integerConstant(endpoints[2], names);
+        if (first is null || last is null) return 0;
+        auto a = *first < 0 ? *first + actual.extent : *first;
+        auto b = *last < 0 ? *last + actual.extent : *last;
+        if (a < 0 || a > lastIndex || b < 0 || b > lastIndex) return 0;
+        if (*step < 0 ? b > a : b < a) return 0;
+        return cast(size_t)((b - a) / *step + 1).toLong();
+    }
+
     void emitGate(Statement stmt, Name[string] names, Control[] inherited = null, bool inverse = false) {
         auto controls = inherited.dup;
         size_t first;
@@ -482,11 +524,14 @@ private class Expander {
                 if (vectorOperand(operand, names))
                     throw new Diagnostic(operand.span, "multi-controlled gates need scalar operands");
         }
+        if (definition !is null) {
+            inlineGate(stmt, *definition, names, operands, controls, inverse, repetitions);
+            return;
+        }
         foreach (_; 0 .. repetitions) {
             if (stmt.modifiers.length && ++generated > limit)
                 throw new Diagnostic(stmt.span, "gate modifier expansion exceeds --max-inline-statements");
-            if (definition !is null) inlineGate(stmt, *definition, names, operands, controls, inverse);
-            else builtinGate(gateName, arguments, wires(operands, names), controls, inverse, stmt.span);
+            builtinGate(gateName, arguments, wires(operands, names), controls, inverse, stmt.span);
         }
     }
 
@@ -691,32 +736,44 @@ private class Expander {
     }
 
     void inlineGate(Statement stmt, Definition definition, Name[string] names,
-                    Reference[] operands, Control[] controls, bool inverse) {
+                    Reference[] operands, Control[] controls, bool inverse, long repetitions) {
         auto gate = definition.node;
         if (gate.op != Op.gateDef)
             throw new Diagnostic(stmt.span, "expected a unitary gate definition");
         if (gate.formals.length != stmt.arguments.length + operands.length)
             throw new Diagnostic(stmt.span, "incorrect gate operand or parameter count");
-        foreach (operand; stmt.wires[0 .. $ - operands.length]) {
-            auto actual = names.get(operand.name, Name.init);
-            if (operand.index is null ? actual.register :
-                operand.index.kind == ExprKind.range || operand.index.kind == ExprKind.set)
-                throw new Diagnostic(operand.span, "controls on gate definitions need scalar operands");
-        }
-        auto child = definition.globals.dup;
-        foreach (i, formal; gate.formals) {
-            if (i < stmt.arguments.length) {
-                if (formal.type == Type.qubit) throw new Diagnostic(stmt.span, "incorrect gate parameter count");
-                child[formal.name] = Name("(" ~ expr(stmt.arguments[i], names) ~ ")", formal.type);
-                child[formal.name].constantInteger = integerConstant(stmt.arguments[i], names);
-            } else {
-                if (formal.type != Type.qubit) throw new Diagnostic(stmt.span, "incorrect gate operand count");
-                auto operand = operands[i - stmt.arguments.length];
-                auto actual = names.get(operand.name, Name.init);
-                if (actual.type != Type.qubit || actual.register && operand.index is null)
-                    throw new Diagnostic(operand.span, "user-defined gates currently require scalar operands");
-                child[formal.name] = Name(refText(operand, names), Type.qubit, false, operand.index !is null);
+        foreach (control; controls)
+            if (control.vector) throw new Diagnostic(stmt.span, "controls on gate definitions need scalar operands");
+        size_t copies = 1;
+        size_t[] widths;
+        string[] aliases;
+        bool[string] seen;
+        foreach (operand; operands) {
+            auto declared = names.get(operand.name, Name.init);
+            if (declared.type != Type.qubit) throw new Diagnostic(operand.span, "expected a quantum operand");
+            auto text = refText(operand, names);
+            if (text in seen) throw new Diagnostic(operand.span, "overlapping gate operands");
+            seen[text] = true;
+            if (!vectorOperand(operand, names)) {
+                widths ~= 1;
+                aliases ~= "";
+                continue;
             }
+            auto width = selectedExtent(operand, names);
+            if (!width) throw new Diagnostic(operand.span, "gate broadcast needs a known nonempty register");
+            if (width > copies) copies = width;
+            widths ~= width;
+            auto alias_ = fresh();
+            line("let " ~ alias_ ~ " = " ~ text ~ ";");
+            aliases ~= alias_;
+        }
+        foreach (width; widths)
+            if (width != 1 && width != copies) throw new Diagnostic(stmt.span, "gate broadcast widths do not match");
+        auto child = definition.globals.dup;
+        foreach (i, formal; gate.formals[0 .. stmt.arguments.length]) {
+            if (formal.type == Type.qubit) throw new Diagnostic(stmt.span, "incorrect gate parameter count");
+            child[formal.name] = Name("(" ~ expr(stmt.arguments[i], names) ~ ")", formal.type);
+            child[formal.name].constantInteger = integerConstant(stmt.arguments[i], names);
         }
         enter(stmt.span, stmt.name);
         scope(exit) callStack.length -= 1;
@@ -725,8 +782,21 @@ private class Expander {
             if (item.op == Op.barrier) line("barrier " ~ wires(item.wires, child).join(", ") ~ ";");
             else emitGate(item, child, controls, inverse);
         }
-        if (inverse) foreach_reverse (item; gate.body) emit(item);
-        else foreach (item; gate.body) emit(item);
+        foreach (i; 0 .. copies) {
+            if (copies > 1) countExpansion(stmt.span, 1);
+            foreach (j, formal; gate.formals[stmt.arguments.length .. $]) {
+                if (formal.type != Type.qubit) throw new Diagnostic(stmt.span, "incorrect gate operand count");
+                auto operand = operands[j];
+                auto wire = aliases[j].length ? format!"%s[%s]"(aliases[j], widths[j] == 1 ? 0 : i) :
+                                                refText(operand, names);
+                child[formal.name] = Name(wire, Type.qubit, false, aliases[j].length || operand.index !is null);
+            }
+            foreach (_; 0 .. repetitions) {
+                if (stmt.modifiers.length) countExpansion(stmt.span, 1);
+                if (inverse) foreach_reverse (item; gate.body) emit(item);
+                else foreach (item; gate.body) emit(item);
+            }
+        }
     }
 
     bool isStable(Expr expression, Name[string] names) {
@@ -750,15 +820,22 @@ private class Expander {
                     throw new Diagnostic(argument.span, "expected a qubit argument");
                 auto actual = names.get(argument.text, Name.init);
                 auto index = argument.kind == ExprKind.index ? argument.right : null;
-                if (actual.type != Type.qubit || !isStable(index, names) ||
-                    (formal.width !is null) != (actual.register && index is null))
+                auto operand = Reference(argument.span, argument.text, index);
+                auto vector = vectorOperand(operand, names);
+                if (actual.type != Type.qubit || !isStable(index, names) || (formal.width !is null) != vector)
                     throw new Diagnostic(argument.span, "quantum argument must have the requested shape and a stable index");
-                if (formal.width !is null)
-                    throw new Diagnostic(argument.span, "register subroutine arguments require a scalar view");
                 auto selection = selected(argument.text, index, argument.span, names);
                 if (selection in actualWires) throw new Diagnostic(argument.span, "overlapping subroutine arguments");
                 actualWires[selection] = true;
-                child[formal.name] = Name(selection, Type.qubit, false, index !is null);
+                if (vector) {
+                    auto width = registerExtent(formal.width, child);
+                    if (!width || width != selectedExtent(operand, names))
+                        throw new Diagnostic(argument.span, "register argument width does not match subroutine parameter");
+                    auto alias_ = fresh();
+                    copied ~= "let " ~ alias_ ~ " = " ~ selection ~ ";";
+                    child[formal.name] = Name(alias_, Type.qubit, true);
+                    child[formal.name].extent = width;
+                } else child[formal.name] = Name(selection, Type.qubit, false, index !is null);
             } else {
                 auto initializer = value(argument, names);
                 auto copy = fresh();

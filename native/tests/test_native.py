@@ -406,6 +406,27 @@ x a[0]; m=measure a[0]; if(m){cx a[0],b; reset a[0];}"""
             out = json.loads(cli(source, *flags, '--run', '--json').stdout)
             self.assertEqual([state['basis'] for state in out['statevector']], ['11000000000'])
 
+    def test_subroutines_borrow_register_views_and_return_measurement_registers(self):
+        source = HEADER + """const int pairSize = 2;
+def readPair(qubit[pairSize] wires) -> bit[2] {
+    bit[2] result = measure wires;
+    reset wires;
+    return result;
+}
+qubit[5] q; bit[2] first; bit[2] second;
+let selected = q[{3, 1}];
+x selected[0]; x q[2];
+first = readPair(selected);
+second = readPair(q[1:2]);
+if (first == 1 && second == 2) { x q[4]; }
+"""
+        result = json.loads(cli(source, '--clifford-t', '--run', '--dump', '--json').stdout)
+        self.assertNotIn('def readPair', result['qasm3'])
+        self.assertEqual([entry['basis'] for entry in result['run']['statevector']], ['00001'])
+        self.assertEqual(json.loads(cli(result['qasm3'], '--run', '--json').stdout), result['run'])
+        invalid = source.replace('readPair(q[1:2])', 'readPair(q[1:3])')
+        self.assertIn('register argument width', cli(invalid, '--dump', check=False).stderr)
+
     def test_unbounded_classical_execution_stops_with_a_diagnostic(self):
         source = HEADER + 'qubit q; while(true){t q;}'
         out = cli(source, '--run', check=False)

@@ -57,6 +57,14 @@ class OracleTests(unittest.TestCase):
                                 text=True, capture_output=True, check=True).stdout
         np.testing.assert_allclose(Operator(parse(output)).data, Operator(parse(source)).data, atol=1e-12)
 
+    def test_custom_gate_broadcast_resolves_slices_lane_by_lane(self):
+        source = ('OPENQASM 3.0; include "stdgates.inc"; '
+                  'gate pair(a) first, second { p(a) second; cx first,second; } '
+                  'qubit[4] q; inv @ pair(pi/4) q[{2,0}],q[1:2:3];')
+        output = subprocess.run([BINARY, '--clifford-t', '--dump'], input=source,
+                                text=True, capture_output=True, check=True).stdout
+        np.testing.assert_allclose(Operator(parse(output)).data, Operator(parse(source)).data, atol=1e-12)
+
     def test_named_clifford_exports_have_portable_exact_definitions(self):
         from qiskit import QuantumCircuit
         for name in ('sxdg', 'iswap', 'ecr', 'dcx'):
