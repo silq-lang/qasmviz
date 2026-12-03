@@ -1475,7 +1475,9 @@ private class Frontend {
 
     void harmonizeDurations(ref Number* a, ref Number* b) {
         if (a is null || b is null || !a.timing || !b.timing || a.timing == b.timing) return;
-        if (auto sample = sampleDurationNs()) {
+        if (a.zero) a = duration(a.value, b.timing);
+        else if (b.zero) b = duration(b.value, a.timing);
+        else if (auto sample = sampleDurationNs()) {
             if (a.timing == TimingUnit.dt) a = duration(a.value * *sample, TimingUnit.ns);
             else b = duration(b.value * *sample, TimingUnit.ns);
         }
@@ -2160,8 +2162,14 @@ private class Frontend {
         }
     }
 
+    static bool localTimingValue(Statement stmt) {
+        return stmt.op == Op.declare && (stmt.type == Type.duration || stmt.type == Type.stretch) &&
+            stmt.direction == Direction.local && stmt.value !is null && !stmt.dimensions.length &&
+            stmt.size is null && !stmt.wires.length && stmt.quantumCall is null;
+    }
+
     Binding timingConstant(Statement stmt) {
-        if (!stmt.constant || stmt.direction != Direction.local || stmt.type == Type.qubit ||
+        if ((!stmt.constant && !localTimingValue(stmt)) || stmt.direction != Direction.local || stmt.type == Type.qubit ||
             stmt.dimensions.length || stmt.wires.length || stmt.quantumCall !is null)
             throw new AnalysisUnavailable();
         auto binding = scalarType(stmt.type, stmt.size, stmt.span);
@@ -2182,7 +2190,8 @@ private class Frontend {
         scopes.length += 1;
         scope(exit) scopes.length -= 1;
         Statement[Binding] variables;
-        Number*[Binding] lower;
+        StretchTerm[Binding] derived;
+        Number*[Binding] lower, upper;
 
         Number* scalar(Expr expr) {
             auto value = known(expr);
@@ -2199,6 +2208,7 @@ private class Frontend {
                 auto binding = lookup(expr.text);
                 if (binding !is null && binding in variables)
                     return StretchTerm(binding, Rational(0), Rational(1));
+                if (auto term = binding in derived) return *term;
             }
             if (expr.kind == ExprKind.unary && expr.text == "-") {
                 auto value = affine(expr.left);
@@ -2223,14 +2233,20 @@ private class Frontend {
                 }
                 if (expr.text == "+" || expr.text == "-") {
                     auto a = affine(expr.left), b = affine(expr.right);
+                    if (a.coefficient.isZero()) a.variable = null;
+                    if (b.coefficient.isZero()) b.variable = null;
                     if (a.variable !is null && b.variable !is null && a.variable !is b.variable)
                         throw new AnalysisUnavailable();
                     if (a.unit && b.unit && a.unit != b.unit) {
                         auto sample = sampleDurationNs();
-                        if (sample is null) throw new AnalysisUnavailable();
-                        if (a.unit == TimingUnit.dt) a.offset = a.offset * *sample;
-                        else b.offset = b.offset * *sample;
-                        a.unit = b.unit = TimingUnit.ns;
+                        if (a.offset.isZero()) a.unit = b.unit;
+                        else if (b.offset.isZero()) b.unit = a.unit;
+                        else {
+                            if (sample is null) throw new AnalysisUnavailable();
+                            if (a.unit == TimingUnit.dt) a.offset = a.offset * *sample;
+                            else b.offset = b.offset * *sample;
+                            a.unit = b.unit = TimingUnit.ns;
+                        }
                     }
                     return StretchTerm(a.variable is null ? b.variable : a.variable,
                         expr.text == "+" ? a.offset + b.offset : a.offset - b.offset,
@@ -2241,36 +2257,66 @@ private class Frontend {
             throw new AnalysisUnavailable();
         }
 
-        // With independent nonnegative stretch terms, each delay imposes
-        // only a lower bound. Their largest bound gives the shortest schedule.
+        void tighten(ref Number*[Binding] bounds, StretchTerm term, Number* limit, bool minimum) {
+            auto prior = bounds.get(term.variable, null);
+            if (prior !is null) {
+                if (!prior.timing) prior = duration(prior.value, limit.timing);
+                if (!limit.timing) limit = duration(limit.value, prior.timing);
+                harmonizeDurations(prior, limit);
+                if (prior.timing != limit.timing) throw new AnalysisUnavailable();
+                if (minimum ? prior.value >= limit.value : prior.value <= limit.value) limit = prior;
+            }
+            bounds[term.variable] = limit;
+        }
+
+        // Independent stretch variables each have one feasible interval.
+        // Its minimum solves nondecreasing delays. A decreasing delay
+        // needs an objective unless its stretch is fixed by the bounds.
         foreach (stmt; body) {
             budget.spend(1);
             if (stmt.op == Op.declare) {
                 if (stmt.name in scopes[$-1]) throw new Diagnostic(stmt.span, "duplicate declaration of " ~ stmt.name);
-                auto variable = freeStretch(stmt);
-                auto binding = variable ? new Binding : timingConstant(stmt);
-                if (variable) {
+                Binding binding;
+                if (freeStretch(stmt)) {
+                    binding = new Binding;
                     binding.type = Type.stretch;
                     variables[binding] = stmt;
-                }
+                } else if (localTimingValue(stmt)) {
+                    binding = new Binding;
+                    binding.type = stmt.type;
+                    checkExpr(stmt.value);
+                    derived[binding] = affine(stmt.value);
+                } else binding = timingConstant(stmt);
                 scopes[$-1][stmt.name] = binding;
             } else if ([Op.delay, Op.gate, Op.measure, Op.reset, Op.barrier, Op.nop, Op.alias_, Op.pragma_].canFind(stmt.op)) {
                 if (stmt.size is null) continue;
                 checkExpr(stmt.size);
                 auto term = affine(stmt.size);
-                if (term.variable is null) continue;
-                if (term.coefficient < Rational(0) || stmt.op != Op.delay) throw new AnalysisUnavailable();
-                if (!term.unit || term.coefficient.isZero()) continue;
-                auto required = duration(max(Rational(0), -term.offset / term.coefficient), term.unit);
-                auto prior = lower.get(term.variable, null);
-                harmonizeDurations(prior, required);
-                if (prior !is null && prior.timing != required.timing) throw new AnalysisUnavailable();
-                lower[term.variable] = prior !is null && prior.value > required.value ? prior : required;
+                if (term.variable is null || term.coefficient.isZero()) continue;
+                if (stmt.op != Op.delay) throw new AnalysisUnavailable();
+                auto limit = -term.offset / term.coefficient;
+                if (term.coefficient > Rational(0))
+                    tighten(lower, term, duration(max(Rational(0), limit), term.unit), true);
+                else tighten(upper, term, duration(limit, term.unit), false);
             } else throw new AnalysisUnavailable();
         }
         Number*[Statement] values;
-        foreach (variable, decl; variables)
-            values[decl] = lower.get(variable, duration(Rational(0), TimingUnit.ns));
+        bool needsOptimization;
+        foreach (variable, decl; variables) {
+            auto minimum = lower.get(variable, null);
+            auto maximum = upper.get(variable, null);
+            if (maximum !is null) {
+                if (minimum is null || !minimum.timing) minimum = duration(Rational(0), maximum.timing);
+                if (!maximum.timing) maximum = duration(maximum.value, minimum.timing);
+                harmonizeDurations(minimum, maximum);
+                if (minimum.timing != maximum.timing) throw new AnalysisUnavailable();
+                if (minimum.value > maximum.value)
+                    throw new Diagnostic(decl.span, "stretch constraints have no nonnegative schedule");
+                needsOptimization |= minimum.value < maximum.value;
+            }
+            values[decl] = minimum !is null && minimum.timing ? minimum : duration(Rational(0), TimingUnit.ns);
+        }
+        if (needsOptimization) throw new AnalysisUnavailable();
         return values;
     }
 

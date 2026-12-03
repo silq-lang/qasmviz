@@ -429,6 +429,29 @@ unresolved = durationof({ stretch first; stretch second; delay[first+second-4ns]
             'unresolved': None,
         })
 
+    def test_local_duration_aliases_and_fixed_stretch_intervals(self):
+        source = HEADER + """qubit[2] q;
+output duration elapsed; output duration fixed; output duration sampled;
+elapsed = durationof({
+    stretch wait; duration lead = 2*wait - 5ns; stretch tail = wait + 1ns;
+    delay[lead] q[0]; barrier q; delay[tail] q[1];
+});
+fixed = durationof({
+    stretch equal; duration leading = equal - 4dt; duration trailing = 4dt - equal;
+    delay[leading] q[0]; delay[trailing] q[1]; delay[equal] q[0];
+});
+sampled = durationof({ duration t = 2dt + 0ns; delay[t] q[1]; });
+"""
+        result = json.loads(cli(source, '--run', '--json').stdout)
+        self.assertEqual(result['outputs'], {
+            'elapsed': {'unit': 'ns', 'value': {'numerator': 7, 'denominator': 2}},
+            'fixed': {'unit': 'dt', 'value': {'numerator': 4, 'denominator': 1}},
+            'sampled': {'unit': 'dt', 'value': {'numerator': 2, 'denominator': 1}},
+        })
+        impossible = cli(source.replace('4dt - equal', '3dt - equal'), '--run', check=False)
+        self.assertEqual(impossible.returncode, 2)
+        self.assertIn('stretch constraints have no nonnegative schedule', impossible.stderr)
+
     def test_fixed_box_rejects_an_explicit_schedule_that_cannot_fit(self):
         body = 'delay[6ns] q[0]; delay[7ns] q[1]; barrier q; delay[2ns] q[0];'
         for bound, succeeds in [('9ns', True), ('8ns', False), ('8dt', True), ('0dt', False)]:
