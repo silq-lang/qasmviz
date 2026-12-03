@@ -121,6 +121,13 @@ private class Binding {
     size_t[] dimensions;
     size_t cells;
     ArrayValue data;
+    Number* initializer;
+    size_t declarationLoop, writes;
+}
+
+private struct Induction {
+    Binding counter;
+    Domain iterations;
 }
 
 private class ArrayValue {
@@ -206,6 +213,7 @@ private class Frontend {
     bool[string] declaredInputs;
     size_t[][Statement] effectSets;
     size_t[BigInt][Statement] switchLabels;
+    Induction[Statement] inductions;
     bool[string] localNames;
 
 
@@ -1249,6 +1257,7 @@ private class Frontend {
                     destinations[stmt] = target;
                     if (target.type == Type.qubit || target.immutableValue)
                         throw new Diagnostic(stmt.span, "assignment requires a mutable classical variable");
+                    ++target.writes;
                     checkExpr(stmt.target.index);
                     checkExpr(stmt.value);
                     if (target.dimensions.length) {
@@ -1357,10 +1366,29 @@ private class Frontend {
         Bound[string] body;
         if (stmt.op == Op.while_) {
             checkExpr(stmt.value);
-            block(stmt.body, body);
             auto guard = known(stmt.value);
-            if (guard !is null && guard.value.isZero()) return;
-            multiplyCounts(body, 0, true, true);
+            auto affine = induction(stmt);
+            if (affine.counter !is null) {
+                inductions[stmt] = affine;
+                auto counter = affine.counter;
+                scope(exit) {
+                    counter.iterator = false;
+                    counter.domain = Domain.init;
+                }
+                counter.iterator = true;
+                counter.domain = affine.iterations;
+                if (!affine.iterations.length && targeted) {
+                    edits ~= Edit(stmt.span, stmt.needsBraces ? "{}" : "");
+                    return;
+                }
+                block(stmt.body, body);
+                if (!affine.iterations.length) return;
+                multiplyCounts(body, affine.iterations.length, false, false);
+            } else {
+                block(stmt.body, body);
+                if (guard !is null && guard.value.isZero()) return;
+                multiplyCounts(body, 0, true, true);
+            }
         } else {
             checkExpr(stmt.first);
             checkExpr(stmt.step);
@@ -1400,6 +1428,101 @@ private class Frontend {
         append(counts, body);
     }
 
+    static bool writesName(Statement[] statements, string name) {
+        foreach (stmt; statements) {
+            if (stmt.op == Op.assign && stmt.target.name == name) return true;
+            if ((stmt.op == Op.declare || stmt.op == Op.alias_ || stmt.op == Op.for_) && stmt.name == name) return true;
+            if (writesName(stmt.body, name) || writesName(stmt.alternative, name)) return true;
+            foreach (arm; stmt.cases) if (writesName(arm.body, name)) return true;
+        }
+        return false;
+    }
+
+    static bool exactInteger(Number* number) {
+        return number !is null && !number.inPi && !number.timing && !number.fractional && number.value.isInteger();
+    }
+
+    Induction induction(Statement stmt) {
+        auto guard = stmt.value;
+        if (!stmt.body.length || guard.kind != ExprKind.binary || mayExit(stmt.body)) return Induction.init;
+        auto relation = guard.text;
+        if (!["==", "!=", "<", "<=", ">", ">="].canFind(relation)) return Induction.init;
+        auto variable = guard.left;
+        auto limit = known(guard.right);
+        if (limit is null) {
+            variable = guard.right;
+            limit = known(guard.left);
+            switch (relation) {
+                case "<": relation = ">"; break;
+                case ">": relation = "<"; break;
+                case "<=": relation = ">="; break;
+                case ">=": relation = "<="; break;
+                default: break;
+            }
+        }
+        if (variable.kind != ExprKind.name || !exactInteger(limit)) return Induction.init;
+        auto counter = reads.get(variable, null);
+        if (counter is null || counter.writes || counter.declarationLoop + 1 != loopDepth ||
+            !exactInteger(counter.initializer)) return Induction.init;
+        auto update = stmt.body[$-1];
+        if (update.op != Op.assign || update.target.name != counter.name || update.target.index !is null ||
+            writesName(stmt.body[0 .. $-1], counter.name)) return Induction.init;
+        auto stepExpression = update.value;
+        auto operation = update.name;
+        if (operation == "=") {
+            if (stepExpression.kind != ExprKind.binary) return Induction.init;
+            operation = stepExpression.text ~ "=";
+            auto base = stepExpression.left;
+            auto step = stepExpression.right;
+            if (operation == "+=" && (base.kind != ExprKind.name || base.text != counter.name)) {
+                base = stepExpression.right;
+                step = stepExpression.left;
+            }
+            if (base.kind != ExprKind.name || base.text != counter.name) return Induction.init;
+            stepExpression = step;
+        }
+        if (operation != "+=" && operation != "-=") return Induction.init;
+        auto constant = known(stepExpression);
+        if (!exactInteger(constant) || constant.value.isZero()) return Induction.init;
+        auto step = operation == "+=" ? constant.value.numerator : -constant.value.numerator;
+        auto first = counter.initializer.value.numerator, stop = limit.value.numerator;
+        BigInt count = BigInt(0);
+        switch (relation) {
+            case "<", "<=":
+                if (relation == "<=") ++stop;
+                if (first < stop) {
+                    if (step < 0) return Induction.init;
+                    count = (stop - first + step - 1) / step;
+                }
+                break;
+            case ">", ">=":
+                if (relation == ">=") --stop;
+                if (first > stop) {
+                    if (step > 0) return Induction.init;
+                    count = (first - stop - step - 1) / -step;
+                }
+                break;
+            case "!=":
+                if ((stop - first) % step != 0) return Induction.init;
+                count = (stop - first) / step;
+                break;
+            case "==":
+                count = BigInt(first == stop ? 1 : 0);
+                break;
+            default: assert(0);
+        }
+        if (count < 0 || count > ulong.max) return Induction.init;
+        auto signed = counter.type == Type.int_;
+        auto width = counter.valueWidth ? counter.valueWidth : 64;
+        if (width > 4096) return Induction.init;
+        auto bound = BigInt(1) << (width - signed);
+        auto minimum = signed ? -bound : BigInt(0);
+        auto finalValue = first + count * step;
+        if (first < minimum || first >= bound || finalValue < minimum || finalValue >= bound)
+            return Induction.init;
+        return Induction(counter, Domain(first, step, [], count.getDigit!ulong(0), true));
+    }
+
     static void validateIterator(Binding binding, BigInt value, Span span) {
         immutable bool signed = binding.type == Type.int_;
         immutable width = binding.valueWidth ? binding.valueWidth : 64;
@@ -1431,6 +1554,7 @@ private class Frontend {
         auto binding = new Binding;
         binding.type = stmt.type;
         binding.name = stmt.name;
+        binding.declarationLoop = loopDepth;
         binding.array = stmt.size !is null && (stmt.type == Type.qubit || stmt.type == Type.bit);
         binding.immutableValue = stmt.constant || stmt.direction == Direction.input;
         if (stmt.size !is null) {
@@ -1464,6 +1588,7 @@ private class Frontend {
             }
             if (stmt.direction == Direction.output) outputRegisters ~= binding;
             checkExpr(stmt.value);
+            if (!stmt.constant && integerType(stmt.type)) binding.initializer = known(stmt.value);
             if (stmt.constant) {
                 if (stmt.value is null) throw new Diagnostic(stmt.span, "const declaration requires an initializer");
                 binding.value = known(stmt.value);
@@ -2213,6 +2338,18 @@ private class Frontend {
                         statics.values[iterator] = new Number(Rational(space.at(i), BigInt(1)));
                         output ~= schedule(stmt.body, statics, arm);
                     }
+                    break;
+                case Op.while_:
+                    auto proof = stmt in inductions;
+                    if (proof is null || proof.iterations.length > 64) throw new AnalysisUnavailable();
+                    auto counter = proof.counter;
+                    auto iterations = proof.iterations;
+                    foreach (i; 0 .. iterations.length) {
+                        statics.values[counter] = new Number(Rational(iterations.at(i), BigInt(1)));
+                        output ~= schedule(stmt.body[0 .. $-1], statics, arm);
+                    }
+                    statics.values[counter] = new Number(Rational(iterations.first + iterations.length * iterations.step,
+                                                                BigInt(1)));
                     break;
                 default: throw new AnalysisUnavailable();
             }

@@ -301,6 +301,26 @@ for int k in [1:3] { if (k == 2) continue; t q; if (k == 3) break; s q; }"""
         for name, expected in [('t-count', 2), ('measurements', 2), ('resets', 1)]:
             self.assertEqual(report['expected-counts'][name], {'numerator': expected, 'denominator': 1})
 
+    def test_counted_while_specializes_addresses_and_proves_trip_count(self):
+        source = HEADER + """qubit[3] q; int[8] index = 2;
+while (index >= 0) { x q[index]; index -= 1; }"""
+        out = json.loads(cli(source, '--clifford-t', '--dump', '--run', '--cost', '--json').stdout)
+        self.assertIn('while (index >= 0)', out['qasm3'])
+        self.assertNotIn('x q[index]', out['qasm3'])
+        self.assertEqual([entry['basis'] for entry in out['run']['statevector']], ['111'])
+        self.assertEqual(out['gate-count'], {'lower': 12, 'upper': 12})
+        self.assertEqual(out['depth'], 4)
+
+    def test_induction_proof_rejects_wraparound_and_shadowed_updates(self):
+        for code in (
+            'uint[2] i = 3; while (i <= 3) { t q; i += 1; }',
+            'int i = 0; while (i < 2) { int i = 7; t q; i += 1; }',
+            'int i = 1; while (i != 0) { t q; i -= 2; }',
+        ):
+            with self.subTest(code=code):
+                out = json.loads(cli(HEADER + 'qubit q; ' + code, '--json').stdout)
+                self.assertIsNone(out['t-count']['upper'])
+
     def test_switch_costs_and_qasm2_preserve_measurement_cases(self):
         code = """OPENQASM 3.1; include "stdgates.inc";
 qubit[2] q; bit b; const int one = 1;
