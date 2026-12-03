@@ -14,7 +14,13 @@ private bool scalarIndex(Expr index) {
     return index !is null && ![ExprKind.range, ExprKind.set, ExprKind.subscripts].canFind(index.kind);
 }
 
-private bool needsExpansion(Statement[] statements, bool legacyU) {
+private bool needsExpansion(Statement[] statements, bool legacyU, bool[string] externResults) {
+    bool callsExtern(Expr expression) {
+        if (expression is null) return false;
+        if (expression.kind == ExprKind.call && expression.text in externResults) return true;
+        if (callsExtern(expression.left) || callsExtern(expression.right)) return true;
+        return expression.arguments.canFind!(argument => callsExtern(argument));
+    }
     foreach (stmt; statements) {
         if (stmt.op == Op.alias_ && stmt.wires.length == 1) {
             auto index = stmt.wires[0].index;
@@ -25,15 +31,21 @@ private bool needsExpansion(Statement[] statements, bool legacyU) {
         if (stmt.op == Op.subroutine || stmt.op == Op.gateDef || stmt.modifiers.length ||
             stmt.modifier.length && stmt.wires.length > 2 ||
             (legacyU && stmt.op == Op.gate && stmt.name == "U") ||
-            needsExpansion(stmt.body, legacyU) || needsExpansion(stmt.alternative, legacyU)) return true;
-        foreach (arm; stmt.cases) if (needsExpansion(arm.body, legacyU)) return true;
+            (externResults.length && stmt.op == Op.gate && stmt.arguments.canFind!(arg => callsExtern(arg))) ||
+            needsExpansion(stmt.body, legacyU, externResults) || needsExpansion(stmt.alternative, legacyU, externResults))
+            return true;
+        foreach (arm; stmt.cases) if (needsExpansion(arm.body, legacyU, externResults)) return true;
     }
     return false;
 }
 
-Program expandDefinitions(Program program, size_t limit, size_t maxWidth, bool legacyU) {
-    if (program.qasm2 || needsExpansion(program.statements, legacyU))
-        return parse(new Expander(program, limit, maxWidth, legacyU).run());
+Program expandDefinitions(Program program, size_t limit, size_t maxWidth, bool legacyU, bool specialize) {
+    bool[string] externResults;
+    if (specialize)
+        foreach (stmt; program.statements)
+            if (stmt.op == Op.extern_ && stmt.returnsValue) externResults[stmt.name] = true;
+    if (program.qasm2 || needsExpansion(program.statements, legacyU, externResults))
+        return parse(new Expander(program, limit, maxWidth, legacyU, externResults.length != 0).run());
     return program;
 }
 
@@ -116,7 +128,7 @@ private struct ReturnFrame {
 
 private class Expander {
     Program program;
-    bool legacyU;
+    bool legacyU, specializeExternAngles, captureExternValues;
     string prefix = "__qasmviz_";
     size_t nextName, limit, generated;
     size_t spareWidth, usedAncillas, ancillaInsert, remainingRegisters;
@@ -126,10 +138,11 @@ private class Expander {
     string[] callStack;
     typeof(appender!string()) source;
 
-    this(Program program, size_t limit, size_t maxWidth, bool legacyU) {
+    this(Program program, size_t limit, size_t maxWidth, bool legacyU, bool specializeExternAngles) {
         this.program = program;
         this.limit = limit;
         this.legacyU = legacyU || program.qasm2;
+        this.specializeExternAngles = specializeExternAngles;
         while (program.source.canFind(prefix)) prefix ~= "_";
         source = appender!string();
         if (maxWidth && !program.source.canFind('$')) setSpareWidth(maxWidth);
@@ -292,16 +305,22 @@ private class Expander {
                 block(expression.timingBody, names, ReturnFrame.init);
                 return "durationof({\n" ~ source.data ~ "})";
             case ExprKind.call:
-                if (auto definition = visibleDefinition(expression.text, expression.span)) {
-                    if (definition.node.op != Op.extern_) {
-                        if (!runtime) throw new Diagnostic(expression.span, "subroutine call requires a runtime expression");
-                        if (definition.node.op != Op.subroutine || !definition.node.returnsValue)
-                            throw new Diagnostic(expression.span, "expression requires a value-returning subroutine");
-                        return expandSubroutine(expression.span, *definition, expression.arguments, names);
-                    }
+                auto definition = visibleDefinition(expression.text, expression.span);
+                if (definition !is null && definition.node.op != Op.extern_) {
+                    if (!runtime) throw new Diagnostic(expression.span, "subroutine call requires a runtime expression");
+                    if (definition.node.op != Op.subroutine || !definition.node.returnsValue)
+                        throw new Diagnostic(expression.span, "expression requires a value-returning subroutine");
+                    return expandSubroutine(expression.span, *definition, expression.arguments, names);
                 }
                 auto args = expressionList(expression.arguments, names, runtime, snapshot && expression.text != "sizeof");
-                return expression.text ~ "(" ~ args.join(", ") ~ ")";
+                auto call = expression.text ~ "(" ~ args.join(", ") ~ ")";
+                if (runtime && captureExternValues && definition !is null && definition.node.returnsValue) {
+                    auto stored = fresh();
+                    auto type = typeText(definition.node.type, definition.node.size, definition.globals);
+                    line(type ~ " " ~ stored ~ " = " ~ call ~ ";");
+                    return stored;
+                }
+                return call;
         }
     }
 
@@ -839,7 +858,7 @@ private class Expander {
         if (e is null) return false;
         if (e.kind == ExprKind.call)
             if (auto definition = e.text in definitions)
-                if (definition.node.op != Op.extern_) return true;
+                if (definition.node.op != Op.extern_ || captureExternValues && definition.node.returnsValue) return true;
         if (hasCall(e.left) || hasCall(e.right)) return true;
         foreach (argument; e.arguments)
             if (hasCall(argument)) return true;
@@ -1262,7 +1281,13 @@ private class Expander {
         }
         auto operands = stmt.wires[first .. $];
         bool runtime = !callStack.length || definitions[callStack[$-1]].node.op != Op.gateDef;
-        auto parameters = expressionList(exponents ~ stmt.arguments, names, runtime);
+        string[] parameters;
+        {
+            auto prior = captureExternValues;
+            captureExternValues = specializeExternAngles;
+            scope(exit) captureExternValues = prior;
+            parameters = expressionList(exponents ~ stmt.arguments, names, runtime);
+        }
         auto arguments = parameters[exponents.length .. $];
         auto definition = visibleDefinition(stmt.name, stmt.span);
         if (definition !is null && definition.node.op == Op.extern_)

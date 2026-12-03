@@ -1860,6 +1860,9 @@ int qasmviz_host_call_v1(const char *name, const char *args, const char **reply,
     } else if (strcmp(name, "rotation") == 0) {
         ++calls;
         *reply = "\"1000\"";
+    } else if (strcmp(name, "enable") == 0) {
+        ++calls;
+        *reply = "1";
     } else if (strcmp(name, "record") == 0 && strcmp(args, "[1]") == 0) {
         ++calls;
         *reply = "null";
@@ -1891,6 +1894,17 @@ record(mark); attempts = advance();
             invalid = cli(HEADER + 'extern advance -> bool; output bool b; b = advance();',
                           host, '--run', check=False)
             self.assertIn('outside its declared type', invalid.stderr)
+            phase = HEADER + """extern enable -> bit; extern advance -> int;
+output int attempts; qubit q; x q;
+p(int(enable())*pi/4) q;
+attempts = advance();
+"""
+            lowered = json.loads(cli(phase, host, '--clifford-t', '--cost', '--run', '--dump', '--json').stdout)
+            self.assertEqual(lowered['qasm3'].count('enable()'), 1)
+            self.assertEqual(lowered['t-count'], {'lower': 0, 'upper': 1})
+            self.assertEqual(lowered['run']['outputs']['attempts'], 2)
+            state, = lowered['run']['statevector']
+            self.assertAlmostEqual(complex(state['re'], state['im']), (1+1j) / 2**0.5)
 
     @unittest.skipUnless(sys.platform.startswith('linux') and which('cc'), 'requires a C shared library')
     def test_host_array_views_write_back_only_to_the_borrowed_cells(self):
