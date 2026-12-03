@@ -217,7 +217,7 @@ class Statement {
     string name;
     Type type;
     Direction direction;
-    Expr size, value, first, step, last;
+    Expr size, value, first, step, last, collection;
     Expr[] loopValues;
     Expr[] dimensions;
     bool constant, needsBraces;
@@ -556,8 +556,8 @@ private struct Parser {
         } else if (accept("for")) {
             result = new Statement(Op.for_, span);
             auto keyword = identifier();
-            if (!readType(keyword.text, result.type) || (result.type != Type.int_ && result.type != Type.uint_))
-                throw new Diagnostic(keyword.span, "expected an integer loop variable type");
+            if (!readType(keyword.text, result.type) || result.type == Type.qubit || result.type == Type.stretch)
+                throw new Diagnostic(keyword.span, "expected a scalar loop variable type");
             result.size = width();
             result.name = identifier().text;
             require("in");
@@ -571,12 +571,11 @@ private struct Parser {
                 }
                 result.last = value;
                 require("]");
-            } else {
-                require("{");
+            } else if (accept("{")) {
                 do result.loopValues ~= expression();
                 while (accept(","));
                 require("}");
-            }
+            } else result.collection = expression();
             result.body = branch();
             result.span.end = previous.span.end;
             return result;

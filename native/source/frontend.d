@@ -101,12 +101,21 @@ private struct Number {
 
 private struct Domain {
     BigInt first, step;
-    BigInt[] values;
+    Number*[] values;
     ulong length;
     bool known;
+    bool complete = true;
+    size_t[][] dependencies;
 
-    BigInt at(ulong index) const {
-        return values.length ? values[cast(size_t) index] : first + step * index;
+    Number* at(ulong index) {
+        if (values.length) return values[cast(size_t)index];
+        return complete ? new Number(Rational(first + step * index, BigInt(1))) : null;
+    }
+
+    void add(Number* value, size_t[] keys) {
+        values ~= value;
+        dependencies ~= keys;
+        complete &= value !is null;
     }
 }
 
@@ -1605,7 +1614,9 @@ private class Frontend {
         return block(body, counts);
     }
 
-    Domain domain(Statement stmt, Shot shot = null) {
+    Domain domain(Statement stmt, Shot shot = null, size_t materialize = 0) {
+        if (stmt.collection !is null)
+            return collectionDomain(stmt, shot, materialize ? materialize : max(options.maxLoopVariants, 64));
         BigInt get(Expr expr) {
             auto number = known(expr, shot);
             if (number is null || number.inPi || number.fractional || !number.value.isInteger())
@@ -1616,8 +1627,9 @@ private class Frontend {
         Domain result;
         try {
             if (stmt.loopValues.length) {
-                foreach (value; stmt.loopValues) result.values ~= get(value);
-                result.length = result.values.length;
+                foreach (value; stmt.loopValues)
+                    result.add(known(value, shot), shot !is null && shot.exact !is null ? guardBits(value, shot) : null);
+                result.length = stmt.loopValues.length;
             } else {
                 result.first = get(stmt.first);
                 result.step = stmt.step is null ? BigInt(1) : get(stmt.step);
@@ -1632,6 +1644,74 @@ private class Frontend {
             result.known = true;
         } catch (AnalysisUnavailable) {}
         return result;
+    }
+
+    Domain collectionDomain(Statement stmt, Shot shot, size_t limit) {
+        auto input = stmt.collection;
+        auto source = arraySource(input);
+        auto timed = shot !is null && shot.exact !is null;
+        Domain domain;
+        domain.known = true;
+        if (source !is null && source.dimensions.length) {
+            ArraySection area;
+            try { area = arraySection(input.right, source, shot, shot is null); }
+            catch (AnalysisUnavailable) { return Domain.init; }
+            if (area.shape.length != 1) throw new Diagnostic(input.span, "for requires a one-dimensional collection");
+            domain.length = area.cells;
+            auto data = arrayData(source, shot);
+            if (data is null || domain.length > limit) {
+                domain.complete = false;
+                return domain;
+            }
+            if (shot is null && input.right !is null) {
+                try { area = arraySection(input.right, source, null); }
+                catch (AnalysisUnavailable) {
+                    domain.complete = false;
+                    return domain;
+                }
+            }
+            auto keys = timed ? guardBits(input.right, shot) : null;
+            foreach (i; 0 .. area.cells) {
+                auto offset = area.offset(i);
+                domain.add(data.elements[offset], timed && !source.immutableValue ? keys ~ (source.readySlot + offset) : keys);
+            }
+        } else if (source !is null && source.type == Type.bit && (source.array || source.bitView.length)) {
+            IndexSpan range = IndexSpan(0, 1, source.size);
+            size_t[] offsets;
+            try {
+                if (input.right !is null && input.right.kind == ExprKind.range) range = arrayRange(input.right, source.size, shot);
+                else if (input.right !is null && input.right.kind == ExprKind.set)
+                    offsets = selectionOffsets(input.right, source.size, shot);
+                else if (input.right !is null) throw new Diagnostic(input.span, "for needs a bit register or slice");
+            } catch (AnalysisUnavailable) { return Domain.init; }
+            domain.length = offsets.length ? offsets.length : range.length;
+            if (domain.length > limit || shot is null && !source.immutableValue) {
+                domain.complete = false;
+                return domain;
+            }
+            auto keys = timed ? guardBits(input.right, shot) : null;
+            foreach (i; 0 .. cast(size_t)domain.length) {
+                auto offset = offsets.length ? offsets[i] : range.at(i);
+                auto address = bitAddress(source, offset);
+                domain.add(readBits(source, [offset], false, shot),
+                           timed && !address.register_.immutableValue ? keys ~ address.key : keys);
+            }
+        } else {
+            auto value = known(input, shot);
+            if (value is null) return Domain.init;
+            if (!value.bits) throw new Diagnostic(input.span, "for requires a one-dimensional collection");
+            domain.length = value.integerWidth;
+            if (domain.length > limit) {
+                domain.complete = false;
+                return domain;
+            }
+            auto keys = timed ? guardBits(input, shot) : null;
+            foreach (i; 0 .. value.integerWidth) {
+                auto bit = ((value.value.numerator >> i) & 1) == 1;
+                domain.add(new Number(Rational(bit)), keys);
+            }
+        }
+        return domain;
     }
 
     uint loop(Statement stmt, ref Bound[string] counts) {
@@ -1676,6 +1756,7 @@ private class Frontend {
             checkExpr(stmt.first);
             checkExpr(stmt.step);
             checkExpr(stmt.last);
+            checkExpr(stmt.collection);
             foreach (value; stmt.loopValues) checkExpr(value);
             auto iterator = new Binding;
             localNames[stmt.name] = true;
@@ -1688,13 +1769,22 @@ private class Frontend {
                 checkExpr(stmt.size);
                 auto width = integer(stmt.size, "loop index width must be a static integer");
                 if (width <= 0 || width > 4096) throw new Diagnostic(stmt.size.span, "invalid loop index width");
-                iterator.valueWidth = cast(size_t) width;
+                if (stmt.type == Type.bool_ || stmt.type == Type.duration)
+                    throw new Diagnostic(stmt.size.span, "loop variable type does not have a width");
+                if (iterator.type == Type.bit) {
+                    iterator.array = true;
+                    iterator.size = cast(size_t)width;
+                    readySlots += iterator.size - 1;
+                } else iterator.valueWidth = cast(size_t)width;
             }
             if (iterator.domain.known && iterator.domain.length) {
                 immutable auto length = iterator.domain.length;
-                validateIterator(iterator, iterator.domain.at(0), stmt.span);
-                validateIterator(iterator, iterator.domain.at(length - 1), stmt.span);
-                foreach (value; iterator.domain.values) validateIterator(iterator, value, stmt.span);
+                if (iterator.domain.values.length) {
+                    foreach (value; iterator.domain.values) iteratorValue(iterator, value, stmt.span);
+                } else if (iterator.domain.complete) {
+                    iteratorValue(iterator, iterator.domain.at(0), stmt.span);
+                    iteratorValue(iterator, iterator.domain.at(length - 1), stmt.span);
+                }
             }
             // A zero-trip loop still has syntax and lexical scope. A dummy
             // iteration is unnecessary because no gate can execute.
@@ -1821,12 +1911,32 @@ private class Frontend {
         return Induction(counter, Domain(first, step, [], count.getDigit!ulong(0), true));
     }
 
-    static void validateIterator(Binding binding, BigInt value, Span span) {
-        immutable bool signed = binding.type == Type.int_;
-        immutable width = binding.valueWidth ? binding.valueWidth : 64;
-        auto max = BigInt(1) << (width - signed);
-        if (value >= max || value < (signed ? -max : BigInt(0)))
-            throw new Diagnostic(span, "loop value is outside the declared integer width");
+    static Number* iteratorValue(Binding binding, Number* value, Span span) {
+        if (value is null) return null;
+        if (binding.type == Type.duration) {
+            if (value.timing) return value;
+        } else if (binding.type == Type.float_) {
+            if (auto converted = asFloat(value, binding.valueWidth)) return converted;
+        } else if (binding.type == Type.angle) {
+            if (auto converted = asAngle(value, binding.valueWidth)) return converted;
+        } else {
+            try { return stored(binding, value); }
+            catch (AnalysisUnavailable) {}
+        }
+        throw new Diagnostic(span, "loop value is outside the declared type or width");
+    }
+
+    static void setIteration(Shot shot, Binding iterator, Domain domain, ulong index, Span span) {
+        auto value = iteratorValue(iterator, domain.at(index), span);
+        shot.values[iterator] = value;
+        if (iterator.type == Type.bit)
+            shot.knownBits[iterator] = value is null ? BigInt(0) : (BigInt(1) << iterator.size) - 1;
+        if (shot.exact !is null) {
+            auto sources = domain.dependencies.length ? domain.dependencies[cast(size_t)index] : null;
+            auto targets = new size_t[iterator.size];
+            foreach (i, ref target; targets) target = iterator.readySlot + i;
+            shot.clock.copyBits(sources, targets, true);
+        }
     }
 
     static bool mayExit(Statement[] body, bool includeEnd = true) {
@@ -2176,10 +2286,13 @@ private class Frontend {
     }
 
     string specialize(Statement stmt, size_t copies, Binding[] runtime, ref Bound[string] counts) {
+        bool finiteIterator(Binding binding) {
+            return binding.iterator && integerType(binding.type) && binding.domain.known && binding.domain.complete;
+        }
         auto bitCount = 0;
         auto total = BigInt(1);
         foreach (binding; runtime) {
-            if (binding.iterator && binding.domain.known) {
+            if (finiteIterator(binding)) {
                 total *= binding.domain.length;
             } else if (!binding.array && (binding.type == Type.bit || binding.type == Type.bool_) && ++bitCount == 1) {
                 total *= 2;
@@ -2198,7 +2311,7 @@ private class Frontend {
             if (level == runtime.length) return lower(stmt, copies, combined);
             auto binding = runtime[level];
             scope(exit) binding.value = null;
-            if (!binding.iterator) {
+            if (!finiteIterator(binding)) {
                 Bound[string] yes, no;
                 binding.value = new Number(Rational(1));
                 auto on = compile(level + 1, yes);
@@ -2212,10 +2325,11 @@ private class Frontend {
             Variant[] cases;
             bool[BigInt] seen;
             foreach (i; 0 .. binding.domain.length) {
-                auto value = binding.domain.at(i);
+                auto number = iteratorValue(binding, binding.domain.at(i), stmt.span);
+                auto value = number.value.numerator;
                 if (value in seen) continue;
                 seen[value] = true;
-                binding.value = new Number(Rational(value, BigInt(1)));
+                binding.value = number;
                 Bound[string] current;
                 auto text = compile(level + 1, current);
                 combined = cases.length == 0 ? current : join(combined, current);
@@ -2716,13 +2830,13 @@ private class Frontend {
                     }
                     break;
                 case Op.for_:
-                    auto space = domain(stmt, statics);
-                    if (!space.known || space.length > 64 || mayExit(stmt.body, false))
+                    auto space = domain(stmt, statics, 64);
+                    if (!space.known || !space.complete || space.length > 64 || mayExit(stmt.body, false))
                         throw new AnalysisUnavailable();
                     auto iterator = destinations.get(stmt, null);
                     if (iterator is null && space.length) throw new AnalysisUnavailable();
                     foreach (i; 0 .. space.length) {
-                        statics.values[iterator] = new Number(Rational(space.at(i), BigInt(1)));
+                        setIteration(statics, iterator, space, i, stmt.span);
                         output ~= schedule(stmt.body, statics, arm);
                         if (statics.flow == Flow.end_) break;
                     }
@@ -2733,7 +2847,7 @@ private class Frontend {
                     auto counter = proof.counter;
                     auto iterations = proof.iterations;
                     foreach (i; 0 .. iterations.length) {
-                        statics.values[counter] = new Number(Rational(iterations.at(i), BigInt(1)));
+                        setIteration(statics, counter, iterations, i, stmt.span);
                         output ~= schedule(stmt.body[0 .. $-1], statics, arm);
                     }
                     statics.values[counter] = new Number(Rational(iterations.first + iterations.length * iterations.step,
@@ -3037,8 +3151,8 @@ private class Frontend {
             return [initial];
         Domain space;
         if (stmt.op == Op.for_) {
-            space = domain(stmt, initial);
             auto limit = initial.simulation is null ? 64 : 65536;
+            space = domain(stmt, initial, limit);
             if (!space.known || space.length > limit) throw new AnalysisUnavailable();
         }
         Shot[] current = [initial], done;
@@ -3047,9 +3161,7 @@ private class Frontend {
             foreach (shot; current) {
                 if (stmt.op == Op.for_) {
                     auto iterator = destinations[stmt];
-                    auto value = space.at(i);
-                    validateIterator(iterator, value, stmt.span);
-                    shot.values[iterator] = new Number(Rational(value, BigInt(1)));
+                    setIteration(shot, iterator, space, i, stmt.span);
                 } else {
                     auto guard = known(stmt.value, shot);
                     syncGuard(stmt, shot);
@@ -3494,9 +3606,9 @@ private class Frontend {
                                       "For-" ~ id ~ " " ~ stmt.name;
                         diagram.note(caption, affected(stmt));
                         auto binding = destinations.get(stmt, null);
-                        auto iteration = stmt.op == Op.for_ ? domain(stmt, statics) : Domain.init;
-                        if (binding !is null && iteration.known && iteration.length == 1)
-                            statics.values[binding] = new Number(Rational(iteration.at(0), BigInt(1)));
+                        auto iteration = stmt.op == Op.for_ ? domain(stmt, statics, 1) : Domain.init;
+                        if (binding !is null && iteration.known && iteration.complete && iteration.length == 1)
+                            setIteration(statics, binding, iteration, 0, stmt.span);
                         block(stmt.body);
                         diagram.note("End-" ~ id, affected(stmt));
                         break;
@@ -3760,14 +3872,15 @@ private class Frontend {
                     exportBlock(stmt.body, statics, writer, guard);
                     break;
                 case Op.for_:
-                    auto space = domain(stmt, statics);
-                    if (!space.known || space.length > 65_536 || mayExit(stmt.body, false))
+                    auto space = domain(stmt, statics, 65_536);
+                    if (!space.known || !space.complete || space.length > 65_536 || mayExit(stmt.body, false))
                         throw new Qasm2ExportError("a for loop must have a bounded domain and no break or continue");
                     auto iterator = destinations.get(stmt, null);
                     foreach (i; 0 .. space.length) {
                         writer.step();
-                        if (iterator is null) throw new Qasm2ExportError("unresolved for loop iterator");
-                        statics.values[iterator] = new Number(Rational(space.at(i), BigInt(1)));
+                        if (iterator is null || !iterator.iterator)
+                            throw new Qasm2ExportError("OpenQASM 2 needs a read-only for loop iterator");
+                        setIteration(statics, iterator, space, i, stmt.span);
                         exportBlock(stmt.body, statics, writer, guard);
                         if (statics.flow == Flow.end_) break;
                     }

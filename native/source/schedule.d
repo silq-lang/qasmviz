@@ -74,10 +74,10 @@ struct Clock {
         }
     }
 
-    void copyBits(size_t[] source, size_t[] target) {
+    void copyBits(size_t[] source, size_t[] target, bool freshStorage = false) {
         ulong[3] ready;
         foreach (key; source) mergeMax(ready, bits.get(key, ulong[3].init));
-        foreach (key; target) mergeMax(ready, bits.get(key, ulong[3].init));
+        if (!freshStorage) foreach (key; target) mergeMax(ready, bits.get(key, ulong[3].init));
         foreach (key; target) bits[key] = ready;
     }
 

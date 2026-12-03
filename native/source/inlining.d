@@ -425,11 +425,10 @@ private class Expander {
                 case Op.for_:
                     auto iterator = fresh();
                     string domain;
-                    if (stmt.loopValues.length) {
-                        string[] values;
-                        foreach (item; stmt.loopValues) values ~= expr(item, names);
-                        domain = "{" ~ values.join(", ") ~ "}";
-                    } else {
+                    if (stmt.collection !is null) domain = value(stmt.collection, names);
+                    else if (stmt.loopValues.length)
+                        domain = "{" ~ expressionList(stmt.loopValues, names, true).join(", ") ~ "}";
+                    else {
                         auto step = stmt.step is null ? "" : expr(stmt.step, names) ~ ":";
                         domain = "[" ~ expr(stmt.first, names) ~ ":" ~ step ~ expr(stmt.last, names) ~ "]";
                     }

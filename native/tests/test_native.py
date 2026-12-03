@@ -637,6 +637,31 @@ for int i in [0:2] {
         self.assertEqual(result['run']['outputs']['total'], 3)
         self.assertEqual(result['expected-counts']['t-count'], {'numerator': 2, 'denominator': 1})
 
+    def test_for_over_array_sections_and_discrete_scalar_values(self):
+        source = HEADER + """const array[int, 4] turns = {1,0,1,2};
+array[float[32], 3] samples = {0.5, 1.5, 2.0};
+qubit q; x q;
+for int k in turns[2:-1:0] { p(k*pi/4) q; }
+output float[32] total; total = 0.0;
+for float[32] n in samples[0:1] { total += n; }
+for float[32] n in {0.5, -0.25} { total += n; }
+"""
+        result = json.loads(cli(source, '--clifford-t', '--run', '--cost', '--dump', '--json').stdout)
+        self.assertEqual(result['run']['outputs']['total'], 2.25)
+        self.assertAlmostEqual(result['run']['statevector'][0]['im'], 1)
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 2, 'denominator': 1})
+        self.assertEqual(json.loads(cli(result['qasm3'], '--run', '--json').stdout)['outputs']['total'], 2.25)
+
+    def test_for_over_a_bit_alias_preserves_order_and_readout_dependencies(self):
+        source = HEADER + """qubit[3] q; output int total; total=0;
+h q[0]; x q[1]; bit[2] readout = measure q[0:1];
+let reversed = readout[1:-1:0];
+for bit b in reversed { total = total*2 + int(b); if (b) { t q[2]; } b=false; }
+"""
+        result = json.loads(cli(source, '--clifford-t', '--run', '--cost', '--json').stdout)
+        self.assertIn(result['run']['outputs']['total'], (2, 3))
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 3, 'denominator': 2})
+
     def test_local_cliffords_and_swap_cannot_generate_cx(self):
         reply = cli(HEADER + 'qubit q; h q;', '--clifford-t-ext=[h,s,swap]', '--dump', check=False)
         self.assertEqual(reply.returncode, 2)
