@@ -145,7 +145,12 @@ struct Formal {
     string name;
 }
 
-enum Op { include, declare, assign, measure, reset, barrier, gate, if_, block, for_, while_, break_, continue_, gateDef, subroutine, call, return_, alias_ }
+enum Op { include, declare, assign, measure, reset, barrier, gate, if_, block, for_, while_, break_, continue_, gateDef, subroutine, call, return_, alias_, switch_ }
+struct SwitchArm {
+    Expr[] labels;
+    Statement[] body;
+}
+
 class Statement {
     Op op;
     Span span;
@@ -161,6 +166,8 @@ class Statement {
     Formal[] formals;
     bool returnsValue;
     Statement[] body, alternative;
+    SwitchArm[] cases;
+    bool hasDefault;
 
     this(Op op, Span span) {
         this.op = op;
@@ -173,6 +180,7 @@ struct Program {
     Statement[] statements;
     size_t headerEnd;
     bool qasm2;
+    bool minorOne;
 }
 
 Program parse(string source) {
@@ -186,6 +194,7 @@ private struct Parser {
     Lexer lexer;
     Token next, previous;
     uint nesting;
+    bool needsMinorOne;
 
     Token take() {
         previous = next;
@@ -217,13 +226,16 @@ private struct Parser {
         Program result;
         result.source = lexer.source;
         if (accept("OPENQASM")) {
-            if (next.text != "3.0" && next.text != "3" && next.text != "2.0")
-                throw new Diagnostic(next.span, "expected OPENQASM 2.0 or 3.0");
-            result.qasm2 = take().text == "2.0";
+            auto version_ = take();
+            if (version_.text != "3.0" && version_.text != "3.1" && version_.text != "3" && version_.text != "2.0")
+                throw new Diagnostic(version_.span, "expected OPENQASM 2.0, 3.0 or 3.1");
+            result.qasm2 = version_.text == "2.0";
+            result.minorOne = version_.text == "3.1";
             result.headerEnd = require(";").span.end;
         }
         while (next.kind != Kind.eof) result.statements ~= statement();
         if (!result.statements.length) throw new Diagnostic(next.span, "expected an OpenQASM statement");
+        if (!result.headerEnd) result.minorOne = needsMinorOne;
         return result;
     }
 
@@ -366,6 +378,27 @@ private struct Parser {
             result.body = branch();
             if (accept("else")) result.alternative = branch();
             result.span.end = previous.span.end;
+            return result;
+        } else if (accept("switch")) {
+            needsMinorOne = true;
+            result = new Statement(Op.switch_, span);
+            require("(");
+            result.value = expression();
+            require(")");
+            require("{");
+            do {
+                require("case");
+                SwitchArm arm;
+                do arm.labels ~= expression();
+                while (accept(","));
+                arm.body = block();
+                result.cases ~= arm;
+            } while (next.text == "case");
+            if (accept("default")) {
+                result.hasDefault = true;
+                result.alternative = block();
+            }
+            result.span.end = require("}").span.end;
             return result;
         } else if (accept("for")) {
             result = new Statement(Op.for_, span);

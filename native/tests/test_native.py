@@ -151,6 +151,38 @@ for int k in [1:3] { if (k == 2) continue; t q; if (k == 3) break; s q; }"""
         for name, expected in [('t-count', 2), ('measurements', 2), ('resets', 1)]:
             self.assertEqual(report['expected-counts'][name], {'numerator': expected, 'denominator': 1})
 
+    def test_switch_costs_and_qasm2_preserve_measurement_cases(self):
+        code = """OPENQASM 3.1; include "stdgates.inc";
+qubit[2] q; bit b; const int one = 1;
+h q[0]; b = measure q[0]; reset q[0];
+switch (int(b)) {
+    case one, 2 { t q[1]; t q[1]; x q[1]; }
+    case 3 { h q[1]; }
+    default { x q[1]; }
+}"""
+        result = json.loads(cli(code, '--clifford-t', '--dump', '--dump2', '--cost', '--run', '--json').stdout)
+        self.assertIn('OPENQASM 3.1', result['qasm3'])
+        self.assertIn('switch (int(b))', result['qasm3'])
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
+        self.assertIn('if (c == 1) t q[1];', result['qasm2'])
+        self.assertIn('if (c == 0) h q[1];', result['qasm2'])
+        self.assertEqual([entry['basis'] for entry in result['run']['statevector']], ['01'])
+
+    def test_switch_subroutine_returns_and_label_validation(self):
+        source = HEADER + """def select(int i) -> int {
+switch(i) { case 1 { return 7; } default { return 0; } } }
+qubit q; int v = select(1); if (v == 7) { x q; }"""
+        shot = json.loads(cli(source, '--run', '--json').stdout)
+        self.assertEqual([entry['basis'] for entry in shot['statevector']], ['1'])
+        for selector, labels, diagnostic in (
+            ('true', 'case 1 { }', 'selector must be an integer'),
+            ('n', 'case n { }', 'case label must be a constant'),
+            ('n', 'case 1, 2-1 { }', 'duplicate switch'),
+        ):
+            with self.subTest(selector=selector, labels=labels):
+                error = cli(HEADER + f'int n = 1; switch({selector}){{{labels}}}', check=False)
+                self.assertIn(diagnostic, error.stderr)
+
     def test_epsilon_requires_a_clifford_target_and_finite_budget(self):
         source = HEADER + 'qubit q; h q;'
         for args in (['--eps', '0.1'], ['--clifford-t', '--eps=nan'], ['--clifford-t', '--eps=1.1']):

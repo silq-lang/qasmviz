@@ -176,6 +176,7 @@ private class Frontend {
     Wire[][size_t] selections;
     Binding[] bitRegisters;
     size_t[][Statement] effectSets;
+    size_t[BigInt][Statement] switchLabels;
 
 
     this(Program program, Options options) {
@@ -197,7 +198,7 @@ private class Frontend {
         if (result.dynamic && result.width <= 8 && !options.hardware.flag.length) analyzeExpectations();
         if (options.simulate) result.run = simulate();
         auto buffer = appender!string;
-        if (!program.headerEnd) buffer.put("OPENQASM 3.0;\n");
+        if (!program.headerEnd) buffer.put(program.minorOne ? "OPENQASM 3.1;\n" : "OPENQASM 3.0;\n");
         size_t cursor;
         if (addedGates && !stdgates) {
             cursor = program.headerEnd;
@@ -667,6 +668,64 @@ private class Frontend {
             throw new Diagnostic(target.span, "measurement needs a writable bit target of the same width");
     }
 
+    static bool integerType(Type type) { return type == Type.int_ || type == Type.uint_; }
+
+    bool integerExpression(Expr value) {
+        switch (value.kind) {
+            case ExprKind.integer: return true;
+            case ExprKind.name:
+                auto binding = reads.get(value, null);
+                return binding !is null && integerType(binding.type);
+            case ExprKind.cast_: return integerType(value.castType);
+            case ExprKind.unary: return value.text != "!" && integerExpression(value.left);
+            case ExprKind.binary:
+                return ["+", "-", "*", "/", "%", "**", "&", "|", "^", "<<", ">>"].canFind(value.text) &&
+                    integerExpression(value.left) && integerExpression(value.right);
+            case ExprKind.call: return value.text == "popcount";
+            default: return false;
+        }
+    }
+
+    Statement[] selectArm(Statement stmt, BigInt key) {
+        auto arm = switchLabels[stmt].get(key, stmt.cases.length);
+        return arm == stmt.cases.length ? stmt.alternative : stmt.cases[arm].body;
+    }
+
+    void switchBounds(Statement stmt, ref Bound[string] counts) {
+        result.dynamic = true;
+        checkExpr(stmt.value);
+        if (!integerExpression(stmt.value)) throw new Diagnostic(stmt.value.span, "switch selector must be an integer");
+        size_t[BigInt] labels;
+        foreach (i, arm; stmt.cases) {
+            foreach (item; arm.labels) {
+                checkExpr(item);
+                auto label = known(item);
+                if (!integerExpression(item) || label is null || label.inPi || label.fractional || !label.value.isInteger())
+                    throw new Diagnostic(item.span, "case label must be a constant integer");
+                auto key = label.value.numerator;
+                if (key in labels) throw new Diagnostic(item.span, "duplicate switch case value");
+                labels[key] = i;
+            }
+        }
+        switchLabels[stmt] = labels;
+        Bound[string] selected;
+        auto selector = known(stmt.value);
+        auto chosen = selector is null ? stmt.cases.length : labels.get(selector.value.numerator, stmt.cases.length);
+        bool first = stmt.hasDefault;
+        foreach (i, arm; stmt.cases) {
+            Bound[string] current;
+            nested(arm.body, current);
+            if (selector is null) selected = first ? current : join(selected, current);
+            else if (i == chosen) selected = current;
+            first = false;
+        }
+        Bound[string] fallback;
+        nested(stmt.alternative, fallback);
+        if (selector is null) selected = join(selected, fallback);
+        else if (chosen == stmt.cases.length) selected = fallback;
+        append(counts, selected);
+    }
+
     void block(Statement[] statements, ref Bound[string] counts) {
         foreach (stmt; statements) {
             final switch (stmt.op) {
@@ -709,6 +768,7 @@ private class Frontend {
                     auto guard = known(stmt.value);
                     append(counts, guard is null ? join(yes, no) : (guard.value.isZero() ? no : yes));
                     break;
+                case Op.switch_: switchBounds(stmt, counts); break;
                 case Op.block:
                     nested(stmt.body, counts);
                     break;
@@ -823,8 +883,9 @@ private class Frontend {
     static bool mayExit(Statement[] body) {
         foreach (stmt; body) {
             if (stmt.op == Op.break_ || stmt.op == Op.continue_) return true;
-            if ((stmt.op == Op.if_ || stmt.op == Op.block) &&
+            if ((stmt.op == Op.if_ || stmt.op == Op.block || stmt.op == Op.switch_) &&
                 (mayExit(stmt.body) || mayExit(stmt.alternative))) return true;
+            foreach (arm; stmt.cases) if (mayExit(arm.body)) return true;
         }
         return false;
     }
@@ -1196,6 +1257,7 @@ private class Frontend {
             }
             foreach (child; item.body) add(child);
             foreach (child; item.alternative) add(child);
+            foreach (arm; item.cases) foreach (child; arm.body) add(child);
         }
         add(stmt);
         return effectSets[stmt] = set.keys;
@@ -1243,6 +1305,40 @@ private class Frontend {
                     if (target !is null) {
                         auto at = stmt.target.index is null ? 0 : offsetOf(stmt.target, target, statics);
                         foreach (i; 0 .. node.wires.length) node.keys ~= target.readySlot + at + i;
+                    }
+                    break;
+                case Op.switch_:
+                    auto selector = known(stmt.value, statics);
+                    if (selector !is null) {
+                        output ~= schedule(selectArm(stmt, selector.value.numerator), statics, arm);
+                        break;
+                    }
+                    if (arm) throw new AnalysisUnavailable();
+                    auto keys = guardBits(stmt.value, statics);
+                    if (!keys.length) throw new AnalysisUnavailable();
+                    auto wires = affected(stmt);
+                    Binding test;
+                    try { test = switchRegister(stmt, statics); }
+                    catch (Qasm2ExportError) {}
+                    if (test !is null && test.size == 1) {
+                        node = new ScheduleNode(LayerKind.choice);
+                        node.keys = keys;
+                        node.wires = wires;
+                        node.positiveGuard = true;
+                        node.yes = schedule(selectArm(stmt, BigInt(1)), statics, true);
+                        node.no = schedule(selectArm(stmt, BigInt(0)), statics, true);
+                    } else {
+                        if (stmt.cases.length > 128) throw new AnalysisUnavailable();
+                        auto fallback = schedule(stmt.alternative, statics, true);
+                        foreach_reverse (candidate; stmt.cases) {
+                            node = new ScheduleNode(LayerKind.choice);
+                            node.keys = keys;
+                            node.wires = wires;
+                            node.complexGuard = true;
+                            node.yes = schedule(candidate.body, statics, true);
+                            node.no = fallback;
+                            fallback = [node];
+                        }
                     }
                     break;
                 case Op.reset:
@@ -1516,6 +1612,12 @@ private class Frontend {
                         if (shot.exact !is null) shot.clock.sync(affected(stmt), guardBits(stmt.value, shot));
                         if (test is null) throw new AnalysisUnavailable();
                         next ~= execute(test.value.isZero() ? stmt.alternative : stmt.body, [shot]);
+                        continue;
+                    case Op.switch_:
+                        auto selector = known(stmt.value, shot);
+                        if (selector is null) throw new AnalysisUnavailable();
+                        if (shot.exact !is null) shot.clock.sync(affected(stmt), guardBits(stmt.value, shot));
+                        next ~= execute(selectArm(stmt, selector.value.numerator), [shot]);
                         continue;
                     case Op.for_, Op.while_:
                         next ~= executeLoop(stmt, shot);
@@ -1832,6 +1934,21 @@ private class Frontend {
                         }
                         diagram.note("End-" ~ label, affected(stmt));
                         break;
+                    case Op.switch_:
+                        auto wires = affected(stmt);
+                        diagram.note("Switch " ~ text(stmt.value.span), wires);
+                        foreach (arm; stmt.cases) {
+                            string[] values;
+                            foreach (value; arm.labels) values ~= text(value.span);
+                            diagram.note("Case " ~ values.join(", "), wires);
+                            block(arm.body);
+                        }
+                        if (stmt.hasDefault) {
+                            diagram.note("Default", wires);
+                            block(stmt.alternative);
+                        }
+                        diagram.note("End switch", wires);
+                        break;
                     case Op.for_, Op.while_:
                         auto id = format!"%s"(labels++);
                         auto caption = stmt.op == Op.while_ ? "While-" ~ id ~ " " ~ text(stmt.value.span) :
@@ -1961,10 +2078,53 @@ private class Frontend {
     }
 
     bool writesRegister(Statement[] statements, Binding binding) {
-        foreach (stmt; statements)
+        foreach (stmt; statements) {
             if (destinations.get(stmt, null) is binding ||
                 writesRegister(stmt.body, binding) || writesRegister(stmt.alternative, binding)) return true;
+            foreach (arm; stmt.cases) if (writesRegister(arm.body, binding)) return true;
+        }
         return false;
+    }
+
+    Binding switchRegister(Statement stmt, Shot statics) {
+        auto cast_ = stmt.value;
+        if (cast_.kind != ExprKind.cast_ || cast_.castWidth !is null || !integerType(cast_.castType))
+            throw new Qasm2ExportError("a switch must select an integer cast of a bit register");
+        auto zero = new Expr(ExprKind.integer, cast_.span, "0");
+        auto test = new Expr(ExprKind.binary, cast_.span, "==", cast_.left, zero);
+        auto register = qasm2Condition(test, statics).binding;
+        if (register.size >= 64 && cast_.castType == Type.int_)
+            throw new Qasm2ExportError("a switch must preserve the unsigned register values");
+        return register;
+    }
+
+    void exportSwitch(Statement stmt, Shot statics, Qasm2Writer writer, string guard) {
+        auto selector = known(stmt.value, statics);
+        if (selector !is null) {
+            exportBlock(selectArm(stmt, selector.value.numerator), statics, writer, guard);
+            return;
+        }
+        if (guard.length) throw new Qasm2ExportError("nested conditions require conjunctions");
+        auto register = switchRegister(stmt, statics);
+        if (writesRegister(stmt.alternative, register))
+            throw new Qasm2ExportError("a switch arm changes its tested register");
+        foreach (arm; stmt.cases)
+            if (writesRegister(arm.body, register)) throw new Qasm2ExportError("a switch arm changes its tested register");
+        auto extent = BigInt(1) << register.size;
+        if (stmt.alternative.length) {
+            if (extent > 64) throw new Qasm2ExportError("a switch default needs more than 64 register-value guards");
+            foreach (i; 0 .. extent.toLong()) {
+                auto key = BigInt(i);
+                exportBlock(selectArm(stmt, key), statics, writer, writer.condition(register.exportIndex, format!"%s"(key)));
+            }
+        } else {
+            auto keys = switchLabels[stmt].keys;
+            keys.sort();
+            foreach (key; keys) {
+                if (key < 0 || key >= extent) continue;
+                exportBlock(selectArm(stmt, key), statics, writer, writer.condition(register.exportIndex, format!"%s"(key)));
+            }
+        }
     }
 
     void exportBlock(Statement[] statements, Shot statics, Qasm2Writer writer, string guard = "") {
@@ -1972,6 +2132,9 @@ private class Frontend {
             writer.step();
             final switch (stmt.op) {
                 case Op.include, Op.alias_:
+                    break;
+                case Op.switch_:
+                    exportSwitch(stmt, statics, writer, guard);
                     break;
                 case Op.declare:
                     if (stmt.type == Type.qubit || stmt.constant) break;

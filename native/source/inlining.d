@@ -60,7 +60,7 @@ private class Expander {
     }
 
     string run() {
-        source.put("OPENQASM 3.0;\n");
+        source.put(program.minorOne ? "OPENQASM 3.1;\n" : "OPENQASM 3.0;\n");
         block(program.statements, null, ReturnFrame.init, true);
         return source.data;
     }
@@ -230,6 +230,23 @@ private class Expander {
                     }
                     line("}");
                     break;
+                case Op.switch_:
+                    auto selector = value(stmt.value, names);
+                    line("switch (" ~ selector ~ ") {");
+                    foreach (arm; stmt.cases) {
+                        string[] labels;
+                        foreach (label; arm.labels) labels ~= expr(label, names);
+                        line("case " ~ labels.join(", ") ~ " {");
+                        block(arm.body, names, frame);
+                        line("}");
+                    }
+                    if (stmt.hasDefault) {
+                        line("default {");
+                        block(stmt.alternative, names, frame);
+                        line("}");
+                    }
+                    line("}");
+                    break;
                 case Op.block:
                     line("{");
                     block(stmt.body, names, frame);
@@ -287,8 +304,10 @@ private class Expander {
     }
 
     static bool containsReturn(Statement[] statements) {
-        foreach (stmt; statements)
+        foreach (stmt; statements) {
             if (stmt.op == Op.return_ || containsReturn(stmt.body) || containsReturn(stmt.alternative)) return true;
+            foreach (arm; stmt.cases) if (containsReturn(arm.body)) return true;
+        }
         return false;
     }
 
@@ -297,6 +316,11 @@ private class Expander {
             if (stmt.op == Op.return_) return true;
             if (stmt.op == Op.block && alwaysReturns(stmt.body)) return true;
             if (stmt.op == Op.if_ && alwaysReturns(stmt.body) && alwaysReturns(stmt.alternative)) return true;
+            if (stmt.op == Op.switch_ && stmt.hasDefault && alwaysReturns(stmt.alternative)) {
+                bool allArms = true;
+                foreach (arm; stmt.cases) allArms &= alwaysReturns(arm.body);
+                if (allArms) return true;
+            }
             if (stmt.op == Op.break_ || stmt.op == Op.continue_) return false;
         }
         return false;
