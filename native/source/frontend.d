@@ -8,7 +8,7 @@ import classical : bitPattern, digits, integerLiteral, integerPower, popcount, s
 import drawing : Drawing, DrawingUnavailable;
 import exact : ArithmeticLimit, Rational;
 import inlining : expandDefinitions;
-import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, signature;
+import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, canonicalName, signature;
 import syntax;
 import target : NativeTarget, namedTargetGates, targetDefinitions;
 import simulation : Statevector;
@@ -268,7 +268,7 @@ private class Frontend {
         try {
             Wire[] wires;
             foreach (operand; stmt.wires) wires ~= scalarWire(operand, statics);
-            return GateSite(stmt, stmt.name == "CX" ? "cx" : stmt.name, wires, anglesOf(stmt, statics));
+            return GateSite(stmt, canonicalName(stmt.name), wires, anglesOf(stmt, statics));
         } catch (AnalysisUnavailable) {
             return GateSite.init;
         } catch (SynthesisError) {
@@ -1338,10 +1338,10 @@ private class Frontend {
     }
 
     Primitive[] decompose(Statement stmt, Angle[] angles, Wire[] wires, bool logical = false) {
+        auto name = canonicalName(stmt.name);
         if (options.hardware.flag.length && !logical)
-            return options.hardware.lower(stmt.name, stmt.modifier, angles, wires, stmt.span);
+            return options.hardware.lower(name, stmt.modifier, angles, wires, stmt.span);
         auto synthesis = Synthesis([], stmt.span, approximation);
-        auto name = stmt.name == "CX" ? "cx" : stmt.name;
         const fixedClifford = !stmt.modifier.length && cliffordNames.canFind(name);
         if (fixedClifford && options.basis !is null)
             return options.basis.translate(Primitive(name, wires));

@@ -2,6 +2,7 @@ module unitary;
 
 import std.complex : Complex;
 import std.math : SQRT2, cos, sin;
+import gates : canonicalName;
 
 alias Complex64 = Complex!double;
 private enum imaginary = Complex64(0, 1);
@@ -68,6 +69,7 @@ struct Matrix {
 Matrix unitary(string name, const(double)[] args = null) {
     import std.math : PI;
     auto m = Matrix.identity(2);
+    name = canonicalName(name);
     switch (name) {
         case "id": return m;
         case "x": m.data[0 .. 4] = [Complex64(0, 0), Complex64(1, 0), Complex64(1, 0), Complex64(0, 0)]; return m;
@@ -115,6 +117,15 @@ Matrix unitary(string name, const(double)[] args = null) {
         case "cy": return controlled(unitary("y"));
         case "cz": return controlled(unitary("z"));
         case "cp", "cu1": return controlled(unitary("p", args));
+        case "ch": return controlled(unitary("h"));
+        case "crx", "cry", "crz": return controlled(unitary(name[1 .. $], args));
+        case "cu", "cu3":
+            auto base = unitary("u3", args[0 .. 3]);
+            if (name == "cu") {
+                auto phase = cis(args[3]);
+                foreach (ref value; base.data[0 .. 4]) value *= phase;
+            }
+            return controlled(base);
         case "xxphase": return unitary("rxx", [args[0] * PI]);
         case "zzphase": return unitary("rzz", [args[0] * PI]);
         case "zz": return unitary("rzz", [args[0] * 2 * PI]);

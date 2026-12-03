@@ -1,7 +1,7 @@
 module qasm2;
 
 import basis : CliffordBasis, nonstandardCliffords;
-import gates : Primitive, Wire;
+import gates : Primitive, Wire, canonicalName;
 import target : namedTargetGates, targetDefinitions;
 import std.algorithm : canFind;
 import std.array : appender, join;
@@ -63,6 +63,7 @@ final class Qasm2Writer {
     }
 
     void gate(string name, size_t[] wires, double[] angles, string guard = "", string modifier = "") {
+        name = canonicalName(name);
         if (modifier.length) {
             auto open = modifier == "negctrl";
             if (open) gate("x", wires[0 .. 1], [], guard);
@@ -74,7 +75,8 @@ final class Qasm2Writer {
                 case "s": gate("cu1", wires, [PI / 2], guard); break;
                 case "sdg": gate("cu1", wires, [-PI / 2], guard); break;
                 case "h": gate("ch", wires, [], guard); break;
-                case "rz": gate("crz", wires, angles, guard); break;
+                case "rx", "ry", "rz": gate("c" ~ name, wires, angles, guard); break;
+                case "swap": gate("cswap", wires, [], guard); break;
                 case "U", "u3": gate("cu3", wires, angles, guard); break;
                 default: throw new Qasm2ExportError("unsupported controlled gate " ~ name);
             }
@@ -88,6 +90,23 @@ final class Qasm2Writer {
             case "U": name = "u3"; break;
             case "p": name = "u1"; break;
             case "cp": name = "cu1"; break;
+            case "crx":
+                gate("h", wires[1 .. 2], [], guard);
+                gate("crz", wires, angles, guard);
+                gate("h", wires[1 .. 2], [], guard);
+                return;
+            case "cry":
+                gate("cu3", wires, [angles[0], 0, 0], guard);
+                return;
+            case "cu":
+                gate("u1", wires[0 .. 1], angles[3 .. 4], guard);
+                gate("cu3", wires, angles[0 .. 3], guard);
+                return;
+            case "cswap":
+                gate("cx", [wires[2], wires[1]], [], guard);
+                gate("ccx", wires, [], guard);
+                gate("cx", [wires[2], wires[1]], [], guard);
+                return;
             case "swap":
                 gate("cx", wires, [], guard);
                 gate("cx", [wires[1], wires[0]], [], guard);

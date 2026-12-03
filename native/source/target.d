@@ -398,6 +398,18 @@ private struct Rebase {
                 break;
             case "cz": cz(wires[0], wires[1]); break;
             case "cp", "cu1": cphase(args[0], wires[0], wires[1]); break;
+            case "ch": controlledSingle(euler(unitary("h")), wires[0], wires[1]); break;
+            case "crx", "cry", "crz":
+                controlledSingle(euler(unitary(name[1 .. $], args)), wires[0], wires[1]);
+                break;
+            case "cu", "cu3":
+                controlledSingle(Euler(args[0], args[1], args[2], name == "cu" ? args[3] : 0), wires[0], wires[1]);
+                break;
+            case "cswap":
+                cx(wires[2], wires[1]);
+                logical("ccx", "", [], wires);
+                cx(wires[2], wires[1]);
+                break;
             case "swap":
                 cx(wires[0], wires[1]);
                 cx(wires[1], wires[0]);
@@ -441,6 +453,14 @@ private struct Rebase {
                     rzz(args[0], wires[0], wires[1]);
                     single("h", [], wires[0]);
                     single("h", [], wires[1]);
+                }
+                break;
+            case "ryy":
+                if (target.pair == Pair.tk2) emit("tk2", wires, [0, args[0], 0]);
+                else {
+                    foreach (wire; wires) single("sdg", [], wire);
+                    logical("rxx", "", args, wires);
+                    foreach (wire; wires) single("s", [], wire);
                 }
                 break;
             case "ccx":

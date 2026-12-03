@@ -103,6 +103,29 @@ class OracleTests(unittest.TestCase):
         self.assertNotIn('t q[1]', out)
         np.testing.assert_allclose(Operator(parse(out)).data, Operator(parse(source)).data, atol=1e-12, rtol=0)
 
+    def test_standard_controlled_gates_share_the_same_lowering_and_simulation(self):
+        import json
+        from qiskit import qasm2
+        from qiskit.quantum_info import Statevector
+        source = ('OPENQASM 3.0; include "stdgates.inc"; qubit[3] q; '
+                  'h q[1]; phase(pi/4) q[2]; cphase(pi/2) q[0],q[1]; '
+                  'ch q[1],q[2]; crx(-pi/2) q[2],q[0]; cry(pi/2) q[1],q[2]; '
+                  'crz(pi/2) q[1],q[2]; cu(pi/2,pi,pi/2,-pi/4) q[0],q[1]; '
+                  'cswap q[1],q[2],q[0];')
+        reference = parse(source)
+        for flags in ([], ['--clifford-t'], ['--ecr-sx'], ['--tk2']):
+            with self.subTest(flags=flags):
+                answer = subprocess.run([BINARY, *flags, '--dump', '--dump2', '--run', '--json'],
+                                        input=source, text=True, capture_output=True, check=True)
+                outputs = json.loads(answer.stdout)
+                np.testing.assert_allclose(Operator(parse(outputs['qasm3'])).data, Operator(reference).data,
+                                           atol=1e-12, rtol=0)
+                self.assertTrue(Operator(qasm2.loads(outputs['qasm2'], strict=True)).equiv(Operator(reference)))
+                state = np.zeros(8, dtype=complex)
+                for row in outputs['run']['statevector']:
+                    state[int(row['basis'][::-1], 2)] = complex(row['re'], row['im'])
+                np.testing.assert_allclose(state, Statevector.from_instruction(reference).data, atol=1e-12, rtol=0)
+
     def test_strict_qasm2_round_trip_expands_native_definitions_and_keeps_guards(self):
         from qiskit import qasm2
         source = (Path(__file__).resolve().parents[2] / 'tests/circuits/mbu-subroutines.qasm').read_text()

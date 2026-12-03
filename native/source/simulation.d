@@ -1,6 +1,7 @@
 module simulation;
 
 import unitary : Complex64, Matrix, cis, controlled, unitary;
+import gates : canonicalName;
 import std.algorithm : sort;
 import std.json : JSONValue;
 import std.math : sqrt;
@@ -31,6 +32,7 @@ final class Statevector {
     }
 
     void gate(string name, size_t[] wires, double[] args = null, string modifier = "") {
+        name = canonicalName(name);
         size_t controls;
         bool open;
         if (modifier.length) {
@@ -49,14 +51,14 @@ final class Statevector {
             }
             return;
         }
-        if (name == "ccx" || (controls && (name == "cx" || name == "CX"))) {
-            auto controlBits = (1UL << wires[0]) | (1UL << wires[1]);
-            auto required = open ? (1UL << wires[1]) : controlBits;
-            apply(unitary("x"), wires[2 .. 3], controlBits, required);
-            return;
+        if (name == "ccx" || name == "cswap" || name == "cx") {
+            controls += name == "ccx" ? 2 : 1;
+            name = name == "cswap" ? "swap" : "x";
         }
-        ulong mask = controls ? 1UL << wires[0] : 0;
-        apply(unitary(name, args), wires[controls .. $], mask, open ? 0 : mask);
+        ulong mask;
+        foreach (wire; wires[0 .. controls]) mask |= 1UL << wire;
+        auto required = open ? mask & ~(1UL << wires[0]) : mask;
+        apply(unitary(name, args), wires[controls .. $], mask, required);
     }
 
     private void apply(Matrix gate, size_t[] wires, ulong control, ulong required) {

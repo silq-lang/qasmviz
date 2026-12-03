@@ -10,17 +10,30 @@ struct Signature {
     size_t wires, arguments;
 }
 
-bool signature(string name, out Signature result) {
+string canonicalName(string name) {
     switch (name) {
+        case "phase": return "p";
+        case "cphase": return "cp";
+        case "CX": return "cx";
+        default: return name;
+    }
+}
+
+bool signature(string name, out Signature result) {
+    switch (canonicalName(name)) {
         case "gphase": result = Signature(0, 1); return true;
         case "id", "h", "s", "sdg", "t", "tdg", "x", "y", "z", "sx", "sxdg":
             result = Signature(1, 0); return true;
         case "p", "u1", "rx", "ry", "rz": result = Signature(1, 1); return true;
         case "U", "u3": result = Signature(1, 3); return true;
         case "u2": result = Signature(1, 2); return true;
-        case "cx", "CX", "cy", "cz", "swap", "iswap", "ecr", "dcx": result = Signature(2, 0); return true;
-        case "cp", "cu1", "rxx", "rzz": result = Signature(2, 1); return true;
-        case "ccx": result = Signature(3, 0); return true;
+        case "cx", "cy", "cz", "ch", "swap", "iswap", "ecr", "dcx":
+            result = Signature(2, 0); return true;
+        case "cp", "cu1", "crx", "cry", "crz", "rxx", "ryy", "rzz":
+            result = Signature(2, 1); return true;
+        case "cu": result = Signature(2, 4); return true;
+        case "cu3": result = Signature(2, 3); return true;
+        case "ccx", "cswap": result = Signature(3, 0); return true;
         default: return false;
     }
 }
@@ -272,12 +285,20 @@ struct Synthesis {
                     ccx(qs[0], qs[1], qs[2]);
                     ccx(qs[0], qs[2], qs[1]);
                     break;
-                case "rzz", "rxx":
+                case "rzz", "rxx", "ryy":
                     if (name == "rxx") { emit("h", qs[1]); emit("h", qs[2]); }
+                    if (name == "ryy") {
+                        emit("sdg", qs[1]); emit("sdg", qs[2]);
+                        emit("h", qs[1]); emit("h", qs[2]);
+                    }
                     emit("cx", qs[1], qs[2]);
                     controlledRotation("rz", args[0], qs[0], qs[2]);
                     emit("cx", qs[1], qs[2]);
                     if (name == "rxx") { emit("h", qs[1]); emit("h", qs[2]); }
+                    if (name == "ryy") {
+                        emit("h", qs[1]); emit("h", qs[2]);
+                        emit("s", qs[1]); emit("s", qs[2]);
+                    }
                     break;
                 default: throw new SynthesisError(span, format!"controlled %s is not supported"(name));
             }
@@ -317,6 +338,18 @@ struct Synthesis {
                 emit("cx", qs[0], qs[1]); emit("cx", qs[1], qs[0]); emit("cx", qs[0], qs[1]);
                 break;
             case "cp", "cu1": cp(args[0], qs[0], qs[1]); break;
+            case "ch": lower("h", "ctrl", [], qs); break;
+            case "crx", "cry", "crz": controlledRotation(name[1 .. $], args[0], qs[0], qs[1]); break;
+            case "cu", "cu3":
+                if (name == "cu") p(args[3], qs[0]);
+                controlledU(args[0], args[1], args[2], qs[0], qs[1]);
+                break;
+            case "cswap": lower("swap", "ctrl", [], qs); break;
+            case "ryy":
+                emit("sdg", qs[0]); emit("sdg", qs[1]);
+                lower("rxx", "", args, qs);
+                emit("s", qs[0]); emit("s", qs[1]);
+                break;
             case "rzz", "rxx":
                 if (name == "rxx") { emit("h", qs[0]); emit("h", qs[1]); }
                 emit("cx", qs[0], qs[1]);

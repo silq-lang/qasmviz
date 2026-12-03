@@ -2,7 +2,7 @@ module inlining;
 
 import syntax;
 import classical : integerLiteral, integerPower;
-import gates : Signature, signature;
+import gates : Signature, canonicalName, signature;
 import std.algorithm : canFind;
 import std.array : appender, join;
 import std.bigint : BigInt;
@@ -447,6 +447,7 @@ private class Expander {
     }
 
     void builtinGate(string name, string[] args, string[] operands, Control[] controls, bool inverse, Span span) {
+        name = canonicalName(name);
         if (inverse) {
             string negate(string value) { return "-(" ~ value ~ ")"; }
             switch (name) {
@@ -460,10 +461,13 @@ private class Expander {
                     args = ["-pi/2", negate(args[1]), negate(args[0])];
                     name = "U";
                     break;
-                case "U", "u3":
+                case "U", "u3", "cu3":
                     args = [negate(args[0]), negate(args[2]), negate(args[1])];
                     break;
-                case "p", "u1", "rx", "ry", "rz", "cp", "cu1", "rxx", "rzz", "gphase":
+                case "cu":
+                    args = [negate(args[0]), negate(args[2]), negate(args[1]), negate(args[3])];
+                    break;
+                case "p", "u1", "rx", "ry", "rz", "cp", "cu1", "crx", "cry", "crz", "rxx", "ryy", "rzz", "gphase":
                     args = [negate(args[0])]; break;
                 case "dcx": operands = [operands[1], operands[0]]; break;
                 case "iswap":
