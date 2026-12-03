@@ -1,6 +1,7 @@
 module mean_depth;
 
 import exact : Rational;
+import feedback : FeedbackResult;
 import probability : ProofBudget;
 import schedule : Layer, LayerKind, ScheduleNode;
 import std.algorithm : max, min;
@@ -22,7 +23,7 @@ private struct Conditional {
 }
 
 /// A scheduling max is tractable when one input dominates, or their ordering
-/// depends on a single readout.
+/// depends on one readout or a pair with a proven joint distribution.
 /// A conditional adds a weighted bit to the mean only when its arms share
 /// a common scheduling expression. No independence assumptions are used.
 private final class DepthExpressions {
@@ -30,6 +31,7 @@ private final class DepthExpressions {
     private size_t[Increment] increments;
     private size_t[Conditional] conditions;
     private Rational*[size_t] probabilities;
+    private bool[size_t] independent;
     private size_t next = 1;
     Depth zero;
 
@@ -69,27 +71,42 @@ private final class DepthExpressions {
         if (x != y) return false;
         auto gap = a.offset - b.offset;
         auto low = gap, high = gap;
-        size_t difference = size_t.max;
-        bool oneSample = true;
+        size_t[2] changes;
+        size_t differing;
         foreach (i, change; deltas[0 .. terms]) {
             low += min(0, change);
             high += max(0, change);
             if (change) {
-                oneSample &= difference == size_t.max;
-                difference = i;
+                if (differing < changes.length) changes[differing] = i;
+                ++differing;
             }
         }
         if (low >= 0) { result = a; return true; }
         if (high <= 0) { result = b; return true; }
-        if (!oneSample || difference == size_t.max) return false;
-
-        // max(a,b) is a plus a correction that depends only on this sample.
-        auto sample = samples[difference];
-        auto absent = add(a, max(0L, -gap));
-        auto present = add(a, max(0L, -(gap + deltas[difference])));
-        result = choose(sample, probabilities.get(sample, null), absent, present);
-        result.low = max(result.low, max(a.low, b.low));
-        result.high = min(result.high, max(a.high, b.high));
+        if (differing == 1) {
+            // max(a,b) is a plus a correction that depends only on this sample.
+            auto difference = changes[0];
+            auto sample = samples[difference];
+            auto absent = add(a, max(0L, -gap));
+            auto present = add(a, max(0L, -(gap + deltas[difference])));
+            result = choose(sample, probabilities.get(sample, null), absent, present);
+            result.low = max(result.low, max(a.low, b.low));
+            result.high = min(result.high, max(a.high, b.high));
+            return true;
+        }
+        if (differing != 2 || a.mean is null) return false;
+        auto xSample = samples[changes[0]], ySample = samples[changes[1]];
+        if (max(xSample, ySample) !in independent) return false;
+        auto xProbability = probabilities.get(xSample, null), yProbability = probabilities.get(ySample, null);
+        if (xProbability is null || yProbability is null) return false;
+        Rational[2] xWeights = [Rational(1) - *xProbability, *xProbability];
+        Rational[2] yWeights = [Rational(1) - *yProbability, *yProbability];
+        auto mean = *a.mean;
+        foreach (i, xWeight; xWeights) foreach (j, yWeight; yWeights) {
+            auto difference = gap + (i ? deltas[changes[0]] : 0) + (j ? deltas[changes[1]] : 0);
+            if (difference < 0) mean = mean + xWeight * yWeight * Rational(-difference);
+        }
+        result = Depth(max(a.low, b.low), max(a.high, b.high), 0, next++, mean.boxed());
         return true;
     }
 
@@ -114,11 +131,12 @@ private final class DepthExpressions {
         return Depth(lower, upper, 0, next++, null);
     }
 
-    Depth choose(size_t sample, Rational* probability, Depth absent, Depth present) {
+    Depth choose(size_t sample, Rational* probability, Depth absent, Depth present, bool isolated = false) {
         if (probability !is null) {
             if (probability.isZero()) return absent;
             if (*probability == Rational(1)) return present;
             probabilities[sample] = probability;
+            if (isolated) independent[sample] = true;
         }
         auto lo = min(absent.low, present.low), hi = max(absent.high, present.high);
         if (absent.expression == present.expression) {
@@ -147,14 +165,14 @@ private final class DepthExpressions {
     }
 }
 
-Rational* expectedDepth(ScheduleNode[] nodes, Rational*[][ScheduleNode] marginals,
+Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
                         size_t metric, ProofBudget budget) {
     auto expressions = new DepthExpressions();
     struct Readout {
         size_t ordinal;
         Depth ready;
         Rational* probability;
-        bool valid, inverted;
+        bool valid, inverted, independent;
     }
     size_t sequence;
     Readout[size_t] bits;
@@ -192,14 +210,16 @@ Rational* expectedDepth(ScheduleNode[] nodes, Rational*[][ScheduleNode] marginal
     foreach (node; nodes) {
         budget.spend(1);
         if (node.kind == LayerKind.measure) {
-            auto probabilities = marginals.get(node, []);
+            auto probabilities = feedback.marginals.get(node, []);
+            auto independent = feedback.independent.get(node, []);
             foreach (i, wire; node.wires) {
                 Depth[] incoming = [clocks.get(wire, zero)];
                 if (node.keys.length && node.keys[i] in bits) incoming ~= bits[node.keys[i]].ready;
                 auto finish = expressions.add(expressions.latest(incoming), metric == 0 ? 1 : 0);
                 clocks[wire] = finish;
                 if (node.keys.length) bits[node.keys[i]] = Readout(++sequence, finish,
-                    probabilities.length ? probabilities[i] : null, true);
+                    probabilities.length ? probabilities[i] : null, true, false,
+                    independent.length && independent[i]);
             }
         } else if (node.kind == LayerKind.copy) {
             auto value = bits.get(node.sourceBit, Readout(0, zero));
@@ -231,7 +251,8 @@ Rational* expectedDepth(ScheduleNode[] nodes, Rational*[][ScheduleNode] marginal
             if (!arm(yes, positive ? node.yes : node.no) ||
                 !arm(no, positive ? node.no : node.yes)) return null;
             foreach (wire; node.wires)
-                clocks[wire] = expressions.choose(measurement.ordinal, measurement.probability, no[wire], yes[wire]);
+                clocks[wire] = expressions.choose(measurement.ordinal, measurement.probability, no[wire], yes[wire],
+                                                  measurement.independent);
         } else if (!arm(clocks, [node])) return null;
     }
     return expressions.latest(clocks.values).mean;

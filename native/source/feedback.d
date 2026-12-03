@@ -9,6 +9,7 @@ import schedule : LayerKind, ScheduleNode;
 struct FeedbackResult {
     Rational*[string] counts;
     Rational*[][ScheduleNode] marginals;
+    bool[][ScheduleNode] independent;
     bool partial;
 }
 
@@ -124,13 +125,17 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
         budget.spend(1);
         if (node.kind == LayerKind.measure) {
             Rational*[] samples;
+            bool[] isolated;
             foreach (j, _; node.keys) {
                 Rational* p;
                 if (Readout(node, j) in trace.observed)
                     p = facts.probability(node.wires[j]);
                 samples ~= p;
+                isolated ~= p !is null && facts.independentReadout(node.wires[j]);
             }
             result.marginals[node] = samples;
+            result.independent[node] = isolated;
+            foreach (wire; node.wires) facts.loseIsolation(wire);
             facts.boundary();
             add("measurements", new Rational(cast(long) node.wires.length));
         } else if (node.kind == LayerKind.choice) {
@@ -160,6 +165,7 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
                 else if (p is null) add(name, null);
                 else add(name, (*p * Rational(cast(long) u) + (Rational(1) - *p) * Rational(cast(long) v)).boxed());
             }
+            foreach (wire; node.wires) facts.loseIsolation(wire);
             facts.boundary();
         } else quantum([node]);
     }

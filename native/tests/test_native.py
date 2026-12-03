@@ -1135,7 +1135,7 @@ terminal = measure q[3];"""
         self.assertEqual(result['mcm-count'], {'lower': 2, 'upper': 2})
         self.assertEqual(result['mcm-depth'], 2)
 
-    def test_streamed_depth_uses_readout_versions_and_avoids_competing_maxima(self):
+    def test_streamed_depth_uses_readout_versions_and_certified_independence(self):
         header = HEADER + 'qubit[31] q; bit b; '
         repeated = header + (
             'reset q[0]; h q[0]; b=measure q[0]; if(b){t q[1];} ' * 100)
@@ -1144,8 +1144,15 @@ terminal = measure q[3];"""
         parallel = header + """bit c; h q[0]; h q[1]; b=measure q[0]; c=measure q[1];
 if(b){t q[2];} if(c){t q[3];}"""
         result = json.loads(cli(parallel, '--json').stdout)
-        self.assertNotIn('expected-depths', result)
+        self.assertEqual(result['expected-depths']['t-depth'], {'numerator': 3, 'denominator': 4})
+        self.assertEqual(result['expected-depths']['depth'], {'numerator': 11, 'denominator': 4})
         self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
+        common = header + """bit c; h q[0]; b=measure q[0]; %s c=measure q[0];
+if(b){t q[2];} if(c){t q[3];}"""
+        correlated = json.loads(cli(common % '', '--json').stdout)
+        self.assertNotIn('t-depth', correlated.get('expected-depths', {}))
+        refreshed = json.loads(cli(common % 'reset q[0]; h q[0];', '--json').stdout)
+        self.assertEqual(refreshed['expected-depths']['t-depth'], {'numerator': 3, 'denominator': 4})
 
     def test_competing_paths_can_share_a_single_measurement_version(self):
         source = HEADER + """qubit[31] q; bit b; bool opposite;

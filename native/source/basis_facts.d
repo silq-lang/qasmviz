@@ -147,6 +147,7 @@ private struct WireFacts {
     size_t[] witnesses;
     bool functional = true;
     bool fair;
+    bool isolated = true;
 
     ubyte basisValue() const {
         if (!expression.length) return 0;
@@ -180,6 +181,17 @@ final class BasisFacts {
         return null;
     }
 
+    bool independentReadout(size_t wire) {
+        return wires.get(wire, WireFacts.init).isolated;
+    }
+
+    void loseIsolation(size_t wire) {
+        auto entry = wires.get(wire, WireFacts.init);
+        if (!entry.isolated) return;
+        entry.isolated = false;
+        wires[wire] = entry;
+    }
+
     void boundary() {
         ordinal = 0;
         starts = null;
@@ -188,6 +200,7 @@ final class BasisFacts {
     void reset(size_t wire) {
         boundary();
         change(wire, [], true, []);
+        wires[wire].isolated = true;
     }
 
     private uint[] fresh() { return [++nextVariable]; }
@@ -245,6 +258,8 @@ final class BasisFacts {
     void gate(Primitive operation) {
         budget.spend(1);
         if (operation.name == "gphase") return;
+        if (operation.wires.length > 1 || operation.name == "unsupported" || operation.name == "diagonal")
+            foreach (wire; operation.wires) loseIsolation(wire.id);
         auto slot = ordinal % history.length;
         if (ordinal >= history.length && history[slot].gate.name == "h") {
             auto wire = history[slot].gate.wires[0].id;

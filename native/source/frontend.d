@@ -3222,7 +3222,7 @@ private class Frontend {
                 foreach (i, name; depthNames) {
                     auto bound = name in result.depthBounds;
                     if (bound is null || !bound.unknownUpper && bound.lower == bound.upper) continue;
-                    auto depth = expectedDepth(nodes, streamed.marginals, i, budget);
+                    auto depth = expectedDepth(nodes, streamed, i, budget);
                     if (depth !is null) {
                         auto mean = fraction(Quadratic(1) * *depth);
                         if (!mean.isNull) result.expectedDepths[name] = mean;
