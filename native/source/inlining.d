@@ -4,7 +4,7 @@ import syntax;
 import array_views : ArrayAxis, ArraySection, IndexSpan;
 import classical : integerLiteral, integerPower;
 import gates : Signature, canonicalName, signature;
-import unitary : eulerGate, fitsUnitary, poweredMatrixGate;
+import unitary : eulerGate, fitsUnitary, piLiteral, poweredMatrixGate;
 import std.algorithm : canFind, max, min, reverse, sort;
 import std.array : appender, join;
 import std.bigint : BigInt;
@@ -1337,7 +1337,7 @@ private class Expander {
     void poweredGate(string name, string[] args, string[] wires, Control[] controls,
                      GateModifier[] modifiers, string[] exponents, bool inverse, Span span) {
         // Literals preserve the built-in angles even when a source binding shadows pi.
-        enum pi = "3.141592653589793", tau = "6.283185307179586";
+        enum pi = piLiteral, tau = "6.283185307179586";
         if (name == "ecr") {
             // ECR is a conjugated X. Undo the basis change before powering
             // X, then restore it on the two target wires.
@@ -1550,7 +1550,7 @@ private class Expander {
                 case "sx": name = "sxdg"; break;
                 case "sxdg": name = "sx"; break;
                 case "u2":
-                    args = ["-pi/2", negate(args[1]), negate(args[0])];
+                    args = ["-" ~ piLiteral ~ "/2", negate(args[1]), negate(args[0])];
                     name = "u3";
                     break;
                 case "U", "u3", "cu3":
@@ -1652,7 +1652,7 @@ private class Expander {
                     conjunction(controls[0 .. $-1], span,
                                 (control) => writeGate("ccx", [], [control, controls[$-1]] ~ operands));
                 } else {
-                    phaseWhenAll("pi", controls ~ operands, span);
+                    phaseWhenAll(piLiteral, controls ~ operands, span);
                 }
                 if (conjugate) writeGate("h", [], operands);
                 if (name == "y") writeGate("s", [], operands);
@@ -1661,12 +1661,15 @@ private class Expander {
             case "p", "u1": phaseWhenAll(args[0], controls ~ operands, span); return;
             case "cp", "cu1": phaseWhenAll(args[0], controls ~ operands, span); return;
             case "s", "sdg", "t", "tdg":
-                auto angle = name == "s" ? "pi/2" : name == "sdg" ? "-pi/2" : name == "t" ? "pi/4" : "-pi/4";
+                auto scale = name == "s" || name == "sdg" ? "/2" : "/4";
+                auto sign = name == "sdg" || name == "tdg" ? "-" : "";
+                auto angle = sign ~ piLiteral ~ scale;
                 phaseWhenAll(angle, controls ~ operands, span);
                 return;
             case "sx", "sxdg":
                 writeGate("h", [], operands);
-                phaseWhenAll(name == "sx" ? "pi/2" : "-pi/2", controls ~ operands, span);
+                auto sign = name == "sx" ? "" : "-";
+                phaseWhenAll(sign ~ piLiteral ~ "/2", controls ~ operands, span);
                 writeGate("h", [], operands);
                 return;
             case "cx", "cy", "cz", "ch", "crx", "cry", "crz":
@@ -1676,9 +1679,9 @@ private class Expander {
                 positiveControls("x", args, operands[2 .. $], controls ~ operands[0 .. 2], span);
                 return;
             case "h":
-                writeGate("ry", ["-pi/4"], operands);
+                writeGate("ry", ["-" ~ piLiteral ~ "/4"], operands);
                 positiveControls("z", [], operands, controls, span);
-                writeGate("ry", ["pi/4"], operands);
+                writeGate("ry", [piLiteral ~ "/4"], operands);
                 return;
             case "rx", "ry", "rz":
                 if (name == "ry") writeGate("sdg", [], operands);
@@ -1691,7 +1694,7 @@ private class Expander {
             case "U", "u3", "u2":
                 if (name == "U") phaseWhenAll("(" ~ args[0] ~ ")/2", controls, span);
                 phaseWhenAll(args[$-1], controls ~ operands, span);
-                positiveControls("ry", name == "u2" ? ["pi/2"] : args[0 .. 1], operands, controls, span);
+                positiveControls("ry", name == "u2" ? [piLiteral ~ "/2"] : args[0 .. 1], operands, controls, span);
                 phaseWhenAll(args[$-2], controls ~ operands, span);
                 return;
             case "cu", "cu3":
@@ -1726,7 +1729,7 @@ private class Expander {
                 positiveControls("swap", [], operands, controls, span);
                 return;
             case "ecr":
-                phaseWhenAll("-pi/4", controls, span);
+                phaseWhenAll("-" ~ piLiteral ~ "/4", controls, span);
                 positiveControls("s", [], operands[0 .. 1], controls, span);
                 positiveControls("sx", [], operands[1 .. 2], controls, span);
                 positiveControls("cx", [], operands, controls, span);

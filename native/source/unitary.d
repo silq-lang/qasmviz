@@ -5,6 +5,7 @@ import std.math : SQRT2, atan2, cos, hypot, sin;
 import gates : canonicalName;
 
 alias Complex64 = Complex!double;
+enum piLiteral = "3.141592653589793";
 private enum imaginary = Complex64(0, 1);
 
 Complex64 cis(double angle) {

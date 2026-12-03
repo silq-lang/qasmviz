@@ -22,7 +22,7 @@ import probability : AnalysisUnavailable, ExactVector, ProofBudget, Quadratic;
 import routing : FezLayout;
 import static_costs : staticCosts;
 import unitary : Complex64, EigenphaseError, Matrix, cis, controlled, euler, eulerGate, fitsUnitary,
-                 poweredMatrixGate, transformEigenphases, unitary, withPhase;
+                 piLiteral, poweredMatrixGate, transformEigenphases, unitary, withPhase;
 import std.complex : arg;
 import std.algorithm : canFind, max, min, sort;
 import std.array : appender, join, replace;
@@ -1866,10 +1866,14 @@ private class Frontend {
         return a.inPi == b.inPi && a.value == b.value;
     }
 
-    static string gateLiteral(Binding binding, Number* number, BigInt ordered) {
+    string gateLiteral(Binding binding, Number* number, BigInt ordered) {
         if (!floatingGateValue(binding)) return format!"%s"(ordered);
-        if (number.inPi) return number.value.piText();
+        if (number.inPi) return unshadowedPhase(number.value.piText());
         return format!"%.17g"(asDouble(number));
+    }
+
+    string unshadowedPhase(string phase) {
+        return lookup("pi") is null ? phase : phase.replace("pi", piLiteral);
     }
 
     static Number*[] joinValues(Number*[] left, Number*[] right) {
@@ -3754,7 +3758,7 @@ private class Frontend {
                 if (++emitted > 1_000_000)
                     throw new SynthesisError(stmt.span, "compiled output exceeds one million operations");
                 if (primitive.name == "gphase") {
-                    replacement.put(format!"gphase(%s);\n"(primitive.phase));
+                    replacement.put(format!"gphase(%s);\n"(unshadowedPhase(primitive.phase)));
                 } else {
                     string[] names;
                     foreach (wire; primitive.wires) names ~= wire.text;

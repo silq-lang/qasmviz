@@ -549,6 +549,25 @@ if (m) { x q[1-int(m)]; } else { x q[int(m)]; }
         self.assertEqual(report['qasm3'].count('if ('), 1)
         self.assertEqual(report['run']['statevector'][0]['basis'], '1')
 
+    def test_generated_angles_remain_exact_when_a_block_shadows_pi(self):
+        source = HEADER + """qubit[3] q; h q[0];
+{ const int pi = 1;
+  negctrl @ ecr q[0],q[1],q[2];
+  inv @ u2(0,0) q[2];
+  rz(π/2) q[0]; }
+"""
+        reference = source.replace('const int pi = 1;', '')
+        for flags in ([], ['--clifford-t']):
+            with self.subTest(flags=flags):
+                expected = json.loads(cli(reference, *flags, '--run', '--json').stdout)['statevector']
+                report = json.loads(cli(source, *flags, '--dump', '--run', '--json').stdout)
+                replay = json.loads(cli(report['qasm3'], '--run', '--json').stdout)['statevector']
+                for actual in (report['run']['statevector'], replay):
+                    self.assertEqual([entry['basis'] for entry in actual], [entry['basis'] for entry in expected])
+                    for row, target in zip(actual, expected):
+                        self.assertAlmostEqual(row['re'], target['re'])
+                        self.assertAlmostEqual(row['im'], target['im'])
+
     def test_while_and_break_execute_their_guards_on_each_iteration(self):
         source = HEADER + """qubit q; bit m;
 x q; m = measure q;
