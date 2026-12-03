@@ -4,6 +4,7 @@ import approximation : Approximation;
 import basis_facts : diagonal;
 import feedback : FeedbackResult, analyzeFeedback;
 import basis : CliffordBasis, cliffordDefinitions, cliffordNames, nonstandardCliffords;
+import drawing : Drawing, DrawingUnavailable;
 import exact : ArithmeticLimit, Rational;
 import inlining : expandDefinitions;
 import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, signature;
@@ -32,7 +33,7 @@ struct Bound {
 }
 
 struct Result {
-    string qasm, qasm2;
+    string qasm, qasm2, diagram;
     size_t width, clbits;
     bool dynamic;
     JSONValue run;
@@ -134,7 +135,8 @@ private struct Edit {
 }
 
 struct Options {
-    bool cliffordT, simulate, dump2;
+    bool cliffordT, simulate, dump2, show, defaultShow;
+    long folding = -1;
     CliffordBasis basis;
     size_t maxLoopVariants = 256;
     size_t maxInlineStatements = 10_000;
@@ -206,6 +208,10 @@ private class Frontend {
         buffer.put(program.source[cursor .. $]);
         result.qasm = buffer.data;
         if (options.dump2) result.qasm2 = exportQasm2();
+        if (options.show || options.defaultShow) {
+            try { result.diagram = draw(); }
+            catch (DrawingUnavailable exc) { if (options.show) throw exc; }
+        }
         return result;
     }
 
@@ -1594,6 +1600,101 @@ private class Frontend {
         }
         return JSONValue(["clbits": bits.data.length ? JSONValue(bits.data) : JSONValue(null),
                           "statevector": shot.simulation.json()]);
+    }
+
+    string draw() {
+        auto diagram = new Drawing(result.width, options.folding);
+        size_t labels;
+        auto statics = new Shot();
+
+        string text(Span span) {
+            import std.string : strip;
+            return program.source[span.begin .. span.end].replace("\n", " ").strip();
+        }
+
+        void block(Statement[] statements) {
+            foreach (stmt; statements) {
+                switch (stmt.op) {
+                    case Op.if_:
+                        auto label = format!"%s"(labels++);
+                        diagram.note("If-" ~ label ~ " " ~ text(stmt.value.span), affected(stmt));
+                        block(stmt.body);
+                        if (stmt.alternative.length) {
+                            diagram.note("Else-" ~ label, affected(stmt));
+                            block(stmt.alternative);
+                        }
+                        diagram.note("End-" ~ label, affected(stmt));
+                        break;
+                    case Op.for_, Op.while_:
+                        auto id = format!"%s"(labels++);
+                        auto caption = stmt.op == Op.while_ ? "While-" ~ id ~ " " ~ text(stmt.value.span) :
+                                      "For-" ~ id ~ " " ~ stmt.name;
+                        diagram.note(caption, affected(stmt));
+                        auto binding = destinations.get(stmt, null);
+                        auto iteration = stmt.op == Op.for_ ? domain(stmt, statics) : Domain.init;
+                        if (binding !is null && iteration.known && iteration.length == 1)
+                            statics.values[binding] = new Number(Rational(iteration.at(0), BigInt(1)));
+                        block(stmt.body);
+                        diagram.note("End-" ~ id, affected(stmt));
+                        break;
+                    case Op.block:
+                        block(stmt.body);
+                        break;
+                    case Op.declare:
+                        if (!stmt.wires.length) break;
+                        goto case Op.measure;
+                    case Op.measure:
+                        try {
+                            auto target = destinations.get(stmt, null);
+                            auto selection = stmt.target.index is null ? 0 : offsetOf(stmt.target, target, statics);
+                            foreach (i, wire; runtimeWires(stmt.wires[0], statics)) {
+                                auto label = target is null ? "M" : target.size == 1 ? "M→" ~ target.name :
+                                             format!"M→%s[%s]"(target.name, selection + i);
+                                diagram.gate(label, [wire]);
+                            }
+                        } catch (AnalysisUnavailable) {
+                            diagram.note(text(stmt.span), affected(stmt));
+                        }
+                        break;
+                    case Op.gate:
+                        if (!stmt.wires.length) break;
+                        try {
+                            visitGate(stmt, statics, (ids, wireList) {
+                                if (!cliffordT) {
+                                    string[] angles;
+                                    foreach (arg; stmt.arguments) angles ~= text(arg.span);
+                                    auto label = stmt.name ~ (angles.length ? "(" ~ angles.join(", ") ~ ")" : "");
+                                    diagram.gate(label, ids, stmt.modifier);
+                                } else foreach (gate; decompose(stmt, anglesOf(stmt, statics), wireList)) {
+                                    if (gate.name == "gphase") continue;
+                                    size_t[] wires;
+                                    foreach (wire; gate.wires) wires ~= wire.id;
+                                    diagram.gate(gate.name, wires);
+                                }
+                            });
+                        } catch (AnalysisUnavailable) {
+                            diagram.note(text(stmt.span), affected(stmt));
+                        } catch (SynthesisError) {
+                            diagram.note(text(stmt.span), affected(stmt));
+                        }
+                        break;
+                    case Op.reset:
+                        try {
+                            foreach (wire; runtimeWires(stmt.wires[0], statics)) diagram.gate("|0⟩", [wire]);
+                        } catch (AnalysisUnavailable) { diagram.note(text(stmt.span), affected(stmt)); }
+                        break;
+                    case Op.barrier:
+                        diagram.gate("barrier", affected(stmt));
+                        break;
+                    case Op.assign, Op.break_, Op.continue_:
+                        diagram.note(text(stmt.span));
+                        break;
+                    default: break;
+                }
+            }
+        }
+        block(program.statements);
+        return diagram.finish();
     }
 
     string exportQasm2() {

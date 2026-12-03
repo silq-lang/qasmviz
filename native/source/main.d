@@ -4,7 +4,9 @@ import approximation : hasGridSynth;
 import basis : parseBasis;
 import frontend : Bound, Options, Result, analyze;
 import syntax : Diagnostic, parse;
-import std.array : appender;
+import std.algorithm : max, sort;
+import std.array : appender, join;
+import std.process : environment;
 import std.file : readText;
 import std.conv : to;
 import std.string : indexOf;
@@ -41,7 +43,7 @@ int main(string[] args) {
                 switch (flag) {
                     case "--": positional = true; break;
                     case "-h", "--help":
-                        writeln("Usage: qasmviz [--clifford-t] [--dump] [--cost] [--json] [FILE ...]");
+                        writeln("Usage: qasmviz [TARGET] [--show] [--dump] [--dump2] [--cost] [--run] [--json] [FILE ...]");
                         writeln("Read OpenQASM 3 from FILE or stdin and report execution-count bounds.");
                         writeln("--clifford-t lowers supported operations to Clifford+T.");
                         writeln("--eps sets the error budget per approximated Rz rotation (default 1e-10).");
@@ -71,6 +73,15 @@ int main(string[] args) {
                         options.maxLoopVariants = positive();
                         loopLimit = true;
                         break;
+                    case "--show": options.show = true; break;
+                    case "--fold":
+                        if (split >= 0) options.folding = to!long(value());
+                        else if (i + 1 < args.length) {
+                            try { options.folding = to!long(args[i+1]); ++i; }
+                            catch (Exception) { options.folding = 0; }
+                        } else options.folding = 0;
+                        if (options.folding < -1) throw new Exception("--fold must be positive, 0 or -1");
+                        break;
                     case "--dump": dump = true; break;
                     case "--dump2": options.dump2 = true; break;
                     case "--run": options.simulate = true; break;
@@ -85,6 +96,13 @@ int main(string[] args) {
         if (epsilonSet && !options.cliffordT) throw new Exception("--eps requires --clifford-t");
         if (loopLimit && !options.cliffordT) throw new Exception("--max-loop-variants requires --clifford-t");
         if (!paths.length) paths = ["-"];
+        const selectedOutput = options.show || dump || options.dump2 || options.simulate || cost || json;
+        options.defaultShow = !selectedOutput && paths.length == 1;
+        if (options.folding == 0) {
+            try { options.folding = to!long(environment.get("COLUMNS", "80")); }
+            catch (Exception) { options.folding = 80; }
+            if (options.folding <= 0) options.folding = 80;
+        }
         JSONValue[] results;
         foreach (path; paths) {
             filename = path == "-" ? "stdin" : path;
@@ -95,12 +113,14 @@ int main(string[] args) {
                 source = buffer.data;
             } else source = readText(path);
             auto result = analyze(parse(source), options);
-            const withCosts = !noCost && (cost || !dump && !options.dump2 && !options.simulate);
+            const withCosts = !noCost && (cost || !selectedOutput ||
+                (json ? !dump && !options.dump2 && !options.simulate && !options.show : options.show));
             if (json) {
                 auto obj = result.json(withCosts, dump);
+                if (options.show) obj["diagram"] = JSONValue(result.diagram);
                 if (options.dump2) obj["qasm2"] = JSONValue(result.qasm2);
                 if (options.simulate) {
-                    if (withCosts || dump || options.dump2) obj["run"] = result.run;
+                    if (withCosts || dump || options.dump2 || options.show) obj["run"] = result.run;
                     else obj = result.run;
                 }
                 if (paths.length > 1) obj["file"] = JSONValue(filename);
@@ -108,34 +128,13 @@ int main(string[] args) {
                 continue;
             }
             if (paths.length > 1) writeln("### ", filename);
+            if (result.diagram.length) write(result.diagram);
             if (dump) {
                 write(result.qasm);
                 if (!result.qasm.length || result.qasm[$-1] != '\n') writeln();
             }
             if (options.dump2) write(result.qasm2);
-            if (withCosts) {
-                writeln("width: ", result.width);
-                foreach (metric; Result.metrics) {
-                    auto bound = result.counts.get(metric, Bound.init);
-                    write(metric, ": ", bound.lower);
-                    if (bound.unknownUpper) write("..unknown");
-                    else if (bound.lower != bound.upper) write("..", bound.upper);
-                    auto mean = metric in result.expectations;
-                    if (mean !is null && !mean.isNull && (bound.unknownUpper || bound.lower != bound.upper))
-                        write(" (expected ", mixed(*mean), ", initially zero)");
-                    writeln();
-                }
-                foreach (metric; ["depth", "t-depth", "2q-depth"]) {
-                    auto bound = metric in result.depthBounds;
-                    if (bound is null) continue;
-                    write(metric, ": ", bound.lower);
-                    if (bound.unknownUpper) write("..unknown");
-                    else if (bound.lower != bound.upper) write("..", bound.upper);
-                    if (auto mean = metric in result.expectedDepths)
-                        write(" (expected ", mixed(*mean), ", initially zero)");
-                    writeln();
-                }
-            }
+            if (withCosts) printCosts(result);
             if (options.simulate) {
                 if (result.run["clbits"].type == JSONType.string)
                     writeln("classical bits: ", result.run["clbits"].str);
@@ -150,6 +149,45 @@ int main(string[] args) {
         stderr.writeln(filename, ":", exc.msg);
         return 2;
     }
+}
+
+private string interval(Bound bounds) {
+    if (bounds.unknownUpper) return format!"≥ %s"(bounds.lower);
+    if (bounds.lower == bounds.upper) return format!"%s"(bounds.lower);
+    return format!"%s..%s"(bounds.lower, bounds.upper);
+}
+
+private void printCosts(ref Result result) {
+    import std.math : abs;
+    struct Row { string name, value; }
+    Row[] rows = [Row("width", format!"%s"(result.width)), Row("clbits", format!"%s"(result.clbits))];
+    bool shown;
+    Row metric(string name, Bound bounds, JSONValue* mean) {
+        if (mean is null || mean.isNull || !bounds.unknownUpper && bounds.lower == bounds.upper)
+            return Row(name, interval(bounds));
+        shown = true;
+        return Row("E[" ~ name ~ "]", mixed(*mean) ~ "  [" ~ interval(bounds) ~ "]");
+    }
+    foreach (name; Result.metrics) rows ~= metric(name, result.counts.get(name, Bound.init), name in result.expectations);
+    foreach (name; ["depth", "t-depth", "2q-depth"])
+        if (auto depth = name in result.depthBounds) rows ~= metric(name, *depth, name in result.expectedDepths);
+    string[] names;
+    foreach (name; result.counts.keys)
+        if (name.length > 5 && name[0 .. 5] == "gate:") names ~= name[5 .. $];
+    names.sort();
+    string[] gates;
+    foreach (name; names) {
+        auto bounds = result.counts["gate:" ~ name];
+        JSONValue* mean;
+        if (auto values = "gate-counts" in result.expectations) mean = name in *values;
+        auto item = metric(name, bounds, mean);
+        gates ~= item.name ~ "=" ~ item.value;
+    }
+    if (gates.length) rows ~= Row("gate-counts", gates.join(", "));
+    size_t left;
+    foreach (row; rows) left = max(left, row.name.length);
+    foreach (row; rows) writeln(format!"%*s: %s"(cast(int) left, row.name, row.value));
+    if (shown) writeln("Expectations start with all qubits in |0⟩.");
 }
 
 private string mixed(JSONValue mean) {

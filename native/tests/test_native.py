@@ -30,7 +30,9 @@ class NativeTests(unittest.TestCase):
         costs = json.loads(cli(source, '--json').stdout)
         self.assertEqual(costs['expected-counts']['gate-count'], {'numerator': 5, 'denominator': 2})
         self.assertEqual(costs['expected-depths']['depth'], {'numerator': 11, 'denominator': 2})
-        self.assertIn('expected 5 + 1/2, initially zero', cli(source, '--cost').stdout)
+        text = cli(source, '--cost').stdout
+        self.assertIn('E[depth]: 5 + 1/2', text)
+        self.assertIn('Expectations start with all qubits in |0⟩.', text)
 
     def test_irrational_probabilities_keep_fixed_metrics_and_bounds(self):
         source = HEADER + 'qubit q; bit b; h q; t q; h q; b=measure q; if(b) t q;'
@@ -277,6 +279,25 @@ if(b){t q[2];} if(c){t q[3];}"""
         result = json.loads(cli(parallel, '--json').stdout)
         self.assertNotIn('expected-depths', result)
         self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
+
+    def test_draw_and_fold_show_the_selected_circuit(self):
+        source = HEADER + 'qubit[2] q; bit m; x q[0]; m=measure q[0]; if(m){cx q[0],q[1]; x q[1];}'
+        output = cli(source).stdout
+        self.assertIn('If-0', output)
+        self.assertIn('M→m', output)
+        self.assertIn('depth:', output)
+        result = json.loads(cli(source, '--clifford-t', '--show', '--fold=24',
+                                '--dump', '--dump2', '--run', '--cost', '--json').stdout)
+        self.assertGreater(result['diagram'].count('q_0:'), 1)
+        self.assertIn('OPENQASM 3.0', result['qasm3'])
+        self.assertIn('OPENQASM 2.0', result['qasm2'])
+        self.assertEqual(result['run']['clbits'], '1')
+        self.assertEqual(result['width'], 2)
+
+    def test_show_without_cost_can_be_selected_separately(self):
+        source = HEADER + 'qubit q; h q;'
+        self.assertEqual(set(json.loads(cli(source, '--show', '--json').stdout)), {'diagram'})
+        self.assertNotIn('gate-count:', cli(source, '--show', '--no-cost').stdout)
 
     def test_unsupported_synthesis_and_malformed_inputs_have_locations(self):
         for body, message in [
