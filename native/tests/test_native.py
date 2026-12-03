@@ -568,6 +568,27 @@ if (m) { x q[1-int(m)]; } else { x q[int(m)]; }
                         self.assertAlmostEqual(row['re'], target['re'])
                         self.assertAlmostEqual(row['im'], target['im'])
 
+    def test_optimizer_matches_reversed_operands_of_symmetric_gates(self):
+        source = HEADER + """qubit[2] q;
+h q[0];
+cp(pi/2) q[0],q[1]; cp(-pi/2) q[1],q[0];
+cz q[0],q[1]; cz q[1],q[0];
+ryy(pi/2) q[0],q[1]; ryy(-pi/2) q[1],q[0];
+"""
+        result = json.loads(cli(source, '--clifford-t', '--opt=3', '--cost', '--dump', '--json').stdout)
+        self.assertEqual(result['gate-count'], {'lower': 1, 'upper': 1})
+        self.assertIn('h q[0]', result['qasm3'])
+
+    def test_optimizer_keeps_the_phase_of_fused_rotations_in_a_shadowing_scope(self):
+        source = HEADER + """qubit q; x q;
+{ const int pi = 1; p(π/4) q; p(π/4) q; }
+"""
+        result = json.loads(cli(source, '--clifford-t', '--opt=3', '--cost', '--run', '--json').stdout)
+        self.assertEqual(result['t-count'], {'lower': 0, 'upper': 0})
+        state, = result['run']['statevector']
+        self.assertAlmostEqual(state['re'], 0)
+        self.assertAlmostEqual(state['im'], 1)
+
     def test_while_and_break_execute_their_guards_on_each_iteration(self):
         source = HEADER + """qubit q; bit m;
 x q; m = measure q;

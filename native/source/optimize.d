@@ -3,8 +3,9 @@ module optimize;
 import exact : Rational;
 import gates : Angle, Wire;
 import syntax : Program, Span, Statement;
+import unitary : piLiteral;
 import std.algorithm : canFind, sort;
-import std.array : appender, join;
+import std.array : appender, join, replace;
 import std.format : format;
 
 struct Edit {
@@ -33,6 +34,9 @@ struct GateSite {
 
     bool sameOperands(GateSite other) const {
         if (wires.length != other.wires.length) return false;
+        if (wires.length == 2 && name == other.name &&
+            ["cz", "cp", "swap", "rxx", "ryy", "rzz"].canFind(name) &&
+            wires[0].id == other.wires[1].id && wires[1].id == other.wires[0].id) return true;
         foreach (i, wire; wires) if (wire.id != other.wires[i].id) return false;
         return true;
     }
@@ -47,7 +51,7 @@ struct GateSite {
     string source(string original) {
         string[] actual;
         foreach (wire; statement.wires) actual ~= original[wire.span.begin .. wire.span.end];
-        auto parameter = arguments.length ? "(" ~ arguments[0].turnsOfPi.piText() ~ ")" : "";
+        auto parameter = arguments.length ? "(" ~ arguments[0].turnsOfPi.piText().replace("pi", piLiteral) ~ ")" : "";
         return name ~ parameter ~ " " ~ actual.join(", ") ~ ";";
     }
 }
@@ -90,7 +94,7 @@ private bool merge(ref GateSite left, GateSite right, out bool identity) {
     }
     auto before = left;
     if (!(asPhase(before) && asPhase(right)) &&
-        (before.name != right.name || !["rx", "ry", "rz", "p", "cp", "rzz", "rxx"].canFind(before.name)))
+        (before.name != right.name || !["rx", "ry", "rz", "p", "cp", "rzz", "rxx", "ryy"].canFind(before.name)))
         return false;
     if (before.arguments.length != 1 || right.arguments.length != 1) return false;
     auto a = before.arguments[0], b = right.arguments[0];
