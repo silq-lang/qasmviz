@@ -5,7 +5,7 @@ import basis_facts : diagonal;
 import feedback : FeedbackResult;
 import probability : ProofBudget;
 import schedule : Layer, LayerKind, ScheduleNode;
-import std.algorithm : max, min;
+import std.algorithm : max, min, sort;
 
 private struct Depth {
     long low, high, offset;
@@ -23,8 +23,13 @@ private struct Conditional {
     long leftOffset, rightOffset;
 }
 
+private struct Outcomes {
+    long absent, present;
+    Rational* probability;
+}
+
 /// A scheduling max is tractable when one input dominates, or their ordering
-/// depends on one readout or a pair with a proven joint distribution.
+/// depends on a small set of readouts with a proven joint distribution.
 /// A conditional adds a weighted bit to the mean only when its arms share
 /// a common scheduling expression. No independence assumptions are used.
 private final class DepthExpressions {
@@ -111,6 +116,79 @@ private final class DepthExpressions {
         return true;
     }
 
+    private Rational* parallelMean(Depth[] candidates, long lower) {
+        // Group paths that share a prefix and depend on at most one extra
+        // readout. A path attaining the largest lower bound dominates any
+        // path whose upper bound is no greater.
+        size_t anchor;
+        Depth probe;
+        foreach (i, path; candidates) {
+            if (path.low == lower) anchor = i;
+            if (path.high > lower && path.expression >= probe.expression) probe = path;
+        }
+        auto last = probe.expression in byID;
+        if (last is null || probe.mean is null) return null;
+        auto prefix = last.parent;
+        auto probability = probabilities.get(last.sample, null);
+        if (probability is null) return null;
+        auto base = *probe.mean - Rational(probe.offset) - *probability * Rational(last.weight);
+
+        enum maxSamples = 16;
+        Outcomes[size_t] groups;
+        long floor = long.min;
+        foreach (i, path; candidates) {
+            if (i != anchor && path.high <= lower) continue;
+            if (path.expression == prefix) {
+                floor = max(floor, path.offset);
+                continue;
+            }
+            auto delta = path.expression in byID;
+            if (delta is null || delta.parent != prefix) return null;
+            if (auto previous = delta.sample in groups) {
+                previous.absent = max(previous.absent, path.offset);
+                previous.present = max(previous.present, path.offset + delta.weight);
+            } else {
+                if (groups.length == maxSamples) return null;
+                auto p = probabilities.get(delta.sample, null);
+                if (p is null) return null;
+                groups[delta.sample] = Outcomes(path.offset, path.offset + delta.weight, p);
+            }
+        }
+
+        foreach (outcome; groups) floor = max(floor, min(outcome.absent, outcome.present));
+        long[] levels;
+        size_t first = size_t.max;
+        foreach (sample, outcome; groups) {
+            if (max(outcome.absent, outcome.present) <= floor) continue;
+            first = min(first, sample);
+            if (outcome.absent > floor) levels ~= outcome.absent;
+            if (outcome.present > floor) levels ~= outcome.present;
+        }
+        foreach (sample, outcome; groups)
+            if (sample != first && max(outcome.absent, outcome.present) > floor && sample !in independent)
+                return null;
+
+        // Integrate the survival probability across the distinct finish
+        // times. Certified independent groups contribute a product of CDFs.
+        auto mean = base + Rational(floor);
+        foreach (level; levels.sort()) {
+            if (level == floor) continue;
+            auto cumulative = Rational(1);
+            foreach (outcome; groups) {
+                auto absent = outcome.absent <= floor, present = outcome.present <= floor;
+                if (absent && present) continue;
+                if (!absent && !present) {
+                    cumulative = Rational(0);
+                    break;
+                }
+                cumulative = cumulative * (present ? *outcome.probability : Rational(1) - *outcome.probability);
+            }
+            mean = mean + (Rational(1) - cumulative) * Rational(level - floor);
+            floor = level;
+        }
+        return mean.boxed();
+    }
+
     Depth latest(Depth[] candidates) {
         if (!candidates.length) return zero;
         auto highest = candidates[0];
@@ -128,8 +206,9 @@ private final class DepthExpressions {
             }
         }
         if (proof) return highest;
-        // This maximum is a new, unresolved joint expression.
-        return Depth(lower, upper, 0, next++, null);
+        // A mean alone does not identify the joint expression.
+        auto mean = candidates.length < 3 ? null : parallelMean(candidates, lower);
+        return Depth(lower, upper, 0, next++, mean);
     }
 
     Depth choose(size_t sample, Rational* probability, Depth absent, Depth present, bool isolated = false) {

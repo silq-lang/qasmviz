@@ -1329,6 +1329,22 @@ if (opposite) { t q[2]; }
         self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 3, 'denominator': 2})
         self.assertEqual(report['expected-depths']['depth'], {'numerator': 7, 'denominator': 2})
 
+    def test_parallel_expected_depth_groups_paths_by_certified_readout(self):
+        source = HEADER + """qubit[31] q; bit[4] m;
+h q[0:3]; m = measure q[0:3];
+if (m[0]) { t q[4]; } else { t q[8]; }
+if (m[1]) { t q[5]; t q[5]; }
+if (m[2]) { t q[6]; t q[6]; }
+if (m[3]) { t q[7]; t q[7]; }
+"""
+        result = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 4, 'denominator': 1})
+        self.assertEqual(result['expected-depths']['t-depth'], {'numerator': 15, 'denominator': 8})
+        self.assertEqual(result['expected-depths']['depth'], {'numerator': 31, 'denominator': 8})
+        correlated = source.replace('h q[0:3];', 'h q[0:2]; cx q[2], q[3];')
+        result = json.loads(cli(correlated, '--json').stdout)
+        self.assertNotIn('t-depth', result.get('expected-depths', {}))
+
     def test_draw_and_fold_show_the_selected_circuit(self):
         source = HEADER + 'qubit[2] q; bit m; x q[0]; m=measure q[0]; if(m){cx q[0],q[1]; x q[1];}'
         output = cli(source).stdout
