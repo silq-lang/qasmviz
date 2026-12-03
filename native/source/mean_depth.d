@@ -1,6 +1,7 @@
 module mean_depth;
 
 import exact : Rational;
+import basis_facts : diagonal;
 import feedback : FeedbackResult;
 import probability : ProofBudget;
 import schedule : Layer, LayerKind, ScheduleNode;
@@ -176,6 +177,7 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
     }
     size_t sequence;
     Readout[size_t] bits;
+    Readout[size_t] basisReadouts;
     Depth[size_t] clocks;
     auto zero = expressions.zero;
 
@@ -192,14 +194,25 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
         return true;
     }
 
-    bool arm(ref Depth[size_t] state, ScheduleNode[] block) {
+    bool arm(ref Depth[size_t] state, ScheduleNode[] block, bool unconditional = false) {
         foreach (node; block) {
             budget.spend(1);
             final switch (node.kind) {
-                case LayerKind.gates: if (!update(state, node.layers)) return false; break;
+                case LayerKind.gates:
+                    if (!update(state, node.layers)) return false;
+                    foreach (gate; node.events) {
+                        if (diagonal(gate.name)) continue;
+                        if (unconditional && (gate.name == "x" || gate.name == "y")) {
+                            if (auto previous = gate.wires[0].id in basisReadouts) previous.inverted = !previous.inverted;
+                        } else foreach (wire; gate.wires) basisReadouts.remove(wire.id);
+                    }
+                    break;
                 case LayerKind.fence: if (!update(state, [Layer(node.wires)])) return false; break;
                 case LayerKind.reset:
-                    foreach (wire; node.wires) if (!update(state, [Layer.operation([wire], 0)])) return false;
+                    foreach (wire; node.wires) {
+                        if (!update(state, [Layer.operation([wire], 0)])) return false;
+                        basisReadouts.remove(wire);
+                    }
                     break;
                 case LayerKind.measure, LayerKind.choice, LayerKind.copy: return false;
             }
@@ -217,9 +230,20 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
                 if (node.keys.length && node.keys[i] in bits) incoming ~= bits[node.keys[i]].ready;
                 auto finish = expressions.add(expressions.latest(incoming), metric == 0 ? 1 : 0);
                 clocks[wire] = finish;
-                if (node.keys.length) bits[node.keys[i]] = Readout(++sequence, finish,
-                    probabilities.length ? probabilities[i] : null, true, false,
-                    independent.length && independent[i]);
+                auto probability = probabilities.length ? probabilities[i] : null;
+                Readout sample;
+                if (auto previous = wire in basisReadouts) {
+                    sample = *previous;
+                    sample.ready = finish;
+                    if (sample.probability is null && probability !is null)
+                        sample.probability = sample.inverted ? (Rational(1) - *probability).boxed() : probability;
+                } else {
+                    sample = Readout(++sequence, finish, probability, true, false,
+                                     independent.length && independent[i]);
+                }
+                // A new classical destination still waits for the current physical readout.
+                basisReadouts[wire] = sample;
+                if (node.keys.length) bits[node.keys[i]] = sample;
             }
         } else if (node.kind == LayerKind.copy) {
             auto value = bits.get(node.sourceBit, Readout(0, zero));
@@ -253,7 +277,7 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
             foreach (wire; node.wires)
                 clocks[wire] = expressions.choose(measurement.ordinal, measurement.probability, no[wire], yes[wire],
                                                   measurement.independent);
-        } else if (!arm(clocks, [node])) return null;
+        } else if (!arm(clocks, [node], true)) return null;
     }
     return expressions.latest(clocks.values).mean;
 }

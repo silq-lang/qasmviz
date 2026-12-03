@@ -1156,7 +1156,9 @@ if(b){t q[2];} if(c){t q[3];}"""
         common = header + """bit c; h q[0]; b=measure q[0]; %s c=measure q[0];
 if(b){t q[2];} if(c){t q[3];}"""
         correlated = json.loads(cli(common % '', '--json').stdout)
-        self.assertNotIn('t-depth', correlated.get('expected-depths', {}))
+        self.assertEqual(correlated['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 2})
+        inverted = json.loads(cli(common % 'x q[0];', '--json').stdout)
+        self.assertEqual(inverted['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 1})
         refreshed = json.loads(cli(common % 'reset q[0]; h q[0];', '--json').stdout)
         self.assertEqual(refreshed['expected-depths']['t-depth'], {'numerator': 3, 'denominator': 4})
 
