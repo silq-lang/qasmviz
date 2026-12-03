@@ -528,6 +528,27 @@ for int i in [1:10] { if (i<=2) { p(i*pi/4) q; } }
         self.assertAlmostEqual(state['re'], -2 ** -0.5)
         self.assertAlmostEqual(state['im'], 2 ** -0.5)
 
+    def test_measurement_derived_integer_addresses_use_branch_local_domains(self):
+        for prepare, expected in (('', '10'), ('x q[1];', '11')):
+            with self.subTest(prepare=prepare):
+                source = HEADER + f"""qubit[2] q; {prepare}
+bit m = measure q[1]; int n = 2*int(m);
+if (n==2) {{ x q[n-4]; }} else {{ x q[n]; }}
+"""
+                report = json.loads(cli(source, '--clifford-t', '--dump', '--run', '--json').stdout)
+                state, = report['run']['statevector']
+                self.assertEqual(state['basis'], expected)
+                replay = json.loads(cli(report['qasm3'], '--run', '--json').stdout)
+                self.assertEqual(replay['statevector'][0]['basis'], expected)
+
+    def test_bit_guard_specializes_only_the_reachable_wire(self):
+        source = HEADER + """qubit[1] q; bit m = measure q[0];
+if (m) { x q[1-int(m)]; } else { x q[int(m)]; }
+"""
+        report = json.loads(cli(source, '--clifford-t', '--dump', '--run', '--json').stdout)
+        self.assertEqual(report['qasm3'].count('if ('), 1)
+        self.assertEqual(report['run']['statevector'][0]['basis'], '1')
+
     def test_while_and_break_execute_their_guards_on_each_iteration(self):
         source = HEADER + """qubit q; bit m;
 x q; m = measure q;

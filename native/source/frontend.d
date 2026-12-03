@@ -1897,9 +1897,25 @@ private class Frontend {
             exits = nested(body, counts);
             return null;
         }
-        struct PreviousDomain { Binding iterator; Domain domain; }
+        struct PreviousDomain {
+            Binding binding;
+            Domain domain;
+            Number*[] inferred;
+        }
         PreviousDomain[] narrowed;
-        scope(exit) foreach_reverse (change; narrowed) change.iterator.domain = change.domain;
+        scope(exit) foreach_reverse (change; narrowed) {
+            change.binding.domain = change.domain;
+            change.binding.inferred = change.inferred;
+        }
+
+        void remember(Binding binding) {
+            narrowed ~= PreviousDomain(binding, binding.domain, binding.inferred);
+        }
+
+        bool scalarBitBinding(Binding binding) {
+            return binding !is null && !binding.array && !binding.bitView.length &&
+                   (binding.type == Type.bit || binding.type == Type.bool_);
+        }
 
         void assume(Expr test, bool whenTrue) {
             if (test is null) return;
@@ -1912,18 +1928,42 @@ private class Frontend {
                 assume(test.right, whenTrue);
                 return;
             }
+            if (test.kind == ExprKind.name) {
+                auto bit = reads.get(test, null);
+                if (scalarBitBinding(bit) && !bit.immutableValue && !bit.iterator) {
+                    remember(bit);
+                    bit.inferred = [new Number(Rational(whenTrue))];
+                }
+                return;
+            }
             IntegerComparison relation;
             try { relation = integerComparison(test); }
             catch (Diagnostic) { return; }
             catch (ArithmeticLimit) { return; }
-            auto iterator = relation.variable;
-            if (iterator is null || !iterator.iterator) return;
-            auto original = iterator.domain;
-            if (!original.known || !original.complete || !original.length || original.values.length) return;
-            auto reduced = restrictDomain(original, relation, whenTrue);
-            if (reduced.length != original.length) {
-                narrowed ~= PreviousDomain(iterator, original);
-                iterator.domain = reduced;
+            auto binding = relation.variable;
+            if (binding is null || binding.immutableValue || binding.dimensions.length) return;
+            if (binding.iterator) {
+                auto original = binding.domain;
+                if (!original.known || !original.complete || !original.length || original.values.length) return;
+                auto reduced = restrictDomain(original, relation, whenTrue);
+                if (reduced.length != original.length) {
+                    remember(binding);
+                    binding.domain = reduced;
+                }
+                return;
+            }
+            auto prior = binding.inferred;
+            if (!prior.length && scalarBitBinding(binding))
+                prior = [new Number(Rational(0)), new Number(Rational(1))];
+            Number*[] allowed;
+            foreach (value; prior) {
+                auto condition = binary(test.span, relation.relation, value, relation.limit);
+                if (condition is null) return;
+                if (condition.zero != whenTrue) allowed ~= value;
+            }
+            if (allowed.length && allowed.length < prior.length) {
+                remember(binding);
+                binding.inferred = allowed;
             }
         }
         assume(condition, positive);
@@ -2509,7 +2549,8 @@ private class Frontend {
         }
         if (variable.kind != ExprKind.name || !exactInteger(limit)) return IntegerComparison.init;
         auto counter = reads.get(variable, null);
-        return counter !is null && integerType(counter.type) ?
+        return counter !is null && (integerType(counter.type) ||
+               !counter.array && (counter.type == Type.bit || counter.type == Type.bool_)) ?
             IntegerComparison(counter, limit, relation) : IntegerComparison.init;
     }
 
