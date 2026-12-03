@@ -289,7 +289,7 @@ private class Frontend {
     bool[string] definitionsNeeded;
     CliffordBasis canonical;
     size_t emitted, variants, loopDepth, readySlots, scheduleWork;
-    ProofBudget executionBudget;
+    ProofBudget executionBudget, boxTimingBudget;
     size_t logicalWidth;
     size_t physicalWidth;
     Binding[string] physicalBindings;
@@ -1795,7 +1795,26 @@ private class Frontend {
         }
     }
 
-    TimedBlock timedBlock(Statement[] statements, ProofBudget budget) {
+    void checkBoxDuration(Statement box) {
+        checkTiming(box.size);
+        auto declared = known(box.size);
+        if (declared is null) return;
+        if (boxTimingBudget is null) boxTimingBudget = new ProofBudget(sourceWork(256, 16));
+        try {
+            // Explicit durations constrain the box even when the optimizer can
+            // remove or fuse unqualified gates inside it.
+            auto timing = timedBlock(box.body, boxTimingBudget, false);
+            auto required = duration(timing.duration, timing.unit);
+            harmonizeDurations(required, declared);
+            if ((declared.value.isZero() || required.timing == declared.timing) &&
+                required.value > declared.value)
+                throw new Diagnostic(box.size.span, "box duration is shorter than its required schedule");
+        } catch (AnalysisUnavailable) {
+        } catch (ArithmeticLimit) {
+        }
+    }
+
+    TimedBlock timedBlock(Statement[] statements, ProofBudget budget, bool useCalibrations = true) {
         auto floor = Rational(0), peak = floor;
         TimingUnit unit;
         bool global_ = false;
@@ -1939,7 +1958,7 @@ private class Frontend {
                 bool global;
                 bool[size_t] wires;
                 if (stmt.op == Op.box && stmt.size is null) {
-                    auto inner = timedBlock(stmt.body, budget);
+                    auto inner = timedBlock(stmt.body, budget, useCalibrations);
                     amount = inner.duration;
                     localUnit = inner.unit;
                     global = inner.global;
@@ -1947,6 +1966,7 @@ private class Frontend {
                 } else {
                     if (stmt.op != Op.barrier) {
                         if (stmt.size is null) {
+                            if (!useCalibrations) throw new AnalysisUnavailable();
                             calibratedSchedule(stmt);
                             continue;
                         }
@@ -2439,7 +2459,7 @@ private class Frontend {
                 }
                 break;
             case Op.box:
-                checkTiming(stmt.size);
+                checkBoxDuration(stmt);
                 return nested(stmt.body, counts);
             case Op.gate: gate(stmt, counts); break;
             case Op.if_:

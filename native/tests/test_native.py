@@ -108,6 +108,19 @@ unknown = durationof({ box { delay[4ns] q[0]; h q[0]; } });
         self.assertIsNone(result['outputs']['unknown'])
         self.assertEqual(result['statevector'][0]['basis'], '000')
 
+    def test_fixed_box_rejects_an_explicit_schedule_that_cannot_fit(self):
+        body = 'delay[6ns] q[0]; delay[7ns] q[1]; barrier q; delay[2ns] q[0];'
+        for bound, succeeds in [('9ns', True), ('8ns', False), ('8dt', True), ('0dt', False)]:
+            with self.subTest(bound=bound):
+                result = cli(HEADER + f'qubit[2] q; box[{bound}] {{ {body} }}', '--dump', check=False)
+                self.assertEqual(result.returncode == 0, succeeds)
+                if not succeeds:
+                    self.assertIn('box duration is shorter', result.stderr)
+        nested = cli(HEADER + 'qubit q; box[8ns] { box[9ns] { h q; } }', check=False)
+        self.assertIn('box duration is shorter', nested.stderr)
+        unresolved = cli(HEADER + 'qubit q; stretch wait; box[8ns] { h q; delay[wait] q; }', '--dump')
+        self.assertIn('box[8ns]', unresolved.stdout)
+
     def test_fez_durationof_reads_calibrated_gate_reset_and_measurement_lengths(self):
         if 'FakeFez routing: available' not in cli('', '--help').stdout:
             self.skipTest('FakeFez submodule build is disabled')
