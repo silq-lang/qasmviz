@@ -1,7 +1,8 @@
 module frontend;
 
+import approximation : Approximation;
 import exact : ArithmeticLimit, Rational;
-import gates : Primitive, Signature, Synthesis, SynthesisError, Wire, signature;
+import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, signature;
 import syntax;
 import singlewire : AnalysisUnavailable, State, apply, outcomes;
 import std.algorithm : canFind, max, min, sort;
@@ -88,6 +89,7 @@ private class Binding {
     Domain domain;
     string name;
     Number* value;
+    double numeric;
 }
 
 private class Shot {
@@ -125,6 +127,7 @@ struct Options {
     size_t maxLoopVariants = 256;
     size_t maxWidth;
     uint optimization = 3;
+    double epsilon = 1e-10;
 }
 
 Result analyze(Program program, Options options) {
@@ -135,6 +138,7 @@ Result analyze(Program program, Options options) {
 private class Frontend {
     Program program;
     Options options;
+    Approximation approximation;
     bool stdgates, addedGates;
     size_t emitted, variants, loopDepth, executed;
     bool cliffordT() const { return options.cliffordT; }
@@ -149,6 +153,7 @@ private class Frontend {
     this(Program program, Options options) {
         this.program = program;
         this.options = options;
+        if (options.cliffordT) approximation = new Approximation(options.epsilon);
         scopes.length = 1;
     }
 
@@ -199,7 +204,7 @@ private class Frontend {
             reads[expression] = binding;
             if (binding.type == Type.qubit)
                 throw new Diagnostic(expression.span, "a quantum wire cannot be read as a classical expression");
-            if (runtime !is null && binding.value is null && !canFind(*runtime, binding)) *runtime ~= binding;
+            if (runtime !is null && binding.value is null && !isFinite(binding.numeric) && !canFind(*runtime, binding)) *runtime ~= binding;
         }
         if (expression.kind == ExprKind.cast_ && expression.castType == Type.qubit)
             throw new Diagnostic(expression.span, "invalid classical cast to qubit");
@@ -302,6 +307,40 @@ private class Frontend {
                 return new Number(Rational(test ? 1 : 0));
         }
         assert(0);
+    }
+
+    double numericValue(Expr expression) {
+        if (expression is null) return double.nan;
+        auto proven = known(expression);
+        if (proven !is null) {
+            auto value = cast(real) proven.value.numerator / cast(real) proven.value.denominator;
+            return cast(double)(proven.inPi ? PI * value : value);
+        }
+        switch (expression.kind) {
+            case ExprKind.decimal:
+                return to!double(expression.text.replace("_", ""));
+            case ExprKind.name:
+                auto binding = lookup(expression.text);
+                if (binding !is null) return binding.numeric;
+                if (expression.text == "euler") return 2.718281828459045;
+                return double.nan;
+            case ExprKind.unary:
+                return expression.text == "-" ? -numericValue(expression.left) : double.nan;
+            case ExprKind.cast_:
+                return expression.castType == Type.float_ ? numericValue(expression.left) : double.nan;
+            case ExprKind.binary:
+                auto a = numericValue(expression.left);
+                auto b = numericValue(expression.right);
+                switch (expression.text) {
+                    case "+": return a + b;
+                    case "-": return a - b;
+                    case "*": return a * b;
+                    case "/": return a / b;
+                    default: return double.nan;
+                }
+            default:
+                return double.nan;
+        }
     }
 
     long integer(Expr expression, string message) {
@@ -531,6 +570,10 @@ private class Frontend {
             if (stmt.constant) {
                 if (stmt.value is null) throw new Diagnostic(stmt.span, "const declaration requires an initializer");
                 binding.value = known(stmt.value);
+                if (stmt.type == Type.float_ && (!binding.valueWidth || binding.valueWidth == 32 || binding.valueWidth == 64)) {
+                    auto value = numericValue(stmt.value);
+                    binding.numeric = binding.valueWidth == 32 ? cast(float) value : value;
+                }
                 // A numeric constant that cannot be represented here can still
                 // be carried through the preserved classical source.
                 if (binding.value !is null && (stmt.type == Type.float_ || stmt.type == Type.angle)) {
@@ -727,18 +770,23 @@ private class Frontend {
     string lower(Statement stmt, size_t copies, ref Bound[string] counts, Primitive[]* trace = null) {
         validateBroadcast(stmt, copies);
 
-        Rational[] angles;
+        Angle[] angles;
         foreach (arg; stmt.arguments) {
             auto value = known(arg);
-            if (value is null || (!value.inPi && !value.value.isZero()))
-                throw new SynthesisError(arg.span, "angle requires approximate synthesis or a supported constant expression");
-            angles ~= value.value;
+            if (value !is null && (value.inPi || value.value.isZero())) {
+                angles ~= Angle(value.value);
+            } else {
+                auto radians = numericValue(arg);
+                if (!isFinite(radians))
+                    throw new SynthesisError(arg.span, "expected a finite constant rotation angle");
+                angles ~= Angle(radians);
+            }
         }
         auto replacement = appender!string;
         foreach (i; 0 .. (cliffordT ? copies : 1)) {
             Wire[] wires;
             foreach (operand; stmt.wires) wires ~= wireAt(operand, i);
-            auto synthesis = Synthesis([], stmt.span);
+            auto synthesis = Synthesis([], stmt.span, approximation);
             synthesis.lower(stmt.name, stmt.modifier, angles, wires);
             if (trace !is null && copies == 1 && result.width == 1) *trace = synthesis.operations;
             if (!synthesis.operations.length) return "";

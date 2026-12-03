@@ -1,0 +1,3 @@
+[submodule "native/vendor/rsgridsynth"]
+	path = native/vendor/rsgridsynth
+	url = https://github.com/qiskit-community/rsgridsynth.git

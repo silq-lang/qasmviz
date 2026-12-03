@@ -103,10 +103,28 @@ for int k in [1:3] { if (k == 2) continue; t q; if (k == 3) break; s q; }"""
         for name, expected in [('t-count', 2), ('measurements', 2), ('resets', 1)]:
             self.assertEqual(report['expected-counts'][name], {'numerator': expected, 'denominator': 1})
 
+    def test_epsilon_requires_a_clifford_target_and_finite_budget(self):
+        source = HEADER + 'qubit q; h q;'
+        for args in (['--eps', '0.1'], ['--clifford-t', '--eps=nan'], ['--clifford-t', '--eps=1.1']):
+            reply = cli(source, *args, check=False)
+            self.assertEqual(reply.returncode, 2)
+            self.assertIn('--eps', reply.stderr)
+
+    def test_approximation_is_never_assumed_in_unsynthesized_costs(self):
+        source = HEADER + 'qubit q; rz(0.7853981633974484) q;'
+        out = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(out['t-count'], {'lower': 0, 'upper': None})
+        compiled = cli(source, '--clifford-t', '--dump', check=False)
+        help_text = cli('', '--help').stdout
+        if 'Approximate synthesis: available' in help_text:
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+        else:
+            self.assertEqual(compiled.returncode, 2)
+            self.assertIn('approximate synthesis', compiled.stderr)
+
     def test_unsupported_synthesis_and_malformed_inputs_have_locations(self):
         for body, message in [
-            ('qubit q; rz(pi/7) q;', 'approximate synthesis'),
-            ('qubit q; rz(0.7853981633974484) q;', 'approximate synthesis'),
+            ('qubit q; float a; rz(a) q;', 'finite loop domain or one scalar bit'),
             ('qubit[2] q; cx q[0],q[0];', 'overlapping'),
             ('qubit[2] q; cx q,q[1];', 'overlapping'),
             ('qubit[2] q; x q[2];', 'out of range'),

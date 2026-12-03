@@ -1,5 +1,6 @@
 module main;
 
+import approximation : hasGridSynth;
 import frontend : Bound, Options, Result, analyze;
 import syntax : Diagnostic, parse;
 import std.array : appender;
@@ -8,6 +9,7 @@ import std.conv : to;
 import std.string : indexOf;
 import std.format : format;
 import std.json : JSONValue;
+import std.math : isFinite;
 import std.stdio : stdin, stderr, writeln, write;
 import std.typecons : Yes;
 
@@ -16,7 +18,7 @@ int main(string[] args) {
     try {
         bool dump, json, cost, noCost, positional;
         Options options;
-        bool loopLimit;
+        bool loopLimit, epsilonSet;
         string[] paths;
         for (size_t i = 1; i < args.length; ++i) {
             auto arg = args[i];
@@ -40,7 +42,9 @@ int main(string[] args) {
                     case "-h", "--help":
                         writeln("Usage: qasmviz [--clifford-t] [--dump] [--cost] [--json] [FILE ...]");
                         writeln("Read OpenQASM 3 from FILE or stdin and report execution-count bounds.");
-                        writeln("--clifford-t lowers supported operations to exact Clifford+T.");
+                        writeln("--clifford-t lowers supported operations to Clifford+T.");
+                        writeln("--eps sets the error budget per approximated Rz rotation (default 1e-10).");
+                        writeln("Approximate synthesis: ", hasGridSynth ? "available" : "build with GRIDSYNTH=1");
                         return 0;
                     case "--clifford-t": options.cliffordT = true; break;
                     case "--opt":
@@ -49,6 +53,13 @@ int main(string[] args) {
                         options.optimization = level;
                         break;
                     case "--width": options.maxWidth = positive(); break;
+                    case "--eps":
+                        auto epsilon = to!double(value());
+                        if (!isFinite(epsilon) || epsilon < 0 || epsilon > 1)
+                            throw new Exception("--eps must be finite and between 0 and 1 (0 uses the default)");
+                        if (epsilon != 0) options.epsilon = epsilon;
+                        epsilonSet = true;
+                        break;
                     case "--max-loop-variants":
                         options.maxLoopVariants = positive();
                         loopLimit = true;
@@ -62,6 +73,7 @@ int main(string[] args) {
                 }
             } else paths ~= arg;
         }
+        if (epsilonSet && !options.cliffordT) throw new Exception("--eps requires --clifford-t");
         if (loopLimit && !options.cliffordT) throw new Exception("--max-loop-variants requires --clifford-t");
         if (!paths.length) paths = ["-"];
         JSONValue[] results;

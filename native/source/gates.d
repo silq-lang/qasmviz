@@ -1,8 +1,10 @@
 module gates;
 
+import approximation : Approximation;
 import exact : Rational;
 import syntax : Diagnostic, Span;
 import std.format : format;
+import std.math : PI, remainder;
 
 struct Signature {
     size_t wires, arguments;
@@ -23,6 +25,28 @@ bool signature(string name, out Signature result) {
     }
 }
 
+struct Angle {
+    Rational turnsOfPi;
+    double radians;
+    bool exact;
+
+    this(Rational fraction) {
+        turnsOfPi = fraction;
+        exact = true;
+    }
+
+    this(double radians) {
+        this.radians = radians;
+    }
+
+    Angle negated() const { return exact ? Angle(-turnsOfPi) : Angle(-radians); }
+    Angle half() const { return exact ? Angle(turnsOfPi / Rational(2)) : Angle(radians / 2); }
+
+    double numeric() const {
+        if (!exact) return radians;
+        return cast(double)(PI * (cast(real) turnsOfPi.numerator / cast(real) turnsOfPi.denominator));
+    }
+}
 struct Wire {
     size_t id;
     string text;
@@ -41,25 +65,59 @@ class SynthesisError : Diagnostic {
 struct Synthesis {
     Primitive[] operations;
     Span span;
+    Approximation approximation;
 
     void emit(string name, Wire[] wires ...) {
         operations ~= Primitive(name, wires.dup);
     }
 
-    void phase(Rational amount) {
-        auto reduced = Rational(amount.numerator % (2 * amount.denominator), amount.denominator);
-        if (!reduced.isZero()) operations ~= Primitive("gphase", [], reduced.piText());
+    void phase(Angle amount) {
+        if (amount.exact) {
+            auto fraction = amount.turnsOfPi;
+            auto reduced = Rational(fraction.numerator % (2 * fraction.denominator), fraction.denominator);
+            if (!reduced.isZero()) operations ~= Primitive("gphase", [], reduced.piText());
+        } else {
+            auto radians = remainder(amount.radians, 2 * cast(double) PI);
+            if (radians != 0) operations ~= Primitive("gphase", [], format!"%.17g"(radians));
+        }
     }
 
-    int quarters(Rational angle) {
-        auto scaled = angle * Rational(4);
-        if (!scaled.isInteger())
-            throw new SynthesisError(span, "rotation requires approximate synthesis");
-        return scaled.numerator % 8;
+    int quarters(Angle angle) {
+        if (!angle.exact) return -1;
+        auto scaled = angle.turnsOfPi * Rational(4);
+        if (!scaled.isInteger()) return -1;
+        return (scaled.numerator % 8 + 8) % 8;
     }
 
-    void p(Rational angle, Wire wire) {
-        auto k = (quarters(angle) + 8) % 8;
+    void approximateRz(Angle angle, Wire wire) {
+        if (approximation is null) throw new SynthesisError(span, "rotation requires approximate synthesis");
+        // GridSynth returns a matrix-product word. Emit rightmost gates first.
+        // An SU(2) Rz rotation has period 4π.
+        auto radians = remainder(angle.numeric(), 4 * cast(double) PI);
+        string word;
+        try { word = approximation.rz(radians); }
+        catch (Exception exc) { throw new SynthesisError(span, exc.msg); }
+        int omega;
+        foreach_reverse (letter; word) {
+            switch (letter) {
+                case 'H': emit("h", wire); break;
+                case 'S': emit("s", wire); break;
+                case 'T': emit("t", wire); break;
+                case 'X': x(wire); break;
+                case 'W': ++omega; break;
+                default: throw new SynthesisError(span, "unexpected gate from GridSynth");
+            }
+        }
+        phase(Angle(Rational(omega) / Rational(4)));
+    }
+
+    void p(Angle angle, Wire wire) {
+        auto k = quarters(angle);
+        if (k < 0) {
+            approximateRz(angle, wire);
+            phase(angle.half());
+            return;
+        }
         switch (k) {
             case 0: break;
             case 1: emit("t", wire); break;
@@ -80,21 +138,25 @@ struct Synthesis {
         emit("h", w);
     }
 
-    void rotate(string name, Rational angle, Wire w) {
-        if (quarters(angle) == 0) {
-            phase(-(angle / Rational(2)));
+    void rotate(string name, Angle angle, Wire w) {
+        auto k = quarters(angle);
+        if (k == 0) {
+            phase(angle.half().negated());
             return;
         }
         if (name == "ry") emit("sdg", w);
         if (name != "rz") emit("h", w);
-        p(angle, w);
+        if (k < 0) approximateRz(angle, w);
+        else {
+            p(angle, w);
+            phase(angle.half().negated());
+        }
         if (name != "rz") emit("h", w);
         if (name == "ry") emit("s", w);
-        phase(-(angle / Rational(2)));
     }
 
-    void cp(Rational angle, Wire a, Wire b) {
-        auto k = (quarters(angle) + 8) % 8;
+    void cp(Angle angle, Wire a, Wire b) {
+        auto k = quarters(angle);
         if (k == 0) return;
         if (k == 4) {
             emit("h", b);
@@ -102,12 +164,11 @@ struct Synthesis {
             emit("h", b);
             return;
         }
-        if (k % 2) throw new SynthesisError(span, "controlled phase requires approximate synthesis");
-        auto half = angle / Rational(2);
+        auto half = angle.half();
         p(half, a);
         p(half, b);
         emit("cx", a, b);
-        p(-half, b);
+        p(half.negated(), b);
         emit("cx", a, b);
     }
 
@@ -129,12 +190,12 @@ struct Synthesis {
         emit("cx", a, b);
     }
 
-    void lower(string name, string modifier, Rational[] args, Wire[] qs) {
+    void lower(string name, string modifier, Angle[] args, Wire[] qs) {
         if (modifier == "ctrl" || modifier == "negctrl") {
             if (name == "gphase") {
                 if (modifier == "negctrl") {
                     phase(args[0]);
-                    p(-args[0], qs[0]);
+                    p(args[0].negated(), qs[0]);
                 } else p(args[0], qs[0]);
                 return;
             }
@@ -144,8 +205,8 @@ struct Synthesis {
                 case "y": lower("cy", "", [], qs); break;
                 case "z": lower("cz", "", [], qs); break;
                 case "p", "u1": cp(args[0], qs[0], qs[1]); break;
-                case "s": cp(Rational(1) / Rational(2), qs[0], qs[1]); break;
-                case "sdg": cp(Rational(-1) / Rational(2), qs[0], qs[1]); break;
+                case "s": cp(Angle(Rational(1) / Rational(2)), qs[0], qs[1]); break;
+                case "sdg": cp(Angle(Rational(-1) / Rational(2)), qs[0], qs[1]); break;
                 case "cx": ccx(qs[0], qs[1], qs[2]); break;
                 default: throw new SynthesisError(span, format!"controlled %s is not supported"(name));
             }
@@ -163,7 +224,7 @@ struct Synthesis {
             case "p", "u1": p(args[0], qs[0]); break;
             case "rx", "ry", "rz": rotate(name, args[0], qs[0]); break;
             case "U", "u3", "u2":
-                auto theta = name == "u2" ? Rational(1) / Rational(2) : args[0];
+                auto theta = name == "u2" ? Angle(Rational(1) / Rational(2)) : args[0];
                 auto phi = args[$-2];
                 auto lambda = args[$-1];
                 p(lambda, qs[0]);

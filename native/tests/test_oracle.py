@@ -27,6 +27,25 @@ class OracleTests(unittest.TestCase):
                 with self.subTest(case=case['name']):
                     run_case(case, [BINARY])
 
+    def test_approximate_rotation_error_bounds_include_global_phase(self):
+        help_text = subprocess.check_output([BINARY, '--help'], text=True)
+        if 'Approximate synthesis: available' not in help_text:
+            self.skipTest('GridSynth submodule build is disabled')
+        case, = [case for case in MANIFEST['cases'] if case['name'] == 'per-rotation-approximation-budget']
+        run_case(case, [BINARY])
+        from qiskit import QuantumCircuit
+        for eps in (1e-5, 1e-10):
+            for gate, angle in [('rz', -0.715), ('rx', np.pi/7), ('ry', np.pi/16), ('p', 0.31337)]:
+                with self.subTest(eps=eps, gate=gate):
+                    source = ('OPENQASM 3.0; include "stdgates.inc"; qubit q; '
+                              f'const float[64] theta = {angle}; {gate}(theta) q;')
+                    outcome = subprocess.run([BINARY, '--clifford-t', '--dump', '--eps', str(eps)],
+                                             input=source, text=True, capture_output=True, check=True)
+                    reference = QuantumCircuit(1)
+                    getattr(reference, gate)(angle, 0)
+                    error = np.linalg.norm(Operator(parse(outcome.stdout.replace(f"const float[64] theta = {angle};", ""))).data - Operator(reference).data, 2)
+                    self.assertLessEqual(error, eps)
+
     def test_exact_unitaries_including_global_phase(self):
         gates = ['h q[0]', 'x q[0]', 'y q[0]', 'z q[0]', 'sx q[0]', 'cy q[0],q[1]',
                  'ccx q[0],q[1],q[2]', 'swap q[2],q[0]', 'negctrl @ gphase(pi/4) q[0]',

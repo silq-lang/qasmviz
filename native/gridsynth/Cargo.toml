@@ -1,0 +1,16 @@
+[package]
+name = "qasmviz-gridsynth"
+version = "0.1.0"
+edition = "2021"
+license = "BSL-1.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+rsgridsynth = { path = "../vendor/rsgridsynth" }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
