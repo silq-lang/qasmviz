@@ -2769,6 +2769,38 @@ qubit[2] q; output bit[2] outcome; x q[0]; outcome = measure q;
             report = json.loads(cli(broadcast, host, '--run', '--json').stdout)
             self.assertEqual(report['outputs'], {'outcome': '01'})
 
+    def test_inline_calibration_models_update_mutable_captures_and_quantum_state(self):
+        if not which('cc'):
+            self.skipTest('C compiler required for a test pulse library')
+        plugin = r'''
+#include "qasmviz_host.h"
+#include <string.h>
+int qasmviz_pulse_call_v1(const char *name, const char *context, const char **reply, size_t *size) {
+    static const char read[] = "{\"unitary\":null,\"updates\":{\"answer\":7}}";
+    static const char flip[] = "{\"qubits\":[0],\"unitary\":[[{\"re\":0,\"im\":0},{\"re\":1,\"im\":0}],"
+                                "[{\"re\":1,\"im\":0},{\"re\":0,\"im\":0}]]}";
+    static const char invalid[] = "{\"unitary\":null,\"updates\":{\"offset\":42}}";
+    if (strcmp(name, "cal") || !strstr(context, "\"captures\"")) return 1;
+    *reply = strstr(context, "try_write_input") ? invalid : strstr(context, "waveform_flip") ? flip : read;
+    *size = strlen(*reply);
+    return 0;
+}
+'''
+        source = HEADER + """defcalgrammar "openpulse";
+input int[16] offset; output int[16] answer; qubit q;
+cal { read_signal(offset, answer); }
+if (answer == offset+3) { x q; }
+cal { waveform_flip(q); }
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            host = host_option(directory, plugin)
+            run = (host, '--input=offset=4', '--run', '--json')
+            result = json.loads(cli(source, *run).stdout)
+            self.assertEqual(result['outputs'], {'answer': 7})
+            self.assertEqual(result['statevector'][0]['basis'], '0')
+            forbidden = cli(source + 'cal { try_write_input(); }', *run, check=False)
+            self.assertIn('pulse model cannot write capture offset', forbidden.stderr)
+
     def test_builtin_measure_preserves_calibrated_result_types_and_wire_addresses(self):
         calibrations = HEADER + """defcalgrammar "openpulse";
 defcal measure $3 -> complex[float[32]] { return capture_v2(drive); }

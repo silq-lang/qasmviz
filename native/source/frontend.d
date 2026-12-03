@@ -436,6 +436,7 @@ private class Frontend {
     ExternalSignature[string] externs;
     CalibrationSignature[][string] calibrated;
     bool[Statement] pulseGates;
+    Binding[string][Statement] pulseCaptures;
     Statement anyMeasureCalibration;
     Statement[size_t] physicalMeasureCalibrations;
     Statement[Statement] calibratedMeasurements;
@@ -2106,7 +2107,7 @@ private class Frontend {
         auto pulse = operand.name.isPhysical ?
             physicalMeasureCalibrations.get(requireBinding(operand).first, anyMeasureCalibration) : anyMeasureCalibration;
         if (pulse !is null) {
-            if (targeted || options.simulate && (options.host is null || !options.host.supportsPulses()))
+            if (targeted || options.simulate && !hasPulseModel())
                 throw new Diagnostic(stmt.span, "calibrated measurement requires its pulse backend");
             opaquePulses = result.dynamic = true;
             calibratedMeasurements[stmt] = pulse;
@@ -2334,7 +2335,7 @@ private class Frontend {
         foreach (match; matches)
             if (type != match.result.type)
                 throw new Diagnostic(call.span, "assignment target must match its calibration return type");
-        if (targeted || options.simulate && (options.host is null || !options.host.supportsPulses()))
+        if (targeted || options.simulate && !hasPulseModel())
             throw new Diagnostic(call.span, "calibration " ~ call.text ~ " requires its pulse backend");
         opaquePulses = result.dynamic = true;
         add(counts, "measurements", copies);
@@ -3321,9 +3322,18 @@ private class Frontend {
                 break;
             case Op.defcal: registerCalibration(stmt); break;
             case Op.cal:
-                if (targeted || options.simulate)
+                if (targeted || options.simulate && !hasPulseModel())
                     throw new Diagnostic(stmt.span, "executing or lowering a calibration block requires a pulse backend");
                 opaquePulses = true;
+                if (options.simulate) {
+                    Binding[string] visible;
+                    foreach (scope_; scopes) foreach (name, binding; scope_) {
+                        if (binding.type == Type.qubit || binding.dimensions.length ||
+                            binding.bitView.length || binding.runtimeAliasParts.length) visible.remove(name);
+                        else visible[name] = binding;
+                    }
+                    pulseCaptures[stmt] = visible;
+                }
                 if (inferGateValues)
                     foreach (scope_; scopes) foreach (binding; scope_) forgetValues(binding);
                 add(counts, "t-count", 0);
@@ -4348,7 +4358,7 @@ private class Frontend {
         if (pulseOnly) {
             if (!matchingCalibrations(stmt.name, stmt.arguments, stmt.wires, false).length)
                 throw new Diagnostic(stmt.span, "no calibration matches " ~ stmt.name ~ " operands and parameters");
-            if (targeted || options.simulate && (options.host is null || !options.host.supportsPulses()))
+            if (targeted || options.simulate && !hasPulseModel())
                 throw new Diagnostic(stmt.span, "gate " ~ stmt.name ~ " requires its pulse backend");
             pulseGates[stmt] = true;
             if (!runtimeWires) validateBroadcast(stmt, cast(size_t)copies.upper);
@@ -6697,7 +6707,10 @@ private class Frontend {
                         if (stmt.value.castDimensions.length) castContents(stmt.value, shot);
                         else known(stmt.value, shot);
                         break;
-                    case Op.subroutine, Op.return_, Op.cal:
+                    case Op.cal:
+                        simulatePulseBlock(stmt, shot);
+                        break;
+                    case Op.subroutine, Op.return_:
                         throw new AnalysisUnavailable();
                     case Op.break_:
                         shot.flow = Flow.break_;
@@ -7236,6 +7249,12 @@ private class Frontend {
         return JSONValue(values);
     }
 
+    bool hasPulseModel() const { return options.host !is null && options.host.supportsPulses(); }
+
+    JSONValue pulseGrammar() {
+        return calibrationLanguage.length ? JSONValue(calibrationLanguage[1 .. $-1]) : JSONValue(null);
+    }
+
     Matrix pulseUnitary(JSONValue reply, size_t wires, Span span) {
         auto data = reply["unitary"];
         if (data.isNull) return Matrix.init;
@@ -7281,12 +7300,50 @@ private class Frontend {
         auto span = calibration.definition.span;
         return options.host.callPulse(name, JSONValue([
             "kind": JSONValue(calibration.result is null ? "gate" : "readout"),
-            "grammar": calibrationLanguage.length ? JSONValue(calibrationLanguage[1 .. $-1]) : JSONValue(null),
+            "grammar": pulseGrammar(),
             "definition": JSONValue(program.source[span.begin .. span.end]),
             "arguments": arguments,
             "qubits": JSONValue(indices),
             "duration": scalarOutput(Type.duration, requestedDuration),
         ]));
+    }
+
+    void simulatePulseBlock(Statement stmt, Shot shot) {
+        if (shot.simulation is null || !hasPulseModel()) throw new AnalysisUnavailable();
+        try {
+            auto visible = pulseCaptures.get(stmt, null);
+            executionBudget.spend(visible.length);
+            JSONValue[string] captures;
+            foreach (name, binding; visible) captures[name] = externScalar(binding, bindingValue(binding, shot));
+            auto reply = options.host.callPulse("cal", JSONValue([
+                "kind": JSONValue("inline"),
+                "grammar": pulseGrammar(),
+                "definition": JSONValue(program.source[stmt.span.begin .. stmt.span.end]),
+                "captures": JSONValue(captures),
+            ]));
+            size_t[] indices;
+            if (auto wires = "qubits" in reply.object) foreach (value; (*wires).array) {
+                auto index = externInteger(value);
+                if (index < 0 || index >= logicalWidth) throw new Diagnostic(stmt.span, "pulse model qubit is out of range");
+                auto wire = cast(size_t)index.toLong();
+                if (indices.canFind(wire)) throw new Diagnostic(stmt.span, "pulse model repeats a qubit");
+                indices ~= wire;
+            }
+            auto matrix = pulseUnitary(reply, indices.length, stmt.span);
+            Number*[Binding] updates;
+            if (auto written = "updates" in reply.object) foreach (name, value; (*written).object) {
+                auto binding = visible.get(name, null);
+                if (binding is null || binding.immutableValue)
+                    throw new Diagnostic(stmt.span, "pulse model cannot write capture " ~ name);
+                updates[binding] = externResult(binding, value, stmt.span);
+            }
+            if (matrix.size) shot.simulation.gate(matrix, indices, "");
+            foreach (binding, value; updates) {
+                shot.values[binding] = value;
+                if (binding.type == Type.bit) shot.knownBits[binding] = (BigInt(1) << binding.size) - 1;
+            }
+        } catch (Diagnostic error) { throw error; }
+        catch (Exception error) { throw new Diagnostic(stmt.span, "pulse model cal: " ~ error.msg); }
     }
 
     void simulatePulseGate(Statement stmt, Shot shot) {
