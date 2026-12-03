@@ -222,6 +222,22 @@ if (score > 0.5 && small == 16777216 && int(root) == 1 && int(pi) == 3) { t q[1]
         self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
         self.assertAlmostEqual(result['run']['outputs']['score'], 0.6 if result['run']['clbits'] == '1' else 0.3)
 
+    def test_sized_angles_use_modular_bit_encodings_and_round_ties_to_even(self):
+        source = HEADER + """qubit[2] q; output angle[4] phase_value;
+const angle[4] quarter = angle[4]("0010");
+const angle[4] tie = angle[4](3*pi/16);
+p(quarter) q[0];
+phase_value = 7*pi/8;
+phase_value /= 2;
+phase_value[3] = 1;
+phase_value <<= 1;
+if (bit[4](phase_value) == "0110" && -phase_value == 5*pi/4 && tie == quarter) { t q[1]; }
+"""
+        result = json.loads(cli(source, '--clifford-t', '--run', '--dump', '--cost', '--json').stdout)
+        self.assertIn('t q[0];', result['qasm3'])
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 2, 'denominator': 1})
+        self.assertAlmostEqual(result['run']['outputs']['phase_value'], 2.356194490192345)
+
     def test_multidimensional_arrays_keep_copies_and_measurement_paths_independent(self):
         source = HEADER + """array[int[8],2,2] data = {{1,2},{3,4}};
 array[int[8],2,2] copied;

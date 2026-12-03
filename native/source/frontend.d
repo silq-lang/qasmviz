@@ -93,6 +93,7 @@ private struct Number {
     bool bits;
     TimingUnit timing;
     size_t floatWidth;
+    size_t angleWidth;
 }
 
 private struct Domain {
@@ -563,7 +564,8 @@ private class Frontend {
                     whole = shot.values.get(binding, null);
                 } else whole = known(e.left, shot);
                 if (whole is null) return null;
-                return new Number(Rational(((whole.value.numerator >> value.toLong()) & 1) == 1));
+                auto pattern = whole.angleWidth ? angleBits(whole) : whole.value.numerator;
+                return new Number(Rational(((pattern >> value.toLong()) & 1) == 1));
             case ExprKind.call:
                 if (e.text == "sizeof") return arraySize(e, shot);
                 auto bitwise = bitBuiltin(e, shot);
@@ -576,12 +578,14 @@ private class Frontend {
                 switch (e.text) {
                     case "-":
                         if (a.timing) return duration(-a.value, a.timing);
+                        if (a.angleWidth) return fromAngleBits(-angleBits(a), a.angleWidth);
                         if (isFinite(a.floating)) return floatingNumber(-a.floating, a.floatWidth);
                         if (a.unsignedInt || (a.integerWidth &&
                                 a.value.numerator == -(BigInt(1) << (a.integerWidth - 1)))) return null;
                         return new Number(-a.value, a.inPi, a.fractional, false, a.integerWidth);
                     case "!": return new Number(Rational(a.value.isZero() ? 1 : 0));
                     case "~":
+                        if (a.angleWidth) return fromAngleBits(~angleBits(a), a.angleWidth);
                         if (a.inPi || a.fractional || !a.integerWidth) return null;
                         auto flipped = a.unsignedInt ? bitPattern(~a.value.numerator, a.integerWidth) : ~a.value.numerator;
                         return new Number(Rational(flipped, BigInt(1)), false, false, a.unsignedInt,
@@ -644,10 +648,15 @@ private class Frontend {
             case Type.bool_: return new Number(Rational(!a.value.isZero()));
             case Type.bit:
                 if (!width) return new Number(Rational(!a.value.isZero()), false, false, true, 1);
+                if (a.angleWidth) {
+                    if (width != a.angleWidth) return null;
+                    return new Number(Rational(angleBits(a), BigInt(1)), false, false, true, width, double.nan, true);
+                }
                 if (a.inPi || a.fractional || a.integerWidth && a.integerWidth != width) return null;
                 return new Number(Rational(bitPattern(a.value.numerator, width), BigInt(1)),
                                   false, false, true, width, double.nan, true);
             case Type.int_, Type.uint_:
+                if (a.angleWidth) return null;
                 if (width && a.bits && width != a.integerWidth) return null;
                 auto numeric = a.inPi ? asDouble(a) : 0;
                 if (!isFinite(numeric)) return null;
@@ -658,13 +667,14 @@ private class Frontend {
                 else if (unsigned && raw < 0) return null;
                 return new Number(Rational(raw, BigInt(1)), false, false, unsigned, width);
             case Type.float_: return asFloat(a, width);
-            case Type.angle: return width ? null : new Number(a.value, a.inPi, true, false, 0, a.floating);
+            case Type.angle: return asAngle(a, width);
             default: return null;
         }
     }
 
     static Number* binary(Span span, string operation, Number* a, Number* b) {
     if (a.timing || b.timing) return timingBinary(span, operation, a, b);
+    if (a.angleWidth || b.angleWidth) return angleBinary(span, operation, a, b);
     if (isFinite(a.floating) || isFinite(b.floating))
         return floatingBinary(span, operation, a, b);
     auto sameUnit = a.inPi == b.inPi || a.value.isZero() || b.value.isZero();
@@ -728,6 +738,76 @@ private class Frontend {
         if (value is null || value.timing || width && width != 32 && width != 64) return null;
         if (value.inPi && width != 32) return new Number(value.value, true, true);
         return floatingNumber(asDouble(value), width);
+    }
+
+    static BigInt angleBits(Number* value) {
+        return (value.value.numerator << (value.angleWidth - 1)) / value.value.denominator;
+    }
+
+    static Number* fromAngleBits(BigInt bits, size_t width) {
+        auto value = new Number(Rational(bitPattern(bits, width), BigInt(1) << (width - 1)), true, true);
+        value.angleWidth = width;
+        return value;
+    }
+
+    static Number* asAngle(Number* value, size_t width) {
+        if (value is null || value.timing) return null;
+        if (!width) return asFloat(value, 0);
+        if (width > 4096) return null;
+        if (value.angleWidth == width) return value;
+        if (value.bits)
+            return value.integerWidth == width ? fromAngleBits(value.value.numerator, width) : null;
+
+        double pi = cast(double)PI;
+        if (value.floatWidth == 32) pi = cast(float)pi;
+        auto angle = value.inPi ? value.value : value.value / doubleRational(pi);
+        auto scaled = angle.numerator << (width - 1);
+        auto whole = scaled / angle.denominator;
+        auto remainder = scaled % angle.denominator;
+        auto distance = (remainder < 0 ? -remainder : remainder) << 1;
+        if (distance > angle.denominator || distance == angle.denominator && (whole & 1) != 0)
+            whole += scaled < 0 ? -1 : 1;
+        return fromAngleBits(whole, width);
+    }
+
+    static Number* angleBinary(Span span, string operation, Number* a, Number* b) {
+        if (operation == "<<" || operation == ">>") {
+            if (!a.angleWidth || b.inPi || b.fractional || b.value.numerator < 0) return null;
+            auto shift = b.value.numerator;
+            if (shift >= a.angleWidth) return fromAngleBits(BigInt(0), a.angleWidth);
+            auto bits = angleBits(a);
+            return fromAngleBits(operation == "<<" ? bits << shift.toLong() : bits >> shift.toLong(), a.angleWidth);
+        }
+        if (operation == "/" && !a.angleWidth) return null;
+        if (operation == "*" || operation == "/" && !b.angleWidth && !b.inPi && !b.fractional) {
+            auto angular = a.angleWidth ? a : b;
+            auto integer = a.angleWidth ? b : a;
+            if (integer.angleWidth || integer.inPi || integer.fractional || integer.value.numerator < 0) return null;
+            auto amount = integer.value.numerator;
+            if (operation == "/" && amount == 0) throw new Diagnostic(span, "division by zero");
+            auto bits = angleBits(angular);
+            return fromAngleBits(operation == "*" ? bits * amount : bits / amount, angular.angleWidth);
+        }
+
+        auto width = max(a.angleWidth, b.angleWidth);
+        auto left = asAngle(a, width), right = asAngle(b, width);
+        if (left is null || right is null) return null;
+        auto x = angleBits(left), y = angleBits(right);
+        switch (operation) {
+            case "+": return fromAngleBits(x + y, width);
+            case "-": return fromAngleBits(x - y, width);
+            case "&": return fromAngleBits(x & y, width);
+            case "|": return fromAngleBits(x | y, width);
+            case "^": return fromAngleBits(x ^ y, width);
+            case "/":
+                if (y == 0) throw new Diagnostic(span, "division by zero");
+                return new Number(Rational(x / y, BigInt(1)), false, false, true, width);
+            case "==", "!=", "<", "<=", ">", ">=":
+                a = new Number(left.value);
+                b = new Number(right.value);
+                return binary(span, operation, a, b);
+            default: return null;
+        }
     }
 
     static Number* floatingBinary(Span span, string operation, Number* a, Number* b) {
@@ -964,10 +1044,11 @@ private class Frontend {
             if (data is null) return null;
             auto number = data.elements[offset];
             if (subscripts.length == rank || number is null) return number;
-            if (!integerType(array.type) || !array.valueWidth)
-                throw new Diagnostic(expression.span, "bit indexing requires a sized integer array element");
+            if (!bitAddressable(array.type) || !array.valueWidth)
+                throw new Diagnostic(expression.span, "bit indexing requires a sized integer or angle array element");
             auto bit = arrayIndex(subscripts[$-1], array.valueWidth, shot);
-            return new Number(Rational(((number.value.numerator >> bit) & 1) == 1));
+            auto encoded = number.angleWidth ? angleBits(number) : number.value.numerator;
+            return new Number(Rational(((encoded >> bit) & 1) == 1));
         } catch (AnalysisUnavailable) {
             return null;
         }
@@ -1094,6 +1175,7 @@ private class Frontend {
     }
 
     static bool integerType(Type type) { return type == Type.int_ || type == Type.uint_; }
+    static bool bitAddressable(Type type) { return integerType(type) || type == Type.angle; }
 
     bool integerExpression(Expr value) {
         switch (value.kind) {
@@ -1174,8 +1256,11 @@ private class Frontend {
                             if (stmt.name != "=") throw new Diagnostic(stmt.span, "whole-array assignment requires '='");
                             validateArrayValue(stmt.value, target);
                         } else validateArrayAddress(stmt.target, target);
-                    } else if (stmt.target.index !is null && known(stmt.target.index) !is null)
-                        index(stmt.target, target);
+                    } else if (stmt.target.index !is null && known(stmt.target.index) !is null) {
+                        if (bitAddressable(target.type) && target.valueWidth)
+                            staticOffset(stmt.target.index, target.valueWidth);
+                        else index(stmt.target, target);
+                    }
                     result.dynamic = true;
                     break;
                 case Op.measure:
@@ -1391,11 +1476,8 @@ private class Frontend {
                 if (stmt.type == Type.float_) {
                     binding.value = binding.value is null ? floatingNumber(binding.numeric, binding.valueWidth) :
                                                           asFloat(binding.value, binding.valueWidth);
-                } else if (binding.value !is null && stmt.type == Type.angle) {
-                    // A fixed-width angle or float may round the initializer.
-                    if (binding.valueWidth)
-                        binding.value = null;
-                    else binding.value = new Number(binding.value.value, binding.value.inPi, true);
+                } else if (stmt.type == Type.angle) {
+                    binding.value = asAngle(binding.value, binding.valueWidth);
                 }
                 if (stmt.type == Type.int_ || stmt.type == Type.uint_) {
                     if (binding.value !is null && (binding.value.inPi || binding.value.fractional))
@@ -1448,8 +1530,8 @@ private class Frontend {
         auto subscripts = axes(target.index);
         auto rank = array.dimensions.length;
         if (subscripts.length != rank && (subscripts.length != rank + 1 ||
-             !integerType(array.type) || !array.valueWidth))
-            throw new Diagnostic(target.span, "assignment requires an array element or a sized integer element bit");
+             !bitAddressable(array.type) || !array.valueWidth))
+            throw new Diagnostic(target.span, "assignment requires an array element or a sized element bit");
         try {
             elementAddress(subscripts, array, null);
             if (subscripts.length > rank) arrayIndex(subscripts[$-1], array.valueWidth, null);
@@ -1515,7 +1597,7 @@ private class Frontend {
             return value;
         }
         if (type.type == Type.float_ || type.type == Type.angle) {
-            auto converted = asFloat(value, type.valueWidth);
+            auto converted = type.type == Type.angle ? asAngle(value, type.valueWidth) : asFloat(value, type.valueWidth);
             if (converted is null) throw new AnalysisUnavailable();
             return converted;
         }
@@ -2413,6 +2495,14 @@ private class Frontend {
             return;
         }
         auto value = known(stmt.value, shot);
+        if (stmt.target.index !is null && bitAddressable(target.type) && target.valueWidth) {
+            if (stmt.name != "=") throw new AnalysisUnavailable();
+            auto index = arrayIndex(stmt.target.index, target.valueWidth, shot);
+            shot.values[target] = elementWithBit(target, shot.values.get(target, null), index, value);
+            if (shot.exact !is null)
+                shot.clock.copyBits(guardBits(stmt.value, shot) ~ guardBits(stmt.target.index, shot), [target.readySlot]);
+            return;
+        }
         if (target.type == Type.duration || target.type == Type.stretch) {
             if (stmt.op == Op.assign && stmt.name != "=") {
                 auto left = shot.values.get(target, null);
@@ -2429,7 +2519,7 @@ private class Frontend {
                 auto prior = shot.values.get(target, null);
                 value = prior is null || value is null ? null : binary(stmt.span, stmt.name[0 .. $-1], prior, value);
             }
-            auto converted = asFloat(value, target.valueWidth);
+            auto converted = target.type == Type.angle ? asAngle(value, target.valueWidth) : asFloat(value, target.valueWidth);
             if (converted is null) throw new AnalysisUnavailable();
             shot.values[target] = converted;
             if (shot.exact !is null)
@@ -2471,20 +2561,15 @@ private class Frontend {
         Number* next;
         if (subscripts.length > array.dimensions.length) {
             auto at = arrayIndex(subscripts[$-1], array.valueWidth, shot);
-            auto bit = known(stmt.value, shot);
-            if (old is null || bit is null || bit.inPi || bit.timing || !bit.value.isInteger() ||
-                (bit.value.numerator != 0 && bit.value.numerator != 1) || stmt.name != "=")
-                throw new AnalysisUnavailable();
-            auto mask = BigInt(1) << at;
-            auto raw = bit.value.isZero() ? old.value.numerator & ~mask : old.value.numerator | mask;
-            if (array.type == Type.int_) raw = signedPattern(raw, array.valueWidth);
-            next = stored(array, new Number(Rational(raw, BigInt(1))));
+            if (stmt.name != "=") throw new AnalysisUnavailable();
+            next = elementWithBit(array, old, at, known(stmt.value, shot));
         } else {
             next = arrayElement(stmt.value, array, shot);
             if (stmt.name != "=") {
                 if (old is null) throw new AnalysisUnavailable();
                 next = binary(stmt.span, stmt.name[0 .. $-1], old, next);
-                if (array.type == Type.float_ || array.type == Type.angle) next = asFloat(next, array.valueWidth);
+                if (array.type == Type.angle) next = asAngle(next, array.valueWidth);
+                else if (array.type == Type.float_) next = asFloat(next, array.valueWidth);
                 else if (array.type != Type.duration) next = stored(array, next);
                 if (next is null) throw new AnalysisUnavailable();
             }
@@ -2498,6 +2583,18 @@ private class Frontend {
             auto dependencies = guardBits(stmt.value, shot) ~ guardBits(stmt.target.index, shot);
             shot.clock.copyBits(dependencies, [array.readySlot + offset]);
         }
+    }
+
+    static Number* elementWithBit(Binding binding, Number* old, size_t index, Number* bit) {
+        if (old is null || bit is null || bit.inPi || bit.timing || !bit.value.isInteger() ||
+            (bit.value.numerator != 0 && bit.value.numerator != 1))
+            throw new AnalysisUnavailable();
+        auto original = old.angleWidth ? angleBits(old) : old.value.numerator;
+        auto mask = BigInt(1) << index;
+        auto raw = bit.value.isZero() ? original & ~mask : original | mask;
+        if (old.angleWidth) return fromAngleBits(raw, old.angleWidth);
+        if (binding.type == Type.int_) raw = signedPattern(raw, binding.valueWidth);
+        return stored(binding, new Number(Rational(raw, BigInt(1))));
     }
 
     size_t offsetOf(Reference operand, Binding binding, Shot shot) {
