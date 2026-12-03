@@ -18,6 +18,7 @@ import mean_depth : expectedDepth;
 import optimize : Edit, GateSite, applyEdits, simplifyGates;
 import probability : AnalysisUnavailable, ExactVector, ProofBudget, Quadratic;
 import routing : FezLayout;
+import static_costs : staticCosts;
 import std.algorithm : canFind, max, min, sort;
 import std.array : appender, join, replace;
 import std.bigint : BigInt;
@@ -43,6 +44,7 @@ struct Result {
     JSONValue run;
     Bound[string] counts;
     JSONValue[string] expectations, expectedDepths;
+    JSONValue[string] staticDetails;
     Bound[string] depthBounds;
 
     JSONValue json(bool withCosts, bool withDump) {
@@ -69,6 +71,8 @@ struct Result {
             foreach (key, bound; counts)
                 if (key.length > 5 && key[0 .. 5] == "gate:") gateCounts[key[5 .. $]] = bound.json();
             result["gate-counts"] = JSONValue(gateCounts);
+            foreach (key, value; staticDetails)
+                if (key !in result) result[key] = value;
         }
         if (withDump) result["qasm3"] = JSONValue(qasm);
         return JSONValue(result);
@@ -421,7 +425,7 @@ private class Frontend {
         double[] angles;
         auto p = primitive.parameters;
         switch (primitive.name) {
-            case "rx", "ry", "rz", "p", "U", "u3", "u2", "rxx", "ryy", "rzz", "tk2":
+            case "rx", "ry", "rz", "p", "U", "u1", "u3", "u2", "rxx", "ryy", "rzz", "tk2":
                 angles = p; break;
             case "xxphase", "zzphase": angles = [p[0]*PI]; break;
             case "zz": angles = [p[0]*2*PI]; break;
@@ -1899,12 +1903,14 @@ private class Frontend {
                     break;
                 case Op.barrier:
                     node = new ScheduleNode(LayerKind.fence);
+                    node.instruction = "barrier";
                     if (!stmt.wires.length) {
                         foreach (i; 0 .. result.width) node.wires ~= i;
                     } else foreach (operand; stmt.wires) node.wires ~= runtimeWires(operand, statics);
                     break;
                 case Op.delay:
                     node = new ScheduleNode(LayerKind.gates);
+                    node.instruction = "delay";
                     node.layers = [Layer(timedWires(stmt, statics), [1, 0, 0])];
                     node.counts["delays"] = 1;
                     break;
@@ -1920,12 +1926,24 @@ private class Frontend {
                     node = new ScheduleNode(LayerKind.gates);
                     visitGate(stmt, statics, (ids, operandList) {
                         Primitive[] lowered;
+                        Angle[] angles;
                         bool unknown;
-                        try { lowered = decompose(stmt, anglesOf(stmt, statics), operandList); }
+                        try {
+                            angles = anglesOf(stmt, statics);
+                            lowered = decompose(stmt, angles, operandList);
+                        }
                         catch (SynthesisError) { unknown = true; }
                         if (unknown && targeted) throw new AnalysisUnavailable();
                         spendSchedule(1 + lowered.length);
                         node.layers ~= gateLayers(ids, lowered, unknown);
+                        if (!result.dynamic) {
+                            if (targeted) node.selected ~= lowered;
+                            else {
+                                double[] arguments;
+                                foreach (angle; angles) arguments ~= angle.numeric();
+                                node.selected ~= Primitive(canonicalName(stmt.name), operandList, "", arguments);
+                            }
+                        }
                         if (targeted) {
                             foreach (operation; lowered) {
                                 if (operation.name == "gphase") continue;
@@ -2011,6 +2029,12 @@ private class Frontend {
             auto a = lower.peak(), b = upper.peak();
             foreach (i, name; depthNames)
                 if (i != Metric.t || !upper.unknownT) result.depthBounds[name] = Bound(a[i], b[i]);
+            if (!result.dynamic) {
+                auto basis = options.hardware.pulses();
+                auto report = staticCosts(nodes, basis, cliffordT, &primitiveT);
+                result.staticDetails = report.fields;
+                if (basis.virtualZ) result.depthBounds["depth"] = Bound(report.pulseDepth, report.pulseDepth);
+            }
             if (result.dynamic && result.width < 64) {
                 auto budget = new ProofBudget(2048 + min(program.source.length, 500_000) * 24);
                 auto streamed = analyzeFeedback(nodes, budget);

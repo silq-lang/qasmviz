@@ -7,7 +7,7 @@ import includes : resolveIncludes;
 import routing : hasFakeFez;
 import syntax : Diagnostic, parse;
 import target : parseTarget;
-import std.algorithm : max, sort;
+import std.algorithm : canFind, max, sort;
 import std.array : appender, join;
 import std.process : environment;
 import std.file : readText;
@@ -197,6 +197,17 @@ private void printCosts(ref Result result) {
             rows ~= metric(name, result.counts.get(name, Bound.init), name in result.expectations);
     foreach (name; ["depth", "t-depth", "2q-depth"])
         if (auto depth = name in result.depthBounds) rows ~= metric(name, *depth, name in result.expectedDepths);
+    auto details = result.staticDetails.keys;
+    details.sort();
+    foreach (name; details) {
+        auto value = result.staticDetails[name];
+        if (value.type != JSONType.uinteger || Result.metrics.canFind(name) || name in result.depthBounds) continue;
+        rows ~= Row(name, format!"%s"(value.uinteger));
+    }
+    if (auto rotations = "rotations" in result.staticDetails) {
+        rows ~= Row("rot-count", format!"%s"((*rotations)["count"].uinteger));
+        rows ~= Row("rot-depth", format!"%s"((*rotations)["depth"].uinteger));
+    }
     string[] names;
     foreach (name; result.counts.keys)
         if (name.length > 5 && name[0 .. 5] == "gate:") names ~= name[5 .. $];

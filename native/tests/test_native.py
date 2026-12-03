@@ -524,6 +524,26 @@ n=int(b)+1; if(n==2){t q[1];}"""
         self.assertEqual(report['depth'], 3)
         self.assertEqual(report['2q-depth'], 0)
 
+    def test_static_costs_report_virtual_z_and_pulse_weighted_gates(self):
+        source = HEADER + 'qubit[2] q; rz(pi/4) q[0]; sx q[0]; cx q[0],q[1]; barrier q[1];'
+        report = json.loads(cli(source, '--cx-sx', '--opt=0', '--json').stdout)
+        self.assertEqual(report['gates']['display_count'], '2[+1]')
+        self.assertEqual(report['gates']['ops'], {'barrier': 1})
+        self.assertEqual(report['gates']['virtual'], {'rz': 1})
+        self.assertEqual(report['sx-count'], 1)
+        self.assertEqual(report['cx-depth'], 1)
+        self.assertEqual(report['depth'], 2)
+        eagle = json.loads(cli(HEADER + 'qubit[2] q; x q[0]; sx q[1]; x q[1];',
+                              '--ibm-eagle', '--opt=0', '--json').stdout)
+        self.assertEqual(eagle['sx-count'], 5)
+        self.assertEqual(eagle['sx-depth'], 2)
+
+    def test_static_rotation_breakdown_separates_exact_t_and_approximate_costs(self):
+        source = HEADER + 'qubit[2] q; rz(pi/4) q[0]; p(0.3) q[1]; cx q[0],q[1]; s q[1];'
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['rotations'], {'count': 3, 'depth': 2,
+                         'breakdown': {'0': 1, '1': 1, 'approx': 1}, 't-count': 1, 't-depth': None})
+
     def test_retry_has_a_finite_mean_and_preserves_the_success_state(self):
         source = HEADER + """qubit q; bit ready=false; bit seen;
 while(!ready){reset q; h q; ready=measure q;}

@@ -21,6 +21,8 @@ final class ScheduleNode {
     LayerKind kind;
     Layer[] layers;
     Primitive[] events;
+    Primitive[] selected;
+    string instruction;
     ulong[string] counts;
     bool unknownT, positiveGuard, complexGuard;
     size_t[] wires; // Includes both fields for a measurement, or all possible wires of a branch.
@@ -76,10 +78,10 @@ struct Clock {
         foreach (key; target) bits[key] = ready;
     }
 
-    void measure(size_t wire, size_t[] keys) {
+    void measure(size_t wire, size_t[] keys, ulong depth = 1) {
         auto ready = qubits.get(wire, ulong[3].init);
         foreach (key; keys) mergeMax(ready, bits.get(key, ulong[3].init));
-        ++ready[Metric.logical];
+        ready[Metric.logical] += depth;
         qubits[wire] = ready;
         foreach (key; keys) bits[key] = ready;
     }

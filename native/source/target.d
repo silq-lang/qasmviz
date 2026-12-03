@@ -13,6 +13,11 @@ private enum double pi = PI;
 private enum Single { u, u3, rzRx, rzSx, phxz, phasedX, prx, r, ion }
 private enum Pair { cx, cz, ecr, iswap, rxx, rzz, tk2, zzphase, xxphase, sqrtIswap, syc, ms, zz }
 
+struct PulseBasis {
+    string one, two;
+    bool virtualZ, weightedX;
+}
+
 struct NativeTarget {
     string flag;
     private Single single;
@@ -21,6 +26,16 @@ struct NativeTarget {
     FezLayout layout;
 
     bool isFez() const { return flag == "--fez"; }
+
+    PulseBasis pulses() const {
+        if (!flag.length) return PulseBasis("", "cx");
+        immutable string[] singles = ["", "u3", "rx", "sx", "phxz", "phasedx", "prx", "r", "gpi2"];
+        immutable string[] pairs = ["cx", "cz", "ecr", "iswap", "rxx", "rzz", "tk2", "zzphase",
+                                    "xxphase", "sqrt_iswap", "syc", "ms", "zz"];
+        if (flag == "--ibm-heron-frac") return PulseBasis("1q", "2q", true);
+        const weighted = flag == "--ibm-eagle" || flag == "--ibm-heron";
+        return PulseBasis(singles[single], pairs[pair], single != Single.u && single != Single.u3, weighted);
+    }
 
     Primitive[] lower(string name, string modifier, Angle[] angles, Wire[] wires, Span span) {
         auto compiler = Rebase(this, span);
