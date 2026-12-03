@@ -4,7 +4,7 @@ import approximation : Approximation;
 import basis_facts : diagonal;
 import feedback : FeedbackResult, analyzeFeedback;
 import basis : CliffordBasis, cliffordDefinitions, cliffordNames, nonstandardCliffords;
-import classical : bitPattern, digits, integerLiteral, integerPower, popcount, signedPattern;
+import classical : bitPattern, decimalLiteral, digits, integerLiteral, integerPower, popcount, signedPattern;
 import drawing : Drawing, DrawingUnavailable;
 import exact : ArithmeticLimit, Rational;
 import inlining : expandDefinitions, typeName;
@@ -62,7 +62,9 @@ struct Result {
             if (depths.length) result["depth-bounds"] = JSONValue(depths);
             if (expectations.length) result["expected-counts"] = JSONValue(expectations);
             if (expectedDepths.length) result["expected-depths"] = JSONValue(expectedDepths);
-            foreach (metric; metrics) result[metric] = counts.get(metric, Bound.init).json();
+            foreach (metric; metrics)
+                if (metric != "delays" || metric in counts)
+                    result[metric] = counts.get(metric, Bound.init).json();
             JSONValue[string] gateCounts;
             foreach (key, bound; counts)
                 if (key.length > 5 && key[0 .. 5] == "gate:") gateCounts[key[5 .. $]] = bound.json();
@@ -72,8 +74,10 @@ struct Result {
         return JSONValue(result);
     }
 
-    static immutable metrics = ["gate-count", "t-count", "cx-count", "2q-count", "measurements", "resets"];
+    static immutable metrics = ["gate-count", "t-count", "cx-count", "2q-count", "measurements", "resets", "delays"];
 }
+
+private enum TimingUnit { none, ns, dt }
 
 private struct Number {
     Rational value;
@@ -83,6 +87,7 @@ private struct Number {
     size_t integerWidth;
     double floating;
     bool bits;
+    TimingUnit timing;
 }
 
 private struct Domain {
@@ -427,8 +432,9 @@ private class Frontend {
                 throw new Diagnostic(expression.span, "a quantum wire cannot be read as a classical expression");
             if (runtime !is null && binding.value is null && !isFinite(binding.numeric) && !canFind(*runtime, binding)) *runtime ~= binding;
         }
-        if (expression.kind == ExprKind.cast_ && expression.castType == Type.qubit)
-            throw new Diagnostic(expression.span, "invalid classical cast to qubit");
+        if (expression.kind == ExprKind.cast_ && (expression.castType == Type.qubit ||
+            expression.castType == Type.duration || expression.castType == Type.stretch))
+            throw new Diagnostic(expression.span, "invalid classical cast to " ~ typeName(expression.castType));
         foreach (arg; expression.arguments) checkExpr(arg, runtime);
         checkExpr(expression.left, runtime);
         checkExpr(expression.right, runtime);
@@ -445,6 +451,12 @@ private class Frontend {
         final switch (e.kind) {
             case ExprKind.integer:
                 return new Number(Rational(integerLiteral(e.text, e.span), BigInt(1)));
+            case ExprKind.timing:
+                auto magnitude = e.left.kind == ExprKind.integer ?
+                    Rational(integerLiteral(e.left.text, e.span), BigInt(1)) : decimalLiteral(e.left.text, e.span);
+                auto factor = e.text == "s" ? 1_000_000_000L : e.text == "ms" ? 1_000_000L :
+                              e.text == "us" || e.text == "µs" || e.text == "μs" ? 1000L : 1L;
+                return duration(magnitude * Rational(factor), e.text == "dt" ? TimingUnit.dt : TimingUnit.ns);
             case ExprKind.bits:
                 return new Number(Rational(digits(e.text, 2, e.span), BigInt(1)), false, false, true,
                     e.text.replace("_", "").length, double.nan, true);
@@ -495,13 +507,14 @@ private class Frontend {
                 if (whole is null) return null;
                 return new Number(Rational(((whole.value.numerator >> value.toLong()) & 1) == 1));
             case ExprKind.call: return bitBuiltin(e, shot);
-            case ExprKind.range, ExprKind.set:
+            case ExprKind.range, ExprKind.set, ExprKind.durationOf:
                 return null;
             case ExprKind.unary:
                 auto a = known(e.left, shot);
                 if (a is null) return null;
                 switch (e.text) {
                     case "-":
+                        if (a.timing) return duration(-a.value, a.timing);
                         if (a.unsignedInt || (a.integerWidth &&
                                 a.value.numerator == -(BigInt(1) << (a.integerWidth - 1)))) return null;
                         return new Number(-a.value, a.inPi, a.fractional, false, a.integerWidth);
@@ -555,6 +568,7 @@ private class Frontend {
         auto a = known(expression.left, shot);
         auto width = castWidths.get(expression, 0);
         auto type = expression.castType;
+        if (a !is null && a.timing) return null;
         if (a is null) {
             if (type != Type.int_ && type != Type.uint_ && type != Type.bool_) return null;
             import std.math : trunc;
@@ -587,6 +601,7 @@ private class Frontend {
     }
 
     static Number* binary(Span span, string operation, Number* a, Number* b) {
+    if (a.timing || b.timing) return timingBinary(span, operation, a, b);
     auto sameUnit = a.inPi == b.inPi || a.value.isZero() || b.value.isZero();
     auto pi = (a.inPi && !a.value.isZero()) || (b.inPi && !b.value.isZero());
     auto fractional = a.fractional || b.fractional;
@@ -628,6 +643,30 @@ private class Frontend {
         default: return null;
     }
     return new Number(Rational(test ? 1 : 0));
+    }
+
+    static Number* duration(Rational value, TimingUnit unit) {
+        auto result = new Number(value);
+        result.timing = unit;
+        return result;
+    }
+
+    static Number* timingBinary(Span span, string operation, Number* a, Number* b) {
+        if (a.inPi || b.inPi) return null;
+        auto same = a.timing && a.timing == b.timing;
+        switch (operation) {
+            case "+": return same ? duration(a.value + b.value, a.timing) : null;
+            case "-": return same ? duration(a.value - b.value, a.timing) : null;
+            case "*":
+                if (a.timing && b.timing) return null;
+                return duration(a.value * b.value, a.timing ? a.timing : b.timing);
+            case "/":
+                if (b.value.isZero()) throw new Diagnostic(span, "division by zero");
+                if (same) return new Number(a.value / b.value, false, true);
+                if (a.timing && !b.timing) return duration(a.value / b.value, a.timing);
+                return null;
+            default: return null;
+        }
     }
 
     static Number* integerOperation(Span span, string operation, Number* a, Number* b) {
@@ -678,6 +717,7 @@ private class Frontend {
         if (expression is null) return double.nan;
         auto proven = known(expression, shot);
         if (proven !is null) {
+            if (proven.timing) return double.nan;
             if (isFinite(proven.floating)) return proven.floating;
             auto value = cast(real) proven.value.numerator / cast(real) proven.value.denominator;
             return cast(double)(proven.inPi ? PI * value : value);
@@ -745,7 +785,7 @@ private class Frontend {
 
     long integer(Expr expression, string message) {
         auto value = known(expression);
-        if (value is null || value.inPi || value.fractional || !value.value.isInteger() ||
+        if (value is null || value.inPi || value.timing || value.fractional || !value.value.isInteger() ||
             value.value.numerator < long.min || value.value.numerator > long.max)
             throw new SynthesisError(expression.span, message);
         return value.value.numerator.toLong();
@@ -864,6 +904,14 @@ private class Frontend {
             throw new Diagnostic(target.span, "measurement needs a writable bit target of the same width");
     }
 
+    void checkTiming(Expr expression) {
+        if (expression is null) return;
+        checkExpr(expression);
+        auto value = known(expression);
+        if (value !is null && (!value.timing || value.value < Rational(0)))
+            throw new Diagnostic(expression.span, "timing constraint requires a nonnegative duration");
+    }
+
     static bool integerType(Type type) { return type == Type.int_ || type == Type.uint_; }
 
     bool integerExpression(Expr value) {
@@ -953,6 +1001,17 @@ private class Frontend {
                         auto size = operandSize(operand, Type.qubit);
                         if (stmt.op == Op.reset) add(counts, "resets", size);
                     }
+                    break;
+                case Op.delay, Op.nop:
+                    foreach (operand; stmt.wires) operandSize(operand, Type.qubit);
+                    if (stmt.op == Op.delay) {
+                        checkTiming(stmt.size);
+                        add(counts, "delays", 1);
+                    }
+                    break;
+                case Op.box:
+                    checkTiming(stmt.size);
+                    nested(stmt.body, counts);
                     break;
                 case Op.gate: gate(stmt, counts); break;
                 case Op.if_:
@@ -1080,7 +1139,7 @@ private class Frontend {
     static bool mayExit(Statement[] body) {
         foreach (stmt; body) {
             if (stmt.op == Op.break_ || stmt.op == Op.continue_) return true;
-            if ((stmt.op == Op.if_ || stmt.op == Op.block || stmt.op == Op.switch_) &&
+            if ((stmt.op == Op.if_ || stmt.op == Op.block || stmt.op == Op.switch_ || stmt.op == Op.box) &&
                 (mayExit(stmt.body) || mayExit(stmt.alternative))) return true;
             foreach (arm; stmt.cases) if (mayExit(arm.body)) return true;
         }
@@ -1353,6 +1412,7 @@ private class Frontend {
         Angle[] angles;
         foreach (arg; stmt.arguments) {
             auto value = known(arg, shot);
+            if (value !is null && value.timing) throw new SynthesisError(arg.span, "gate angle cannot be a duration");
             if (value !is null && (value.inPi || value.value.isZero())) {
                 angles ~= Angle(value.value);
             } else {
@@ -1436,7 +1496,7 @@ private class Frontend {
 
     void singleWireBounds() {
         auto total = Bound.init;
-        foreach (name; ["gate-count", "measurements", "resets"]) {
+        foreach (name; ["gate-count", "measurements", "resets", "delays"]) {
             auto bound = result.counts.get(name, Bound.init);
             total.lower = saturatedAdd(total.lower, bound.lower);
             total.unknownUpper |= bound.unknownUpper || bound.upper > ulong.max - total.upper;
@@ -1464,6 +1524,7 @@ private class Frontend {
         }
         result ~= guardBits(expression.left, shot);
         result ~= guardBits(expression.right, shot);
+        foreach (arg; expression.arguments) result ~= guardBits(arg, shot);
         return result;
     }
 
@@ -1471,7 +1532,8 @@ private class Frontend {
         if (auto prior = stmt in effectSets) return *prior;
         bool[size_t] set;
         void add(Statement item) {
-            if (item.op == Op.barrier && !item.wires.length)
+            if (item.op == Op.alias_) return;
+            if ((item.op == Op.barrier || item.op == Op.delay) && !item.wires.length)
                 foreach (wire; 0 .. result.width) set[wire] = true;
             foreach (operand; item.wires) {
                 auto binding = operands[operand.span.begin];
@@ -1515,13 +1577,20 @@ private class Frontend {
         scheduleWork -= amount;
     }
 
+    size_t[] timedWires(Statement stmt, Shot statics) {
+        if (!stmt.wires.length) return affected(stmt);
+        size_t[] wires;
+        foreach (operand; stmt.wires) wires ~= runtimeWires(operand, statics);
+        return wires;
+    }
+
     ScheduleNode[] schedule(Statement[] statements, Shot statics, bool arm = false) {
         ScheduleNode[] output;
         foreach (stmt; statements) {
             spendSchedule();
             ScheduleNode node;
             switch (stmt.op) {
-                case Op.include, Op.alias_: break;
+                case Op.include, Op.alias_, Op.nop: break;
                 case Op.declare:
                     if (!stmt.wires.length) break;
                     goto case Op.measure;
@@ -1578,6 +1647,18 @@ private class Frontend {
                     if (!stmt.wires.length) {
                         foreach (i; 0 .. result.width) node.wires ~= i;
                     } else foreach (operand; stmt.wires) node.wires ~= runtimeWires(operand, statics);
+                    break;
+                case Op.delay:
+                    node = new ScheduleNode(LayerKind.gates);
+                    node.layers = [Layer(timedWires(stmt, statics), [1, 0, 0])];
+                    node.counts["delays"] = 1;
+                    break;
+                case Op.box:
+                    auto boundary = new ScheduleNode(LayerKind.fence);
+                    boundary.wires = affected(stmt);
+                    output ~= boundary;
+                    output ~= schedule(stmt.body, statics, arm);
+                    output ~= boundary;
                     break;
                 case Op.gate:
                     if (!stmt.wires.length) break;
@@ -1772,7 +1853,7 @@ private class Frontend {
             if (result.width == 1) {
                 sums["depth:depth"] = sums.get("gate-count", Quadratic(0)) +
                                       sums.get("measurements", Quadratic(0)) +
-                                      sums.get("resets", Quadratic(0));
+                                      sums.get("resets", Quadratic(0)) + sums.get("delays", Quadratic(0));
                 sums["depth:t-depth"] = sums.get("t-count", Quadratic(0));
                 sums["depth:2q-depth"] = Quadratic(0);
             }
@@ -1800,10 +1881,23 @@ private class Frontend {
                     continue;
                 }
                 final switch (stmt.op) {
-                    case Op.include, Op.alias_: break;
+                    case Op.include, Op.alias_, Op.nop: break;
                     case Op.barrier:
                         if (shot.exact !is null) shot.clock.apply(Layer(affected(stmt)));
                         break;
+                    case Op.delay:
+                        if (shot.exact !is null) {
+                            shot.clock.apply(Layer(timedWires(stmt, shot), [1, 0, 0]));
+                            ++shot.counts["delays"];
+                        }
+                        break;
+                    case Op.box:
+                        auto wires = affected(stmt);
+                        if (shot.exact !is null) shot.clock.apply(Layer(wires));
+                        auto boxed = execute(stmt.body, [shot]);
+                        foreach (path; boxed) if (path.exact !is null) path.clock.apply(Layer(wires));
+                        next ~= boxed;
+                        continue;
                     case Op.declare:
                         if (stmt.type == Type.qubit || stmt.constant) break;
                         if (stmt.wires.length) {
@@ -1958,7 +2052,7 @@ private class Frontend {
     }
 
     static Number* stored(Binding destination, Number* value) {
-        if (value is null || value.inPi || !value.value.isInteger())
+        if (value is null || value.inPi || value.timing || !value.value.isInteger())
             throw new AnalysisUnavailable();
         auto raw = value.value.numerator;
         switch (destination.type) {
@@ -1985,6 +2079,16 @@ private class Frontend {
     void store(Statement stmt, Shot shot) {
         auto target = destinations[stmt];
         auto value = known(stmt.value, shot);
+        if (target.type == Type.duration || target.type == Type.stretch) {
+            if (stmt.op == Op.assign && stmt.name != "=") {
+                auto left = shot.values.get(target, null);
+                value = left is null || value is null ? null : binary(stmt.span, stmt.name[0 .. $-1], left, value);
+            }
+            if (value !is null && !value.timing)
+                throw new Diagnostic(stmt.span, "duration assignment requires a timing expression");
+            shot.values[target] = value;
+            return;
+        }
         if (target.type == Type.float_ || target.type == Type.angle) {
             if (shot.simulation is null) throw new AnalysisUnavailable();
             auto floating = numericValue(stmt.value, shot);
@@ -2155,6 +2259,9 @@ private class Frontend {
     static JSONValue outputValue(Binding binding, Shot shot) {
         auto value = shot.values.get(binding, null);
         if (value is null) return JSONValue(null);
+        if (value.timing)
+            return JSONValue(["unit": JSONValue(value.timing == TimingUnit.ns ? "ns" : "dt"),
+                              "value": fraction(Quadratic(1) * value.value)]);
         if (binding.type == Type.bool_) return JSONValue(!value.value.isZero());
         if (binding.type == Type.bit && binding.array) return JSONValue(bitText(binding, shot));
         if (isFinite(value.floating)) return JSONValue(value.floating);
@@ -2262,6 +2369,15 @@ private class Frontend {
                         break;
                     case Op.barrier:
                         diagram.gate("barrier", affected(stmt));
+                        break;
+                    case Op.delay:
+                        diagram.gate("Delay(" ~ text(stmt.size.span) ~ ")", affected(stmt));
+                        break;
+                    case Op.box:
+                        auto wires = affected(stmt);
+                        diagram.note(stmt.size is null ? "Box" : "Box " ~ text(stmt.size.span), wires);
+                        block(stmt.body);
+                        diagram.note("End box", wires);
                         break;
                     case Op.assign, Op.break_, Op.continue_:
                         diagram.note(text(stmt.span));
@@ -2384,8 +2500,10 @@ private class Frontend {
         foreach (stmt; statements) {
             writer.step();
             final switch (stmt.op) {
-                case Op.include, Op.alias_:
+                case Op.include, Op.alias_, Op.nop:
                     break;
+                case Op.delay, Op.box:
+                    throw new Qasm2ExportError("OpenQASM 2 cannot represent timing constraints");
                 case Op.switch_:
                     exportSwitch(stmt, statics, writer, guard);
                     break;

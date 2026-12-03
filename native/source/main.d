@@ -192,7 +192,9 @@ private void printCosts(ref Result result) {
         shown = true;
         return Row("E[" ~ name ~ "]", mixed(*mean) ~ "  [" ~ interval(bounds) ~ "]");
     }
-    foreach (name; Result.metrics) rows ~= metric(name, result.counts.get(name, Bound.init), name in result.expectations);
+    foreach (name; Result.metrics)
+        if (name != "delays" || name in result.counts)
+            rows ~= metric(name, result.counts.get(name, Bound.init), name in result.expectations);
     foreach (name; ["depth", "t-depth", "2q-depth"])
         if (auto depth = name in result.depthBounds) rows ~= metric(name, *depth, name in result.expectedDepths);
     string[] names;

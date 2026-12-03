@@ -32,6 +32,8 @@ string typeName(Type type) {
         case Type.uint_: return "uint";
         case Type.float_: return "float";
         case Type.angle: return "angle";
+        case Type.duration: return "duration";
+        case Type.stretch: return "stretch";
     }
 }
 
@@ -156,6 +158,13 @@ private class Expander {
                 auto items = expression.arguments;
                 auto step = items[1] is null ? "" : expr(items[1], names) ~ ":";
                 return expr(items[0], names) ~ ":" ~ step ~ expr(items[2], names);
+            case ExprKind.timing: return expr(expression.left, names) ~ expression.text;
+            case ExprKind.durationOf:
+                auto previous = source;
+                source = appender!string();
+                scope(exit) source = previous;
+                block(expression.timingBody, names, ReturnFrame.init);
+                return "durationof({\n" ~ source.data ~ "})";
             case ExprKind.call:
                 if (expression.text in definitions)
                     throw new Diagnostic(expression.span, "subroutine calls must be whole expressions, casts or negations");
@@ -254,6 +263,17 @@ private class Expander {
                     break;
                 case Op.reset, Op.barrier:
                     line((stmt.op == Op.reset ? "reset " : "barrier ") ~ wires(stmt.wires, names).join(", ") ~ ";");
+                    break;
+                case Op.delay:
+                    line("delay[" ~ expr(stmt.size, names) ~ "] " ~ wires(stmt.wires, names).join(", ") ~ ";");
+                    break;
+                case Op.nop:
+                    line("nop " ~ wires(stmt.wires, names).join(", ") ~ ";");
+                    break;
+                case Op.box:
+                    line("box" ~ (stmt.size is null ? "" : "[" ~ expr(stmt.size, names) ~ "]") ~ " {");
+                    block(stmt.body, names, frame);
+                    line("}");
                     break;
                 case Op.gate: emitGate(stmt, names); break;
                 case Op.call:

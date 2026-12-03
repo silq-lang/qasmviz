@@ -118,9 +118,9 @@ private struct Lexer {
     }
 }
 
-enum Type { bit, bool_, int_, uint_, float_, angle, qubit }
+enum Type { bit, bool_, int_, uint_, float_, angle, qubit, duration, stretch }
 enum Direction { local, input, output }
-enum ExprKind { name, integer, decimal, boolean, unary, binary, cast_, index, call, bits, range, set }
+enum ExprKind { name, integer, decimal, boolean, unary, binary, cast_, index, call, bits, range, set, timing, durationOf }
 class Expr {
     ExprKind kind;
     Span span;
@@ -129,6 +129,7 @@ class Expr {
     Type castType;
     Expr castWidth;
     Expr[] arguments;
+    Statement[] timingBody;
     uint height;
 
     this(ExprKind kind, Span span, string text, Expr left = null, Expr right = null) {
@@ -156,7 +157,7 @@ struct Formal {
     string name;
 }
 
-enum Op { include, declare, assign, measure, reset, barrier, gate, if_, block, for_, while_, break_, continue_, gateDef, subroutine, call, return_, alias_, switch_ }
+enum Op { include, declare, assign, measure, reset, barrier, gate, if_, block, for_, while_, break_, continue_, gateDef, subroutine, call, return_, alias_, switch_, delay, box, nop }
 struct SwitchArm {
     Expr[] labels;
     Statement[] body;
@@ -268,6 +269,8 @@ private struct Parser {
             case "float": type = Type.float_; return true;
             case "angle": type = Type.angle; return true;
             case "qubit": type = Type.qubit; return true;
+            case "duration": type = Type.duration; return true;
+            case "stretch": type = Type.stretch; return true;
             default: return false;
         }
     }
@@ -493,6 +496,22 @@ private struct Parser {
         } else if (accept("reset")) {
             result = new Statement(Op.reset, span);
             result.wires = [reference()];
+        } else if (accept("delay")) {
+            result = new Statement(Op.delay, span);
+            require("[");
+            result.size = expression();
+            require("]");
+            if (next.text != ";") result.wires = operands();
+        } else if (accept("box")) {
+            result = new Statement(Op.box, span);
+            result.size = width();
+            result.body = block();
+            result.span.end = previous.span.end;
+            return result;
+        } else if (accept("nop")) {
+            needsMinorOne = true;
+            result = new Statement(Op.nop, span);
+            if (next.text != ";") result.wires = operands();
         } else if (accept("barrier")) {
             result = new Statement(Op.barrier, span);
             if (next.text != ";") result.wires = operands();
@@ -578,6 +597,9 @@ private struct Parser {
         } else if (token.kind == Kind.integer || token.kind == Kind.decimal) {
             left = new Expr(token.kind == Kind.integer ? ExprKind.integer : ExprKind.decimal,
                             token.span, token.text);
+            if (next.text == "dt" || next.text == "ns" || next.text == "us" || next.text == "µs" ||
+                next.text == "μs" || next.text == "ms" || next.text == "s")
+                left = new Expr(ExprKind.timing, token.span, take().text, left);
         } else if (token.text == "true" || token.text == "false") {
             left = new Expr(ExprKind.boolean, token.span, token.text);
         } else if (token.kind == Kind.word && readType(token.text, type)) {
@@ -588,6 +610,11 @@ private struct Parser {
             left.castWidth = size;
             if (size !is null && size.height >= left.height) left.height = size.height + 1;
             if (left.height > 256) throw new Diagnostic(token.span, "expression exceeds 256 levels");
+            require(")");
+        } else if (token.text == "durationof") {
+            left = new Expr(ExprKind.durationOf, token.span, token.text);
+            require("(");
+            left.timingBody = block();
             require(")");
         } else if (token.kind == Kind.word) {
             if (next.text == "(") {

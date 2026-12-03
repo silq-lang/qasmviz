@@ -1,8 +1,11 @@
 module classical;
 
 import core.bitop : popcnt;
-import exact : ArithmeticLimit;
+import exact : ArithmeticLimit, Rational;
 import std.bigint : BigInt;
+import std.array : replace;
+import std.conv : to;
+import std.string : indexOf;
 import syntax : Diagnostic, Span;
 
 BigInt digits(string text, uint base, Span where) {
@@ -39,6 +42,22 @@ BigInt integerLiteral(string text, Span where) {
         }
     }
     return digits(text, 10, where);
+}
+
+Rational decimalLiteral(string text, Span where) {
+    text = text.replace("_", "").replace("E", "e");
+    auto exponentAt = text.indexOf('e');
+    long exponent;
+    if (exponentAt >= 0) {
+        try { exponent = to!int(text[exponentAt+1 .. $]); }
+        catch (Exception) { throw new Diagnostic(where, "invalid decimal exponent"); }
+        text = text[0 .. exponentAt];
+    }
+    auto radix = text.indexOf('.');
+    if (radix >= 0) exponent -= text.length - radix - 1;
+    auto n = digits(text.replace(".", ""), 10, where);
+    auto scale = integerPower(BigInt(10), BigInt(exponent < 0 ? -exponent : exponent));
+    return exponent < 0 ? Rational(n, scale) : Rational(n * scale, BigInt(1));
 }
 
 BigInt bitPattern(BigInt input, size_t width) {

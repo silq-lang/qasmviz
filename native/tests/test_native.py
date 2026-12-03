@@ -406,6 +406,33 @@ x a[0]; m=measure a[0]; if(m){cx a[0],b; reset a[0];}"""
             out = json.loads(cli(source, *flags, '--run', '--json').stdout)
             self.assertEqual([state['basis'] for state in out['statevector']], ['11000000000'])
 
+    def test_timing_constraints_survive_lowering_without_changing_the_ideal_state(self):
+        source = """OPENQASM 3.1; include "stdgates.inc";
+qubit[2] q; output duration programmed;
+const duration slot = 1.25us + 250ns;
+stretch wait;
+programmed = slot;
+box[2us] {
+    x q[0];
+    delay[slot] q[0];
+    nop q[1];
+    delay[wait] q[1];
+}
+delay[durationof({ x q[0]; })] q[0];
+"""
+        output = json.loads(cli(source, '--clifford-t', '--run', '--dump', '--show', '--cost', '--json').stdout)
+        self.assertIn('box[2us]', output['qasm3'])
+        self.assertIn('delay[durationof(', output['qasm3'])
+        self.assertIn('Delay(slot)', output['diagram'])
+        self.assertEqual(output['delays'], {'lower': 3, 'upper': 3})
+        self.assertEqual(output['run']['outputs']['programmed'],
+                         {'unit': 'ns', 'value': {'numerator': 1500, 'denominator': 1}})
+        self.assertEqual([entry['basis'] for entry in output['run']['statevector']], ['10'])
+        no_qasm2 = cli(HEADER + 'qubit q; delay[10ns] q;', '--dump2', check=False)
+        self.assertIn('timing constraints', no_qasm2.stderr)
+        failure = cli(HEADER + 'qubit q; delay[-0.01ns] q;', check=False)
+        self.assertIn('nonnegative duration', failure.stderr)
+
     def test_subroutines_borrow_register_views_and_return_measurement_registers(self):
         source = HEADER + """const int pairSize = 2;
 def readPair(qubit[pairSize] wires) -> bit[2] {
