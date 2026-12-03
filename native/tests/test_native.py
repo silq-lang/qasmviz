@@ -287,6 +287,23 @@ if (d) { ccx q[1],q[2],q[0]; ry(pi) q[1]; } else { h q[0]; }"""
             self.assertEqual([entry['basis'] for entry in report['statevector']], ['001'])
             self.assertAlmostEqual(abs(complex(report['statevector'][0]['re'], report['statevector'][0]['im'])), 1)
 
+    def test_swap_prepass_preserves_feedback_and_final_wire_order(self):
+        source = HEADER + """qubit[3] q; bit b;
+x q[0]; b = measure q[0]; if (b) { x q[1]; }
+swap q[0], q[2]; swap q[1], q[2];"""
+        optimized = json.loads(cli(source, '--dump', '--run', '--cost', '--json').stdout)
+        original = json.loads(cli(source, '--no-cancel-swaps', '--dump', '--run', '--cost', '--json').stdout)
+        self.assertIn('measure q[1]', optimized['qasm3'])
+        self.assertNotIn('swap ', optimized['qasm3'])
+        self.assertEqual(optimized['run'], original['run'])
+        self.assertEqual(optimized['run']['clbits'], '1')
+        self.assertEqual([entry['basis'] for entry in optimized['run']['statevector']], ['011'])
+        self.assertEqual(original['gate-counts']['swap'], {'lower': 2, 'upper': 2})
+
+    def test_swap_prepass_keeps_broadcasts_it_cannot_relabel(self):
+        source = HEADER + 'qubit[2] q; h q; swap q[0],q[1];'
+        self.assertIn('swap', cli(source, '--dump').stdout)
+
     def test_run_accounts_for_measurement_projection_and_global_phase(self):
         src = HEADER + """qubit[2] q; bit b; h q[0]; cx q[0],q[1]; b=measure q[0];
 if(b){reset q[0]; x q[1];} gphase(pi/2);"""

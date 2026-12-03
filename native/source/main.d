@@ -100,7 +100,7 @@ int main(string[] args) {
                     case "--cost": cost = true; break;
                     case "--no-cost": noCost = true; break;
                     case "--json": json = true; break;
-                    case "--no-cancel-swaps": break; // The exact lowering preserves all logical swaps.
+                    case "--no-cancel-swaps": options.noCancelSwaps = true; break;
                     default: throw new Exception("unsupported option " ~ arg);
                 }
             } else paths ~= arg;

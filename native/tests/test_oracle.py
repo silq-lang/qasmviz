@@ -148,12 +148,12 @@ class OracleTests(unittest.TestCase):
             expected = Operator(parse(source)).data
             for target, names in bases.items():
                 with self.subTest(target=target, circuit=circuit):
-                    outcome = subprocess.run([BINARY, '--' + target, '--dump'], input=source,
+                    outcome = subprocess.run([BINARY, '--' + target, '--no-cancel-swaps', '--dump'], input=source,
                                              text=True, capture_output=True, check=True)
                     compiled = parse(outcome.stdout)
                     self.assertLessEqual(set(compiled.count_ops()), names)
                     np.testing.assert_allclose(Operator(compiled).data, expected, atol=1e-12, rtol=0)
-                    outcome = subprocess.run([BINARY, '--' + target, '--dump2'], input=source,
+                    outcome = subprocess.run([BINARY, '--' + target, '--no-cancel-swaps', '--dump2'], input=source,
                                              text=True, capture_output=True, check=True)
                     # OpenQASM 2 omits the circuit's overall phase.
                     self.assertTrue(Operator(qasm2.loads(outcome.stdout, strict=True)).equiv(Operator(expected)))
@@ -205,7 +205,7 @@ class OracleTests(unittest.TestCase):
         for gate in gates:
             with self.subTest(gate=gate):
                 source = 'OPENQASM 3.0; include "stdgates.inc"; qubit[3] q; ' + gate + ';'
-                outcome = subprocess.run([BINARY, '--clifford-t', '--dump'], input=source,
+                outcome = subprocess.run([BINARY, '--clifford-t', '--no-cancel-swaps', '--dump'], input=source,
                                          text=True, capture_output=True, check=True)
                 compiled = parse(outcome.stdout)
                 self.assertLessEqual(set(compiled.count_ops()), {'h', 's', 'sdg', 't', 'tdg', 'cx'})

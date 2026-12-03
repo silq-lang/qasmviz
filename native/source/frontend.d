@@ -140,7 +140,7 @@ private struct Edit {
 }
 
 struct Options {
-    bool cliffordT, simulate, dump2, show, defaultShow;
+    bool cliffordT, simulate, dump2, show, defaultShow, noCancelSwaps;
     long folding = -1;
     CliffordBasis basis;
     NativeTarget hardware;
@@ -166,6 +166,7 @@ private class Frontend {
     CliffordBasis canonical;
     size_t emitted, variants, loopDepth, executed, readySlots, scheduleWork;
     size_t logicalWidth;
+    size_t lastQubitDeclaration;
     string fezDeclarations;
     bool cliffordT() const { return options.cliffordT; }
     bool targeted() const { return cliffordT || options.hardware.flag.length; }
@@ -180,6 +181,7 @@ private class Frontend {
     Binding[] bitRegisters;
     size_t[][Statement] effectSets;
     size_t[BigInt][Statement] switchLabels;
+    bool[string] localNames;
 
 
     this(Program program, Options options) {
@@ -194,6 +196,15 @@ private class Frontend {
         block(program.statements, result.counts);
         if (options.maxWidth && result.width > options.maxWidth)
             throw new Exception(format!"circuit uses %s qubits, exceeding --width %s"(result.width, options.maxWidth));
+        if (!options.noCancelSwaps) {
+            auto optimized = cancelSwaps();
+            if (optimized.length) {
+                auto next = options;
+                next.noCancelSwaps = true;
+                next.hardware.layout = null;
+                return new Frontend(parse(optimized), next).run();
+            }
+        }
         logicalWidth = result.width;
         if (options.hardware.layout !is null) result.width = options.hardware.layout.width;
         if (result.width == 1) singleWireBounds();
@@ -233,6 +244,71 @@ private class Frontend {
             catch (DrawingUnavailable exc) { if (options.show) throw exc; }
         }
         return result;
+    }
+
+    string cancelSwaps() {
+        // Only unconditional swaps can be propagated to the all-zero entry
+        // state. Remap the earlier branch bodies while leaving their classical
+        // operands and scopes intact.
+        Wire[size_t] permutation;
+        Edit[] changes;
+        auto statics = new Shot();
+        Wire scalar(Reference operand) {
+            if (auto selected = operand.span.begin in selections) {
+                if ((*selected).length == 1) return (*selected)[0];
+                throw new AnalysisUnavailable();
+            }
+            auto binding = operands[operand.span.begin];
+            if (operand.index !is null) return boundWire(binding, offsetOf(operand, binding, statics));
+            if (binding.size != 1) throw new AnalysisUnavailable();
+            return boundWire(binding, 0);
+        }
+
+        void remap(Statement stmt) {
+            if (stmt.op != Op.alias_) {
+                foreach (operand; stmt.wires) {
+                    auto original = scalar(operand);
+                    if (auto wire = original.id in permutation) {
+                        import std.string : indexOf;
+                        auto subscript = wire.text.indexOf('[');
+                        auto name = subscript < 0 ? wire.text : wire.text[0 .. subscript];
+                        if (name in localNames) throw new AnalysisUnavailable();
+                        if (operand.span.begin < lastQubitDeclaration) throw new AnalysisUnavailable();
+                        changes ~= Edit(operand.span, wire.text);
+                    }
+                }
+            }
+            foreach (child; stmt.body) remap(child);
+            foreach (child; stmt.alternative) remap(child);
+            foreach (arm; stmt.cases) foreach (child; arm.body) remap(child);
+        }
+
+        try {
+            foreach_reverse (stmt; program.statements) {
+                if (stmt.op == Op.gate && stmt.name == "swap" && !stmt.modifier.length) {
+                    auto a = scalar(stmt.wires[0]), b = scalar(stmt.wires[1]);
+                    auto left = permutation.get(a.id, a), right = permutation.get(b.id, b);
+                    if (right.id == a.id) permutation.remove(a.id);
+                    else permutation[a.id] = right;
+                    if (left.id == b.id) permutation.remove(b.id);
+                    else permutation[b.id] = left;
+                    changes ~= Edit(stmt.span, "");
+                } else if (permutation.length) remap(stmt);
+            }
+        } catch (AnalysisUnavailable) {
+            return "";
+        }
+        if (!changes.length) return "";
+        changes.sort!((a, b) => a.span.begin < b.span.begin);
+        auto output = appender!string();
+        size_t cursor;
+        foreach (change; changes) {
+            output.put(program.source[cursor .. change.span.begin]);
+            output.put(change.text);
+            cursor = change.span.end;
+        }
+        output.put(program.source[cursor .. $]);
+        return output.data;
     }
 
     void prepareFez() {
@@ -759,6 +835,7 @@ private class Frontend {
         }
         binding.size = binding.wireView.length;
         scopes[$-1][stmt.name] = binding;
+        if (scopes.length > 1) localNames[stmt.name] = true;
     }
 
     void checkMeasurement(Reference operand, Reference target, bool hasTarget) {
@@ -939,6 +1016,7 @@ private class Frontend {
             checkExpr(stmt.last);
             foreach (value; stmt.loopValues) checkExpr(value);
             auto iterator = new Binding;
+            localNames[stmt.name] = true;
             iterator.name = stmt.name;
             iterator.readySlot = readySlots++;
             iterator.type = stmt.type;
@@ -1010,6 +1088,7 @@ private class Frontend {
                 throw new Diagnostic(stmt.span, "qubits require uninitialized global declarations");
             binding.first = result.width;
             result.width += binding.size;
+            lastQubitDeclaration = stmt.span.end;
             if (options.hardware.layout !is null) edits ~= Edit(stmt.span, "");
         } else {
             binding.readySlot = readySlots;
@@ -1062,6 +1141,7 @@ private class Frontend {
             }
         }
         scopes[$-1][stmt.name] = binding;
+        if (scopes.length > 1) localNames[stmt.name] = true;
         destinations[stmt] = binding;
         if (stmt.wires.length) {
             checkMeasurement(stmt.wires[0], Reference(stmt.span, stmt.name), true);
