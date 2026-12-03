@@ -244,6 +244,26 @@ m[0:2:2] = "11";"""
         self.assertIn('measure q[0] -> c[3];', qasm2)
         self.assertIn('measure q[1] -> c[1];', qasm2)
 
+    def test_runtime_index_sets_select_measurements_resets_and_broadcast_gates(self):
+        source = HEADER + """qubit[6] q; bit[6] result;
+x q[0]; bit selector = measure q[0]; int n = int(selector);
+x q[{n,3}];
+result[{n,4}] = measure q[{3,n}];
+reset q[{3,n}];
+if (result[1] && result[4]) {
+    x q[{n+1,4}];
+    cx q[{n+1,4}], q[{3,5}];
+}
+"""
+        for flags in ([], ['--clifford-t']):
+            report = json.loads(cli(source, *flags, '--run', '--dump', '--cost', '--json').stdout)
+            self.assertEqual([entry['basis'] for entry in report['run']['statevector']], ['101111'])
+            self.assertEqual(report['measurements'], {'lower': 3, 'upper': 3})
+            self.assertEqual(report['resets'], {'lower': 2, 'upper': 2})
+            self.assertIn('result[{n,4}] = measure q[{3,n}];', report['qasm3'])
+        duplicate = HEADER + 'qubit[2] q; int n = 0; reset q[{0,n}];'
+        self.assertIn('duplicate index', cli(duplicate, '--run', check=False).stderr)
+
     def test_classical_aliases_share_the_original_measurement_storage(self):
         preparation = HEADER + """qubit[3] q; bit[2] pair; bit separate;
 let flags = pair[1] ++ separate;

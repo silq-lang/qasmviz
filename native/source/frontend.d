@@ -1332,23 +1332,15 @@ private class Frontend {
         return Wire(binding.first + offset, text);
     }
 
-    Wire[] quantumSelection(Reference operand, Binding binding) {
-        if (auto cached = operand.span.begin in selections) return *cached;
-        if (!binding.array) throw new Diagnostic(operand.span, "cannot slice a scalar qubit");
+    Wire[] selectedWires(Reference operand, Binding binding, Shot shot) {
         Wire[] selected;
-        try {
-            foreach (offset; selectionOffsets(operand.index, binding.size, null)) selected ~= boundWire(binding, offset);
-        } catch (AnalysisUnavailable) {
-            throw new Diagnostic(operand.span, "quantum selections need a statically sized index set");
-        }
-        return selections[operand.span.begin] = selected;
+        foreach (offset; selectionOffsets(operand.index, binding.size, shot)) selected ~= boundWire(binding, offset);
+        return selected;
     }
 
     size_t[] selectionOffsets(Expr subscript, size_t width, Shot shot) {
         if (!width) throw new Diagnostic(subscript.span, "cannot slice an object without a bit width");
-        size_t offset(Expr item) {
-            return shot is null ? staticOffset(item, width) : arrayIndex(item, width, shot);
-        }
+        size_t offset(Expr item) { return arrayIndex(item, width, shot); }
         size_t[] selected;
         if (subscript.kind == ExprKind.set) {
             bool[size_t] seen;
@@ -1382,6 +1374,7 @@ private class Frontend {
     size_t[] readoutOffsets(Reference operand, Binding binding, Shot shot) {
         if (binding is null) return [];
         if (auto offsets = operand.span.begin in bitSelections) return *offsets;
+        if (slice(operand.index)) return selectionOffsets(operand.index, binding.size, shot);
         if (operand.index !is null) return [offsetOf(operand, binding, shot)];
         auto offsets = new size_t[binding.size];
         foreach (i, ref offset; offsets) offset = i;
@@ -1459,14 +1452,26 @@ private class Frontend {
         checkExpr(operand.index);
         if (operand.index !is null) {
             if (slice(operand.index)) {
-                if (type == Type.qubit) return quantumSelection(operand, binding).length;
-                if (!binding.array) throw new Diagnostic(operand.span, "cannot slice a scalar bit");
+                if (!binding.array) throw new Diagnostic(operand.span, "cannot slice a scalar operand");
                 try {
-                    auto offsets = selectionOffsets(operand.index, binding.size, null);
-                    bitSelections[operand.span.begin] = offsets;
-                    return offsets.length;
+                    if (type == Type.qubit) {
+                        if (auto cached = operand.span.begin in selections) return cached.length;
+                        auto wires = selectedWires(operand, binding, null);
+                        selections[operand.span.begin] = wires;
+                        return wires.length;
+                    } else {
+                        if (auto cached = operand.span.begin in bitSelections) return cached.length;
+                        auto offsets = selectionOffsets(operand.index, binding.size, null);
+                        bitSelections[operand.span.begin] = offsets;
+                        return offsets.length;
+                    }
                 } catch (AnalysisUnavailable) {
-                    throw new Diagnostic(operand.span, "measurement destinations need a statically sized bit selection");
+                    if (operand.index.kind == ExprKind.set) {
+                        auto size = operand.index.arguments.length;
+                        if (size > binding.size) throw new Diagnostic(operand.span, "index set is larger than its register");
+                        return size;
+                    }
+                    throw new Diagnostic(operand.span, "operand needs a statically sized selection");
                 }
             }
             if (known(operand.index) !is null) index(operand, binding);
@@ -1500,6 +1505,9 @@ private class Frontend {
             if (operand.name.isPhysical) throw new Diagnostic(operand.span, "a physical qubit cannot be aliased");
             auto size = operandSize(operand, binding.type);
             auto underlying = requireBinding(operand);
+            if (operand.index !is null && (slice(operand.index) ?
+                operand.span.begin !in selections && operand.span.begin !in bitSelections : known(operand.index) is null))
+                throw new Diagnostic(operand.span, "alias requires a static selection");
             binding.array |= operand.index is null ? underlying.array : slice(operand.index);
             if (binding.wireView.length + binding.bitView.length + size > 1_000_000)
                 throw new Diagnostic(stmt.span, "alias exceeds one million entries");
@@ -3030,6 +3038,18 @@ private class Frontend {
     }
 
     string lower(Statement stmt, size_t copies, ref Bound[string] counts) {
+        size_t[] temporary;
+        scope(exit) foreach (offset; temporary) selections.remove(offset);
+        foreach (operand; stmt.wires) {
+            auto offset = operand.span.begin;
+            if (!slice(operand.index) || offset in selections) continue;
+            try {
+                selections[offset] = selectedWires(operand, requireBinding(operand), null);
+                temporary ~= offset;
+            } catch (AnalysisUnavailable) {
+                throw new SynthesisError(operand.span, "gate selection needs finite classical indices");
+            }
+        }
         validateBroadcast(stmt, copies);
         auto angles = anglesOf(stmt);
         auto replacement = appender!string;
@@ -3676,11 +3696,13 @@ private class Frontend {
                         next ~= readout(stmt, shot);
                         continue;
                     case Op.reset:
+                        auto wires = runtimeWires(stmt.wires[0], shot);
                         if (shot.simulation !is null) {
-                            foreach (wire; runtimeWires(stmt.wires[0], shot)) shot.simulation.reset(wire);
+                            foreach (wire; wires) shot.simulation.reset(wire);
                             break;
                         }
-                        next ~= measureAll(stmt.wires[0], null, [], shot, true);
+                        shot.clock.sync(wires, guardBits(stmt.wires[0].index, shot));
+                        next ~= measureAll(wires, null, [], shot, true);
                         continue;
                     case Op.assign:
                         store(stmt, shot);
@@ -4086,15 +4108,22 @@ private class Frontend {
 
     void chargeWires(Reference operand, Binding binding) {
         if (auto view = operand.span.begin in selections) spendSchedule((*view).length);
+        else if (operand.index !is null && operand.index.kind == ExprKind.set)
+            spendSchedule(operand.index.arguments.length);
         else spendSchedule(operand.index is null ? binding.size : 1);
     }
 
     size_t[] runtimeWires(Reference operand, Shot shot, bool budgeted = false) {
-        auto address = operands[operand.span.begin];
+        auto address = operands.get(operand.span.begin, null);
+        if (address is null) throw new AnalysisUnavailable();
         if (budgeted) chargeWires(operand, address);
         size_t[] result;
         if (auto view = operand.span.begin in selections) {
             foreach (wire; *view) result ~= wire.id;
+            return result;
+        }
+        if (slice(operand.index)) {
+            foreach (wire; selectedWires(operand, address, shot)) result ~= wire.id;
             return result;
         }
         if (operand.index !is null) return [boundWire(address, offsetOf(operand, address, shot)).id];
@@ -4618,9 +4647,9 @@ private class Frontend {
         }
     }
 
-    Shot[] measureAll(Reference operand, Binding target, size_t[] offsets, Shot first, bool reset) {
+    Shot[] measureAll(size_t[] wires, Binding target, size_t[] offsets, Shot first, bool reset) {
         Shot[] paths = [first];
-        foreach (i, wire; runtimeWires(operand, first)) {
+        foreach (i, wire; wires) {
             Shot[] next;
             foreach (shot; paths) {
                 if (reset) {
@@ -4649,14 +4678,17 @@ private class Frontend {
     Shot[] readout(Statement stmt, Shot shot) {
         auto target = destinations.get(stmt, null);
         auto offsets = readoutOffsets(stmt.target, target, shot);
+        auto wires = runtimeWires(stmt.wires[0], shot);
         if (shot.simulation !is null) {
-            foreach (i, wire; runtimeWires(stmt.wires[0], shot)) {
+            foreach (i, wire; wires) {
                 auto measured = shot.simulation.measure(wire);
                 if (target !is null) writeBit(target, offsets[i], measured, shot);
             }
             return [shot];
         }
-        return measureAll(stmt.wires[0], target, offsets, shot, false);
+        auto dependencies = guardBits(stmt.wires[0].index, shot) ~ guardBits(stmt.target.index, shot);
+        shot.clock.sync(wires, dependencies);
+        return measureAll(wires, target, offsets, shot, false);
     }
 
 }
