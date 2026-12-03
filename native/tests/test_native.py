@@ -192,6 +192,25 @@ m[0:2:2] = "11";"""
         self.assertIn('measure q[0] -> c[3];', qasm2)
         self.assertIn('measure q[1] -> c[1];', qasm2)
 
+    def test_classical_aliases_share_the_original_measurement_storage(self):
+        preparation = HEADER + """qubit[3] q; bit[2] pair; bit separate;
+let flags = pair[1] ++ separate;
+let active = flags[0];
+x q[0]; flags = measure q[0:1];"""
+        source = preparation + """
+separate = active;
+if (flags == "11") { x q[2]; }
+p(pi/4 * int(active)) q[1];
+"""
+        report = json.loads(cli(source, '--clifford-t', '--dump', '--run', '--cost', '--json').stdout)
+        self.assertEqual(report['clbits'], 3)
+        self.assertEqual(report['run']['clbits'], '110')
+        self.assertEqual([row['basis'] for row in report['run']['statevector']], ['101'])
+        self.assertIn('if (active)', report['qasm3'])
+        qasm2 = cli(preparation, '--dump2').stdout
+        self.assertIn('measure q[0] -> c[1];', qasm2)
+        self.assertIn('measure q[1] -> c1[0];', qasm2)
+
     def test_sized_bit_arithmetic_in_measurement_feedback(self):
         program = HEADER + """qubit[2] q; bit m;
 const bit[4] mask = "01_00";
