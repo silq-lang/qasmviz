@@ -13,7 +13,7 @@ import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, can
 import host : HostLibrary;
 import matrix_lowering : lowerMatrix;
 import syntax;
-import target : NativeTarget, namedTargetGates, targetDefinitions;
+import target : NativeTarget, ParametricGate, namedTargetGates, targetDefinitions;
 import simulation : Statevector;
 import schedule : Clock, Layer, LayerKind, Metric, ScheduleNode, guardWidthLimit;
 import qasm2 : Qasm2Writer, Qasm2ExportError;
@@ -348,6 +348,7 @@ private class Frontend {
     Statement[size_t] physicalMeasureCalibrations;
     bool[Statement] calibratedMeasurements;
     PoweredDefinition[string] poweredDefinitions;
+    ParametricGate[][Statement] parametricGates;
     bool[string] localNames;
 
 
@@ -670,6 +671,10 @@ private class Frontend {
         string[] arguments;
         foreach (value; primitive.parameters) arguments ~= format!"%.17g"(value);
         return primitive.name ~ "(" ~ arguments.join(", ") ~ ")";
+    }
+
+    static string parametricLabel(ParametricGate gate) {
+        return gate.name ~ (gate.arguments.length ? "(" ~ gate.arguments.join(", ") ~ ")" : "");
     }
 
     Binding lookup(string name) {
@@ -3938,6 +3943,15 @@ private class Frontend {
             domains = plan(runtime);
             if (!domains.length) return "";
         } catch (SynthesisError exc) {
+            if (auto recipe = parametricSingle(stmt)) {
+                auto wire = stmt.wires[0];
+                bool indirect = wire.index !is null && wire.span.begin !in selections && known(wire.index) is null;
+                if (!indirect || !options.hardware.isFez && symbolicOperands(stmt)) {
+                    auto output = lower(stmt, counts, indirect, recipe);
+                    parametricGates[stmt] = recipe;
+                    return output;
+                }
+            }
             if (!targeted || !canKeepAddresses())
                 throw exc;
             // The portable gate identities also hold on a runtime-selected
@@ -4018,6 +4032,27 @@ private class Frontend {
             if (!domains.length && parameters.length) return "";
             return compile(0, counts);
         }
+    }
+
+    bool realGateParameter(Expr expression) {
+        auto value = known(expression);
+        if (value !is null) return value.finite && !value.timing && !value.complexValue;
+        if (expression.kind == ExprKind.name) {
+            auto binding = reads.get(expression, null);
+            return binding !is null && !binding.dimensions.length &&
+                [Type.int_, Type.uint_, Type.float_, Type.bool_, Type.bit].canFind(binding.type);
+        }
+        if (expression.kind == ExprKind.unary && expression.text == "-") return realGateParameter(expression.left);
+        return expression.kind == ExprKind.binary && ["+", "-", "*", "/", "%"].canFind(expression.text) &&
+            realGateParameter(expression.left) && realGateParameter(expression.right);
+    }
+
+    ParametricGate[] parametricSingle(Statement stmt) {
+        if (!options.hardware.flag.length || stmt.wires.length != 1 || stmt.modifier.length || stmt.modifiers.length ||
+            stmt.arguments.canFind!(argument => !realGateParameter(argument))) return [];
+        string[] arguments;
+        foreach (arg; stmt.arguments) arguments ~= program.source[arg.span.begin .. arg.span.end];
+        return options.hardware.parametricSingle(canonicalName(stmt.name), arguments);
     }
 
     Rational* phaseCoefficient(Expr expression, Binding variable) {
@@ -4401,7 +4436,7 @@ private class Frontend {
         return opening.data;
     }
 
-    string lower(Statement stmt, ref Bound[string] counts, bool symbolic = false) {
+    string lower(Statement stmt, ref Bound[string] counts, bool symbolic = false, ParametricGate[] recipe = null) {
         size_t[] temporary;
         scope(exit) foreach (offset; temporary) selections.remove(offset);
         size_t[string] symbols;
@@ -4471,33 +4506,41 @@ private class Frontend {
             countRawGate(stmt, Bound(copies, copies), counts);
             return "";
         }
-        auto arguments = gateArguments(stmt);
+        auto arguments = recipe.length ? GateArguments.init : gateArguments(stmt);
         auto replacement = appender!string;
+        void emit(string name, string label, Wire[] operands, long weight) {
+            if (++emitted > 1_000_000)
+                throw new SynthesisError(stmt.span, "compiled output exceeds one million operations");
+            if (name == "gphase") {
+                replacement.put(label ~ ";\n");
+                return;
+            }
+            string[] names;
+            foreach (wire; operands) names ~= wire.text;
+            replacement.put(format!"%s %s;\n"(label, names.join(", ")));
+            if (weight < 0) {
+                add(counts, "t-count", 0);
+                counts["t-count"].unknownUpper = true;
+            } else if (weight) add(counts, "t-count", cast(ulong) weight);
+            addGate(counts, name, operands.length, 1);
+            addedGates = true;
+            if (nonstandardCliffords.canFind(name) || namedTargetGates.canFind(name)) definitionsNeeded[name] = true;
+        }
         foreach (i; 0 .. copies) {
             Wire[] wires;
             foreach (operand; stmt.wires) wires ~= wireAt(operand, i);
+            if (recipe.length) {
+                foreach (step; recipe) {
+                    emit(step.name, parametricLabel(step), wires, step.arguments.length ? -1 : 0);
+                }
+                continue;
+            }
             auto operations = decompose(stmt, arguments, wires);
             if (!operations.length) return "";
             foreach (primitive; operations) {
-                if (++emitted > 1_000_000)
-                    throw new SynthesisError(stmt.span, "compiled output exceeds one million operations");
                 if (primitive.name == "gphase") {
-                    replacement.put(format!"gphase(%s);\n"(unshadowedPhase(primitive.phase)));
-                } else {
-                    string[] names;
-                    foreach (wire; primitive.wires) names ~= wire.text;
-                    replacement.put(format!"%s %s;\n"(primitiveLabel(primitive), names.join(", ")));
-                    auto weight = primitiveT(primitive);
-                    if (weight < 0) {
-                        add(counts, "t-count", 0);
-                        counts["t-count"].unknownUpper = true;
-                    }
-                    else if (weight) add(counts, "t-count", cast(ulong) weight);
-                    addGate(counts, primitive.name, primitive.wires.length, 1);
-                    addedGates = true;
-                    if (nonstandardCliffords.canFind(primitive.name) || namedTargetGates.canFind(primitive.name))
-                        definitionsNeeded[primitive.name] = true;
-                }
+                    emit("gphase", format!"gphase(%s)"(unshadowedPhase(primitive.phase)), [], 0);
+                } else emit(primitive.name, primitiveLabel(primitive), primitive.wires, primitiveT(primitive));
             }
         }
         if (!loop.length) return replacement.data;
@@ -4948,6 +4991,17 @@ private class Frontend {
                     if (!stmt.wires.length) break;
                     node = new ScheduleNode(LayerKind.gates);
                     visitGate(stmt, statics, (ids, operandList) {
+                        if (auto recipe = stmt in parametricGates) {
+                            spendSchedule(recipe.length);
+                            foreach (step; *recipe) if (step.name != "gphase") {
+                                auto unknown = step.arguments.length != 0;
+                                node.layers ~= Layer.operation(ids, 0, unknown);
+                                countNodeGate(node.counts, step.name, ids.length);
+                                node.unknownT |= unknown;
+                            }
+                            node.events ~= Primitive(diagonal(stmt.name) ? "diagonal" : "unsupported", operandList);
+                            return;
+                        }
                         Primitive[] lowered;
                         GateArguments arguments;
                         bool unknown;
@@ -6031,6 +6085,9 @@ private class Frontend {
                                     foreach_reverse (mod; stmt.modifiers)
                                         label = (mod.parameter is null ? mod.name : "pow(" ~ text(mod.parameter.span) ~ ")") ~ " @ " ~ label;
                                     diagram.gate(label, ids, stmt.modifier);
+                                } else if (auto recipe = stmt in parametricGates) {
+                                    foreach (step; *recipe)
+                                        if (step.name != "gphase") diagram.gate(parametricLabel(step), ids);
                                 } else foreach (gate; decompose(stmt, gateArguments(stmt, statics), wireList)) {
                                     if (gate.name == "gphase") continue;
                                     size_t[] wires;

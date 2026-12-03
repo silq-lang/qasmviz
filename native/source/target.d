@@ -3,7 +3,7 @@ module target;
 import gates : Angle, Primitive, Synthesis, SynthesisError, Wire;
 import routing : FezLayout;
 import syntax : Span;
-import unitary : Euler, euler, unitary;
+import unitary : Euler, euler, piLiteral, unitary;
 import std.format : format;
 import std.math : PI, abs, fmod, remainder;
 import std.algorithm : canFind;
@@ -19,6 +19,11 @@ struct PulseBasis {
     bool isVirtual(string name) const {
         return virtualZ && ["rz", "p", "u1", "id"].canFind(name);
     }
+}
+
+struct ParametricGate {
+    string name;
+    string[] arguments;
 }
 
 struct NativeTarget {
@@ -49,6 +54,92 @@ struct NativeTarget {
         auto routed = Rebase(this, span);
         foreach (operation; compiler.operations) routed.route(operation);
         return routed.operations;
+    }
+
+    ParametricGate[] parametricSingle(string name, string[] arguments) const {
+        if (!flag.length || !["rx", "ry", "rz", "p", "u1", "U", "u2", "u3"].canFind(name)) return [];
+        ParametricGate[] gates;
+        enum halfPi = "(" ~ piLiteral ~ "/2)";
+        void emit(string name, string[] values) { gates ~= ParametricGate(name, values); }
+        void phase(string amount) { emit("gphase", [amount]); }
+        void equatorial(string angle, string axis) {
+            auto gate = single == Single.r ? "r" : single == Single.prx ? "prx" : "phasedx";
+            emit(gate, [angle ~ "/" ~ piLiteral, axis ~ "/" ~ piLiteral]);
+        }
+        void rz(string angle) {
+            switch (single) {
+                case Single.u, Single.u3:
+                    emit("u3", ["0", "0", angle]);
+                    phase("-" ~ angle ~ "/2");
+                    break;
+                case Single.phxz: emit("phxz", ["0", "0", angle ~ "/" ~ piLiteral]); break;
+                case Single.r, Single.prx:
+                    equatorial(piLiteral, "0");
+                    equatorial(piLiteral, "(" ~ angle ~ "/2)");
+                    phase(piLiteral);
+                    break;
+                case Single.ion:
+                    emit("gpi", ["0"]);
+                    emit("gpi", [angle ~ "/(4*" ~ piLiteral ~ ")"]);
+                    break;
+                default: emit("rz", [angle]); break;
+            }
+        }
+        void rx(string angle) {
+            final switch (single) {
+                case Single.u, Single.u3: emit("u3", [angle, "-" ~ halfPi, halfPi]); break;
+                case Single.rzRx: emit("rx", [angle]); break;
+                case Single.phxz: emit("phxz", ["0", angle ~ "/" ~ piLiteral, "0"]); break;
+                case Single.r, Single.prx, Single.phasedX: equatorial(angle, "0"); break;
+                case Single.ion:
+                    emit("gpi2", ["0.75"]);
+                    rz(angle);
+                    emit("gpi2", ["0.25"]);
+                    break;
+                case Single.rzSx:
+                    rz(halfPi);
+                    emit("sx", []);
+                    rz("(" ~ angle ~ "-" ~ piLiteral ~ ")");
+                    emit("sx", []);
+                    rz(halfPi);
+                    phase("-" ~ halfPi);
+                    break;
+            }
+        }
+        void euler(string theta, string phi, string lambda, bool openQasmU) {
+            if (single == Single.u || single == Single.u3) {
+                emit("u3", [theta, phi, lambda]);
+                if (openQasmU) phase(theta ~ "/2");
+                return;
+            }
+            auto z = "(" ~ phi ~ "+" ~ lambda ~ ")";
+            if (single == Single.phxz) {
+                emit("phxz", ["0.5-" ~ lambda ~ "/" ~ piLiteral, theta ~ "/" ~ piLiteral, z ~ "/" ~ piLiteral]);
+            } else if ([Single.r, Single.prx, Single.phasedX].canFind(single)) {
+                equatorial(theta, "(" ~ halfPi ~ "-" ~ lambda ~ ")");
+                rz(z);
+            } else {
+                rz("(" ~ lambda ~ "-" ~ halfPi ~ ")");
+                rx(theta);
+                rz("(" ~ phi ~ "+" ~ halfPi ~ ")");
+            }
+            phase(openQasmU ? "(" ~ theta ~ "+" ~ z ~ ")/2" : z ~ "/2");
+        }
+
+        string arg(size_t i) { return "float[64](" ~ arguments[i] ~ ")"; }
+        switch (name) {
+            case "rx": rx(arg(0)); break;
+            case "ry": euler(arg(0), "0", "0", false); break;
+            case "rz": rz(arg(0)); break;
+            case "p", "u1":
+                if (single == Single.u || single == Single.u3) emit("u3", ["0", "0", arg(0)]);
+                else { rz(arg(0)); phase(arg(0) ~ "/2"); }
+                break;
+            case "u2": euler(halfPi, arg(0), arg(1), false); break;
+            case "U", "u3": euler(arg(0), arg(1), arg(2), name == "U"); break;
+            default: assert(0);
+        }
+        return gates;
     }
 }
 

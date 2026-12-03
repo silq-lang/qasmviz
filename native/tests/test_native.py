@@ -69,6 +69,26 @@ rz(pi/2+cycles*pi/4) q[0];
         invalid = source.replace('cycles*pi/4)', 'cycles*cycles*pi/4)')
         self.assertIn('finite classical domain', cli(invalid, '--clifford-t', '--dump', check=False).stderr)
 
+    def test_hardware_single_qubit_rotations_can_keep_runtime_parameters(self):
+        source = HEADER + """input float[64] theta; qubit[5] q;
+rx(theta+0.125) q[0]; ry(theta) q[1]; h q[2]; rz(theta) q[2];
+x q[3]; p(theta) q[3]; U(theta,theta/2,-theta) q[4];
+"""
+        targets = ['--cx-u', '--tk2', '--cx-rx', '--cz-sx', '--aqt', '--iqm', '--quantinuum-h',
+                   '--google-sycamore', '--ionq-aria']
+        run_flags = ('--input=theta=-0.63', '--run', '--json')
+        original = json.loads(cli(source, *run_flags).stdout)['statevector']
+        for target in targets:
+            with self.subTest(target=target):
+                report = json.loads(cli(source, target, '--dump', '--cost', '--show', '--json').stdout)
+                self.assertIn('float[64](theta', report['qasm3'])
+                self.assertIn('float[64](theta', report['diagram'])
+                self.assertIsNotNone(report['depth'])
+                actual = json.loads(cli(report['qasm3'], *run_flags).stdout)['statevector']
+                for a, b in zip(original, actual, strict=True):
+                    self.assertEqual(a['basis'], b['basis'])
+                    self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']))
+
     def test_quantum_array_declarations_are_equivalent_to_registers(self):
         body = """const int width_ = 2;
 def flip(qubit[2] wires) { x wires; }
