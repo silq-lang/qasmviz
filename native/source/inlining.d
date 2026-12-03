@@ -16,8 +16,12 @@ private bool scalarIndex(Expr index) {
 
 private bool needsExpansion(Statement[] statements, bool legacyU) {
     foreach (stmt; statements) {
-        if (stmt.op == Op.alias_ && stmt.wires.length == 1 && scalarIndex(stmt.wires[0].index) &&
-            stmt.wires[0].index.kind != ExprKind.integer) return true;
+        if (stmt.op == Op.alias_ && stmt.wires.length == 1) {
+            auto index = stmt.wires[0].index;
+            if (scalarIndex(index) && index.kind != ExprKind.integer ||
+                index !is null && index.kind == ExprKind.set &&
+                index.arguments.canFind!(item => item.kind != ExprKind.integer)) return true;
+        }
         if (stmt.op == Op.subroutine || stmt.op == Op.gateDef || stmt.modifiers.length ||
             (legacyU && stmt.op == Op.gate && stmt.name == "U") ||
             needsExpansion(stmt.body, legacyU) || needsExpansion(stmt.alternative, legacyU)) return true;
@@ -68,6 +72,8 @@ private struct Name {
     QubitRegion[] qubits;
     bool scalarSelection;
     string[] capturedArrayIndices;
+    string[] capturedRegisterIndices;
+    size_t capturedRegisterWidth;
 }
 
 private struct QubitRegion {
@@ -306,6 +312,12 @@ private class Expander {
     string selected(string name, Expr index, Span span, Name[string] names, bool runtime = false, bool snapshot = false) {
         auto actual = visibleName(name, span, names);
         if (actual.arrayView.length) return renderArrayView(actual, index, span, names, runtime, snapshot);
+        if (actual.capturedRegisterIndices.length) {
+            if (scalarIndex(index))
+                return actual.text ~ "[" ~ capturedRegisterIndex(actual, index, names, runtime, snapshot) ~ "]";
+            auto indices = capturedRegisterIndices(actual, index, names, runtime, snapshot);
+            return actual.text ~ "[{" ~ indices.join(", ") ~ "}]";
+        }
         if (index is null) return actual.text;
         if (actual.boundElement)
             throw new Diagnostic(span, "cannot index a scalar qubit parameter");
@@ -387,7 +399,7 @@ private class Expander {
                     declared.constantDeclaration = stmt.constant;
                     if (stmt.constant && (stmt.type == Type.int_ || stmt.type == Type.uint_))
                         declared.constantInteger = integerConstant(stmt.value, names);
-                    if (stmt.type == Type.qubit && stmt.size !is null)
+                    if ((stmt.type == Type.qubit || stmt.type == Type.bit) && stmt.size !is null)
                         declared.extent = registerExtent(stmt.size, names);
                     if (stmt.type == Type.qubit && (stmt.size is null || declared.extent))
                         declared.qubits = [QubitRegion(binding, IndexSpan(0, 1, declared.extent ? declared.extent : 1))];
@@ -402,7 +414,7 @@ private class Expander {
                     if (stmt.name in locals || top && stmt.name in definitions)
                         throw new Diagnostic(stmt.span, "duplicate declaration of " ~ stmt.name);
                     locals[stmt.name] = true;
-                    if (captureScalarAlias(stmt, names)) break;
+                    if (captureSetAlias(stmt, names) || captureScalarAlias(stmt, names)) break;
                     auto binding = top ? stmt.name : fresh();
                     annotate(stmt);
                     line("let " ~ binding ~ " = " ~ wires(stmt.wires, names).join(" ++ ") ~ ";");
@@ -412,7 +424,7 @@ private class Expander {
                         (first.index is null ? source.register :
                             first.index.kind == ExprKind.range || first.index.kind == ExprKind.set);
                     auto aliased = Name(binding, source.type, array);
-                    if (source.type == Type.qubit && array) {
+                    if ((source.type == Type.qubit || source.type == Type.bit) && array) {
                         size_t length;
                         foreach (part; stmt.wires) {
                             auto width = selectedExtent(part, names);
@@ -580,24 +592,110 @@ private class Expander {
             names[stmt.name] = base;
             return true;
         }
-        if ((base.type != Type.qubit && base.type != Type.bit) || !base.register ||
-            !scalarIndex(operand.index) || integerConstant(operand.index, names) !is null) return false;
+        if ((base.type != Type.qubit && base.type != Type.bit) || !base.register || !scalarIndex(operand.index) ||
+            !base.capturedRegisterIndices.length && integerConstant(operand.index, names) !is null) return false;
         // A reference must retain its selected element after the index variable changes.
         auto snapshot = fresh();
         if (stmt.annotations.length) {
             line("int " ~ snapshot ~ ";");
             annotate(stmt);
             line("{");
-            auto index = value(operand.index, names);
+            auto index = base.capturedRegisterIndices.length ?
+                capturedRegisterIndex(base, operand.index, names, true, false) : value(operand.index, names);
             line(snapshot ~ " = " ~ index ~ ";");
             line("}");
         } else {
-            auto index = value(operand.index, names);
+            auto index = base.capturedRegisterIndices.length ?
+                capturedRegisterIndex(base, operand.index, names, true, false) : value(operand.index, names);
             line("int " ~ snapshot ~ " = " ~ index ~ ";");
         }
         auto alias_ = Name(base.text ~ "[" ~ snapshot ~ "]", base.type, false, true);
         alias_.scalarSelection = true;
         names[stmt.name] = alias_;
+        return true;
+    }
+
+    string capturedRegisterIndex(Name view, Expr index, Name[string] names, bool runtime, bool snapshot) {
+        auto indices = view.capturedRegisterIndices;
+        if (auto constant = integerConstant(index, names))
+            return indices[normalizedIndex(*constant, indices.length, index.span)];
+        auto address = "int(" ~ expr(index, names, runtime, snapshot) ~ ")";
+        auto normalized = format!"(%s + %s*int(%s < 0))"(address, indices.length, address);
+        string[] terms;
+        foreach (i, original; indices)
+            terms ~= format!"int(%s == %s)*int(%s)"(normalized, i, original);
+        terms ~= format!"%s*int(%s < 0 || %s >= %s)"(view.capturedRegisterWidth, normalized, normalized, indices.length);
+        auto sum = appender!string();
+        void addTerms(string[] part) {
+            if (part.length == 1) {
+                sum.put(part[0]);
+                return;
+            }
+            auto middle = part.length / 2;
+            sum.put("(");
+            addTerms(part[0 .. middle]);
+            sum.put(" + ");
+            addTerms(part[middle .. $]);
+            sum.put(")");
+        }
+        addTerms(terms);
+        return sum.data;
+    }
+
+    string[] capturedRegisterIndices(Name view, Expr index, Name[string] names, bool runtime, bool snapshot) {
+        if (index is null) return view.capturedRegisterIndices;
+        if (index.kind == ExprKind.range) {
+            auto selected = staticArraySpan(index, view.extent, names);
+            if (!selected.length) throw new Diagnostic(index.span, "empty bit or qubit selection");
+            string[] result;
+            foreach (i; 0 .. selected.length) result ~= view.capturedRegisterIndices[selected.at(i)];
+            return result;
+        }
+        if (index.kind != ExprKind.set) throw new Diagnostic(index.span, "expected a register selection");
+        string[] result;
+        foreach (part; index.arguments) result ~= capturedRegisterIndex(view, part, names, runtime, snapshot);
+        return result;
+    }
+
+    bool captureSetAlias(Statement stmt, ref Name[string] names) {
+        if (stmt.wires.length != 1) return false;
+        auto operand = stmt.wires[0];
+        auto base = names.get(operand.name, Name.init);
+        auto index = operand.index;
+        if (!base.register || !base.extent || (base.type != Type.qubit && base.type != Type.bit)) return false;
+        if (index is null || index.kind == ExprKind.range) {
+            if (!base.capturedRegisterIndices.length) return false;
+            base.capturedRegisterIndices = capturedRegisterIndices(base, index, names, true, false);
+            base.extent = base.capturedRegisterIndices.length;
+            if (stmt.annotations.length) {
+                annotate(stmt);
+                line("{}");
+            }
+            names[stmt.name] = base;
+            return true;
+        }
+        if (index.kind != ExprKind.set || !base.capturedRegisterIndices.length &&
+            !index.arguments.canFind!(item => integerConstant(item, names) is null)) return false;
+        if (index.arguments.length > base.extent) throw new Diagnostic(index.span, "index set is larger than its register");
+        countExpansion(stmt.span, index.arguments.length);
+        string[] captured;
+        foreach (item; index.arguments) captured ~= fresh();
+        if (stmt.annotations.length) {
+            foreach (name; captured) line("int " ~ name ~ ";");
+            annotate(stmt);
+            line("{");
+        }
+        foreach (i, item; index.arguments) {
+            auto address = base.capturedRegisterIndices.length ?
+                capturedRegisterIndex(base, item, names, true, false) : value(item, names);
+            line((stmt.annotations.length ? "" : "int ") ~ captured[i] ~ " = " ~ address ~ ";");
+        }
+        if (stmt.annotations.length) line("}");
+        if (!base.capturedRegisterIndices.length) base.capturedRegisterWidth = base.extent;
+        base.capturedRegisterIndices = captured;
+        base.extent = captured.length;
+        base.qubits = [];
+        names[stmt.name] = base;
         return true;
     }
 
@@ -1564,6 +1662,7 @@ private class Expander {
         size_t copies = 1;
         size_t[] widths;
         string[] aliases;
+        string[][] capturedOperands;
         bool[string] seen;
         foreach (operand; operands) {
             auto declared = names.get(operand.name, Name.init);
@@ -1575,15 +1674,24 @@ private class Expander {
             if (!vectorOperand(operand, names)) {
                 widths ~= 1;
                 aliases ~= "";
+                capturedOperands ~= cast(string[])null;
                 continue;
             }
             auto width = selectedExtent(operand, names);
             if (!width) throw new Diagnostic(operand.span, "gate broadcast needs a known nonempty register");
             if (width > copies) copies = width;
             widths ~= width;
-            auto alias_ = fresh();
-            line("let " ~ alias_ ~ " = " ~ text ~ ";");
-            aliases ~= alias_;
+            if (declared.capturedRegisterIndices.length) {
+                aliases ~= "";
+                auto indices = capturedRegisterIndices(declared, operand.index, names, false, false).dup;
+                foreach (ref index; indices) index = declared.text ~ "[" ~ index ~ "]";
+                capturedOperands ~= indices;
+            } else {
+                auto alias_ = fresh();
+                line("let " ~ alias_ ~ " = " ~ text ~ ";");
+                aliases ~= alias_;
+                capturedOperands ~= cast(string[])null;
+            }
         }
         foreach (width; widths)
             if (width != 1 && width != copies) throw new Diagnostic(stmt.span, "gate broadcast widths do not match");
@@ -1600,9 +1708,13 @@ private class Expander {
             foreach (j, formal; gate.formals[stmt.arguments.length .. $]) {
                 if (formal.type != Type.qubit) throw new Diagnostic(stmt.span, "incorrect gate operand count");
                 auto operand = operands[j];
-                auto wire = aliases[j].length ? format!"%s[%s]"(aliases[j], widths[j] == 1 ? 0 : i) :
-                                                refText(operand, names);
-                child[formal.name] = Name(wire, Type.qubit, false, aliases[j].length || operand.index !is null);
+                auto lane = widths[j] == 1 ? 0 : i;
+                string wire;
+                if (capturedOperands[j].length) wire = capturedOperands[j][lane];
+                else if (aliases[j].length) wire = format!"%s[%s]"(aliases[j], lane);
+                else wire = refText(operand, names);
+                child[formal.name] = Name(wire, Type.qubit, false,
+                                          aliases[j].length || capturedOperands[j].length || operand.index !is null);
             }
             foreach (_; 0 .. repetitions) {
                 if (stmt.modifiers.length) countExpansion(stmt.span, 1);
@@ -1717,10 +1829,16 @@ private class Expander {
                     auto width = registerExtent(formal.width, child);
                     if (!width || width != selectedExtent(operand, names))
                         throw new Diagnostic(argument.span, "register argument width does not match subroutine parameter");
-                    auto alias_ = fresh();
-                    line("let " ~ alias_ ~ " = " ~ selection ~ ";");
-                    child[formal.name] = Name(alias_, Type.qubit, true);
-                    child[formal.name].extent = width;
+                    if (actual.capturedRegisterIndices.length) {
+                        actual.capturedRegisterIndices = capturedRegisterIndices(actual, index, names, false, false);
+                        actual.extent = width;
+                        child[formal.name] = actual;
+                    } else {
+                        auto alias_ = fresh();
+                        line("let " ~ alias_ ~ " = " ~ selection ~ ";");
+                        child[formal.name] = Name(alias_, Type.qubit, true);
+                        child[formal.name].extent = width;
+                    }
                 } else child[formal.name] = Name(selection, Type.qubit, false, index !is null);
                 child[formal.name].qubits = regions;
             } else {

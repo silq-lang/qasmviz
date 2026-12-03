@@ -304,6 +304,24 @@ if (observed[2] && !observed[3]) { x q[1]; }
         report = json.loads(cli(standalone, '--clifford-t', '--run', '--json').stdout)
         self.assertEqual([entry['basis'] for entry in report['statevector']], ['010'])
 
+    def test_runtime_register_aliases_hold_their_index_sets_through_calls(self):
+        source = HEADER + """gate prepare wire { x wire; }
+def undo(qubit[2] pair, int at) { reset pair[at]; }
+qubit[6] q; bit[6] flags; int a=2; int b=3;
+let region = q[{a,b}]; let hits = flags[{a,b}]; let reversed = region[1:-1:0];
+let last = region[-1];
+a=0; b=1;
+prepare region;
+hits = measure region;
+undo(reversed, 1);
+if (flags[2] && flags[3]) { x last; }
+"""
+        for flags in ([], ['--clifford-t']):
+            report = json.loads(cli(source, *flags, '--run', '--dump', '--json').stdout)
+            self.assertEqual(report['run']['clbits'], '001100')
+            self.assertEqual([entry['basis'] for entry in report['run']['statevector']], ['000000'])
+            self.assertEqual(json.loads(cli(report['qasm3'], '--run', '--json').stdout), report['run'])
+
     def test_classical_aliases_share_the_original_measurement_storage(self):
         preparation = HEADER + """qubit[3] q; bit[2] pair; bit separate;
 let flags = pair[1] ++ separate;
