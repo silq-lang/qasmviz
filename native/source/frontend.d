@@ -2255,7 +2255,9 @@ private class Frontend {
             harmonizeDurations(pattern, value);
             return pattern.timing == value.timing && pattern.complexValue == value.complexValue &&
                 (!pattern.complexValue || pattern.imaginary == value.imaginary) &&
-                (sameClassicalValue(pattern, value) || pattern.zero && value.zero);
+                (sameClassicalValue(pattern, value) || pattern.zero && value.zero ||
+                 pattern.inPi != value.inPi && (pattern.floatWidth || value.floatWidth) &&
+                 asDouble(pattern) == asDouble(value));
         }
 
         bool matches(ref CalibrationSignature calibration, out bool settled) {
@@ -4349,17 +4351,16 @@ private class Frontend {
         if (custom !is null) spec = Signature(custom.wires.length, custom.parameters.length);
         normalizeGateModifiers(stmt);
         if (stmt.name == "cu" && stmt.modifiers.length) spec.wires = 1;
-        auto pulseOnly = (!standard || stmt.size !is null) && (stmt.name in calibrated) !is null;
-        if ((!standard && !pulseOnly && custom is null) || lookup(stmt.name) !is null ||
-            (custom is null && !pulseOnly && !stdgates && stmt.name != "U" && stmt.name != "gphase"))
+        const logical = custom !is null || standard && (stdgates || stmt.name == "U" || stmt.name == "gphase");
+        const hasCalibration = (stmt.name in calibrated) !is null;
+        const pulseRequired = hasCalibration && (!logical || stmt.size !is null);
+        if (!logical && !hasCalibration || lookup(stmt.name) !is null)
             throw new Diagnostic(stmt.span, format!"unsupported or undefined gate '%s'"(stmt.name));
-        if (pulseOnly) {
-            spec = Signature(stmt.wires.length, stmt.arguments.length);
-        }
         const controlled = stmt.modifier == "ctrl" || stmt.modifier == "negctrl";
         if (stmt.modifier.length && !controlled)
             throw new Diagnostic(stmt.span, "only one ctrl or negctrl modifier is supported");
-        if (stmt.wires.length != spec.wires + controlled || stmt.arguments.length != spec.arguments)
+        const validLogical = logical && stmt.wires.length == spec.wires + controlled && stmt.arguments.length == spec.arguments;
+        if (!validLogical && (!pulseRequired || controlled))
             throw new Diagnostic(stmt.span, "incorrect gate operand or parameter count");
 
         Bound copies = Bound(1, 1);
@@ -4384,18 +4385,22 @@ private class Frontend {
         foreach (arg; stmt.arguments) checkExpr(arg, &parameters);
         foreach (binding; parameters) if (!runtime.canFind(binding)) runtime ~= binding;
 
-        if (pulseOnly) {
-            if (!matchingCalibrations(stmt.name, stmt.arguments, stmt.wires, false).length)
-                throw new Diagnostic(stmt.span, "no calibration matches " ~ stmt.name ~ " operands and parameters");
+        const unmodified = !stmt.modifier.length && !stmt.modifiers.length;
+        const optionalPulse = options.simulate && !targeted && hasPulseModel() && hasCalibration;
+        const matched = unmodified && (pulseRequired || optionalPulse) &&
+            matchingCalibrations(stmt.name, stmt.arguments, stmt.wires, false).length != 0;
+        if (matched) {
             if (targeted || options.simulate && !hasPulseModel())
                 throw new Diagnostic(stmt.span, "gate " ~ stmt.name ~ " requires its pulse backend");
-            pulseGates[stmt] = true;
+            pulseGates[stmt] = pulseRequired;
             if (!runtimeWires) validateBroadcast(stmt, cast(size_t)copies.upper);
             opaquePulses = true;
             addGate(counts, stmt.name, stmt.wires.length, copies);
             add(counts, "t-count", Bound(0, 0, true));
             return;
         }
+        if (!validLogical)
+            throw new Diagnostic(stmt.span, "no calibration matches " ~ stmt.name ~ " operands and parameters");
         if (!stmt.wires.length && stmt.name == "gphase" && (!targeted || runtime.length)) return;
 
         Bound[string] loweredCounts;
@@ -7315,12 +7320,16 @@ private class Frontend {
         return matrix;
     }
 
-    CalibrationSignature* runtimeCalibration(string name, Expr[] arguments, Statement stmt, Shot shot, bool readout) {
+    CalibrationSignature* runtimeCalibration(string name, Expr[] arguments, Statement stmt, Shot shot, bool readout,
+                                               bool required = true) {
         if (auto chosen = stmt in calibratedMeasurements)
             foreach (ref candidate; calibrated[name])
                 if (candidate.definition is *chosen) return &candidate;
         auto matches = matchingCalibrations(name, arguments, stmt.wires, readout, true, shot);
-        if (!matches.length) throw new Diagnostic(stmt.span, "no runtime calibration matches " ~ name);
+        if (!matches.length) {
+            if (!required) return null;
+            throw new Diagnostic(stmt.span, "no runtime calibration matches " ~ name);
+        }
         if (matches.length != 1) throw new Diagnostic(stmt.span, "ambiguous runtime calibration for " ~ name);
         return matches[0];
     }
@@ -7388,9 +7397,10 @@ private class Frontend {
         catch (Exception error) { throw new Diagnostic(stmt.span, "pulse model cal: " ~ error.msg); }
     }
 
-    void simulatePulseGate(Statement stmt, Shot shot) {
+    bool simulatePulseGate(Statement stmt, Shot shot, bool required) {
         if (shot.simulation is null) throw new AnalysisUnavailable();
-        auto calibration = runtimeCalibration(stmt.name, stmt.arguments, stmt, shot, false);
+        auto calibration = runtimeCalibration(stmt.name, stmt.arguments, stmt, shot, false, required);
+        if (calibration is null) return false;
         try {
             auto arguments = pulseArguments(stmt.arguments, calibration, shot);
             auto requested = known(stmt.size, shot);
@@ -7401,6 +7411,7 @@ private class Frontend {
             });
         } catch (Diagnostic error) { throw error; }
         catch (Exception error) { throw new Diagnostic(stmt.span, "pulse model " ~ stmt.name ~ ": " ~ error.msg); }
+        return true;
     }
 
     void simulatePulseReadout(Statement stmt, Shot shot) {
@@ -7459,10 +7470,8 @@ private class Frontend {
     }
 
     void simulateGate(Statement stmt, Shot shot) {
-        if (stmt in pulseGates) {
-            simulatePulseGate(stmt, shot);
-            return;
-        }
+        if (auto required = stmt in pulseGates)
+            if (simulatePulseGate(stmt, shot, *required)) return;
         if (!stmt.wires.length && shot.exact !is null) return;
         auto arguments = gateArguments(stmt, shot);
         size_t[] dependencies;

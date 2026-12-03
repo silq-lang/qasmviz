@@ -2833,6 +2833,36 @@ missing = durationof({ unresolved $0; });
                 'missing': None,
             })
 
+    def test_host_models_override_matching_logical_gates_and_keep_other_gates_ideal(self):
+        if not which('cc'):
+            self.skipTest('C compiler required for a test pulse library')
+        plugin = r'''
+#include "qasmviz_host.h"
+#include <string.h>
+int qasmviz_pulse_call_v1(const char *name, const char *context, const char **reply, size_t *size) {
+    static const char identity[] = "{\"unitary\":null}";
+    if (!strstr(context, "suppress")) return 1;
+    *reply = identity;
+    *size = strlen(identity);
+    return 0;
+}
+'''
+        source = HEADER + """input bool choose;
+defcal rx(pi/2) $0 { suppress(); }
+if (choose) { x $1; }
+bit m = measure $1;
+rx(float[64](1+int(m))*pi/4) $0;
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            host = host_option(directory, plugin)
+            active = json.loads(cli(source, host, '--input=choose=true', '--run', '--json').stdout)
+            fallback = json.loads(cli(source, host, '--input=choose=false', '--run', '--json').stdout)
+            self.assertEqual([entry['basis'] for entry in active['statevector']], ['01'])
+            self.assertEqual({entry['basis'] for entry in fallback['statevector']}, {'00', '10'})
+            opaque = 'OPENQASM 3.0; defcal x $0 { suppress(); } x $0;'
+            result = json.loads(cli(opaque, host, '--run', '--json').stdout)
+            self.assertEqual(result['statevector'][0]['basis'], '0')
+
     def test_builtin_measure_preserves_calibrated_result_types_and_wire_addresses(self):
         calibrations = HEADER + """defcalgrammar "openpulse";
 defcal measure $3 -> complex[float[32]] { return capture_v2(drive); }
