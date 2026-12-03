@@ -4341,6 +4341,9 @@ private class Frontend {
             if (binding is null) return [];
             if (expression.kind == ExprKind.index) result ~= guardBits(expression.right, shot);
             if (binding.immutableValue) return result;
+            if (shot !is null && shot.exact is null && binding.iterator && binding.domain.known &&
+                binding.domain.complete && shot.values.get(binding, null) !is null)
+                return result; // A statically enumerated iterator has no readout dependency.
             if (binding.bitView.length) {
                 size_t[] offsets;
                 if (expression.kind == ExprKind.name) offsets = readoutOffsets(Reference.init, binding, shot);
@@ -4501,7 +4504,7 @@ private class Frontend {
         }
         if (auto constant = known(expression, statics)) return ScalarOutcomes(constant, constant);
         auto binding = reads.get(expression.kind == ExprKind.index ? expression.left : expression, null);
-        if (binding is null || binding.immutableValue || binding.dimensions.length) return ScalarOutcomes.init;
+        if (binding is null || binding.immutableValue) return ScalarOutcomes.init;
         ScalarOutcomes select(ScalarOutcomes values) {
             foreach (i, key; keys) if (key == values.key) {
                 auto selected = sample & (1U << i) ? values.whenOne : values.whenZero;
@@ -4512,12 +4515,19 @@ private class Frontend {
         if (integerType(binding.type) && expression.kind == ExprKind.name)
             return select(statics.integerOutcomes.get(binding, ScalarOutcomes.init));
         if (binding.type != Type.bit && binding.type != Type.bool_) return ScalarOutcomes.init;
+        auto zero = new Number(Rational(0)), one = new Number(Rational(1));
+        if (binding.dimensions.length) {
+            auto position = axes(expression.right);
+            if (binding.type != Type.bit || binding.valueWidth || position.length != binding.dimensions.length ||
+                arraySlice(position, binding.dimensions.length)) return ScalarOutcomes.init;
+            auto offset = elementAddress(position, binding, statics);
+            return select(ScalarOutcomes(zero, one, binding.readySlot + offset));
+        }
         size_t index;
         if (expression.kind == ExprKind.index) {
             if (slice(expression.right)) return ScalarOutcomes.init;
             index = offsetOf(Reference(expression.span, expression.text, expression.right), binding, statics);
         } else if (binding.size != 1) return ScalarOutcomes.init;
-        auto zero = new Number(Rational(0)), one = new Number(Rational(1));
         if (expression.kind == ExprKind.name && binding.type == Type.bit && !binding.bitView.length) {
             zero = stored(binding, zero);
             one = stored(binding, one);
@@ -4606,16 +4616,21 @@ private class Frontend {
     ScheduleNode classicalCopy(Statement stmt, Shot statics, bool arm) {
         auto binding = destinations.get(stmt, null);
         if (binding !is null && integerType(binding.type)) return integerCopy(stmt, binding, statics, arm);
-        if (binding is null || arm || binding.dimensions.length || binding.size > 4096 ||
+        if (binding is null || arm || binding.size > 4096 ||
             (binding.type != Type.bit && binding.type != Type.bool_) ||
             (stmt.op == Op.assign && stmt.name != "=")) throw new AnalysisUnavailable();
         auto node = new ScheduleNode(LayerKind.copy);
-        if (stmt.value is null) {
+        if (binding.dimensions.length) {
+            auto position = axes(stmt.target.index);
+            if (stmt.op != Op.assign || binding.type != Type.bit || binding.valueWidth ||
+                position.length != binding.dimensions.length || arraySlice(position, binding.dimensions.length))
+                throw new AnalysisUnavailable();
+            node.keys = [binding.readySlot + elementAddress(position, binding, statics)];
+        } else if (stmt.value is null) {
             foreach (i; 0 .. binding.size) node.keys ~= binding.readySlot + i;
             spendSchedule(node.keys.length);
             return node;
-        }
-        if (stmt.target.index !is null)
+        } else if (stmt.target.index !is null)
             node.keys = [bitAddress(binding, offsetOf(stmt.target, binding, statics)).key];
         else if (binding.size == 1) node.keys = [bitAddress(binding, 0).key];
         else throw new AnalysisUnavailable();
@@ -4648,6 +4663,8 @@ private class Frontend {
                     break;
                 case Op.declare:
                     if (!stmt.wires.length) {
+                        auto binding = destinations.get(stmt, null);
+                        if (binding !is null && binding.dimensions.length && stmt.value is null) break;
                         if (!stmt.constant && (stmt.type == Type.bit || stmt.type == Type.bool_ || integerType(stmt.type))) {
                             try { node = classicalCopy(stmt, statics, arm); }
                             catch (AnalysisUnavailable exc) { if (!integerType(stmt.type)) throw exc; }

@@ -665,6 +665,21 @@ if (rows[int(pick),3] && !rows[int(pick),1] && captured[1]) { t q[1]; }
         cost = json.loads(cli(fair, '--clifford-t', '--json').stdout)
         self.assertEqual(cost['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
 
+    def test_wide_bit_array_feedback_uses_streamed_expected_costs(self):
+        source = HEADER + """qubit[64] q;
+array[bit,32] samples = measure q[0:31];
+array[bit,32] copied;
+for int i in [0:31] { h q[i]; }
+samples = measure q[0:31];
+for int i in [0:31] {
+    copied[i] = samples[i];
+    if (copied[i]) { t q[32+i]; }
+}
+"""
+        result = json.loads(cli(source, '--clifford-t', '--json').stdout)
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 16, 'denominator': 1})
+        self.assertEqual(result['mcm-count'], {'lower': 32, 'upper': 32})
+
     def test_multidimensional_arrays_keep_copies_and_measurement_paths_independent(self):
         source = HEADER + """array[int[8],2,2] data = {{1,2},{3,4}};
 array[int[8],2,2] copied;
