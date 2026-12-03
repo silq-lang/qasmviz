@@ -410,6 +410,7 @@ private class Frontend {
     CliffordBasis canonical;
     size_t emitted, variants, loopDepth, readySlots, scheduleWork;
     ProofBudget executionBudget, boxTimingBudget, activeTimingBudget;
+    ProofBudget pulseLoweringBudget;
     size_t logicalWidth;
     size_t physicalWidth;
     Binding[string] physicalBindings;
@@ -4502,6 +4503,12 @@ private class Frontend {
         const matched = unmodified && (pulseRequired || optionalPulse) &&
             matchingCalibrations(stmt.name, stmt.arguments, stmt.wires, false).length != 0;
         if (matched) {
+            if (targeted && hasPulseModel()) {
+                if (runtime.length || runtimeWires)
+                    throw new Diagnostic(stmt.span, "pulse unitary lowering requires static operands and arguments");
+                capturePulseUnitary(stmt);
+                return;
+            }
             if (targeted || options.simulate && !hasPulseModel())
                 throw new Diagnostic(stmt.span, "gate " ~ stmt.name ~ " requires its pulse backend");
             pulseGates[stmt] = pulseRequired;
@@ -7438,7 +7445,7 @@ private class Frontend {
         return calibrationLanguage.length ? JSONValue(calibrationLanguage[1 .. $-1]) : JSONValue(null);
     }
 
-    Matrix pulseUnitary(JSONValue reply, size_t wires, Span span) {
+    Matrix pulseUnitary(JSONValue reply, size_t wires, Span span, ProofBudget budget = null) {
         auto data = reply["unitary"];
         if (data.isNull) return Matrix.init;
         if (!fitsUnitary(wires, options.maxInlineStatements))
@@ -7446,7 +7453,8 @@ private class Frontend {
         auto size = cast(size_t)1 << wires;
         auto rows = data.array;
         if (rows.length != size) throw new Diagnostic(span, "pulse model matrix has the wrong dimensions");
-        executionBudget.spend(size * size * size);
+        if (budget is null) budget = executionBudget;
+        budget.spend(size * size * size);
         auto matrix = Matrix(size);
         foreach (row, value; rows) {
             if (value.array.length != size) throw new Diagnostic(span, "pulse model matrix has the wrong dimensions");
@@ -7483,10 +7491,11 @@ private class Frontend {
     }
 
     JSONValue requestPulse(string name, CalibrationSignature* calibration, JSONValue arguments,
-                           size_t[] indices, Number* requestedDuration, bool durationQuery = false) {
+                           size_t[] indices, Number* requestedDuration, string kind = "") {
         auto span = calibration.definition.span;
+        if (!kind.length) kind = calibration.result is null ? "gate" : "readout";
         return options.host.callPulse(name, JSONValue([
-            "kind": JSONValue(durationQuery ? "duration" : calibration.result is null ? "gate" : "readout"),
+            "kind": JSONValue(kind),
             "grammar": pulseGrammar(),
             "definition": JSONValue(program.source[span.begin .. span.end]),
             "arguments": arguments,
@@ -7500,11 +7509,67 @@ private class Frontend {
         Number* value;
         try {
             auto data = pulseArguments(arguments, calibration, null);
-            auto reply = requestPulse(name, calibration, data, indices, null, true);
+            auto reply = requestPulse(name, calibration, data, indices, null, "duration");
             value = externResult(scalarType(Type.duration, null, span), reply["duration"], span);
         } catch (Exception) { throw new AnalysisUnavailable(); }
         if (value.value < Rational(0)) throw new Diagnostic(span, "pulse model duration must be nonnegative");
         return value;
+    }
+
+    void capturePulseUnitary(Statement stmt) {
+        auto requested = known(stmt.size);
+        if (stmt.size !is null && requested is null)
+            throw new Diagnostic(stmt.span, "pulse unitary lowering requires a static duration");
+        auto calibration = runtimeCalibration(stmt.name, stmt.arguments, stmt, null, false);
+        if (pulseLoweringBudget is null) pulseLoweringBudget = new ProofBudget(sourceWork(65_536, 16));
+        auto replacement = appender!string;
+        openRotationBlock(replacement, stmt);
+        size_t[] temporary;
+        scope(exit) foreach (offset; temporary) selections.remove(offset);
+        try {
+            auto arguments = pulseArguments(stmt.arguments, calibration, null);
+            auto operands = planGateOperands(stmt, false, temporary);
+            foreach (lane; 0 .. operands.copies) {
+                pulseLoweringBudget.spend(1 + stmt.wires.length);
+                Wire[] wires;
+                size_t[] ids;
+                foreach (operand; stmt.wires) {
+                    auto wire = wireAt(operand, lane);
+                    wires ~= wire;
+                    ids ~= wire.id;
+                }
+                auto reply = requestPulse(stmt.name, calibration, arguments, ids, requested, "unitary");
+                auto matrix = pulseUnitary(reply, ids.length, stmt.span, pulseLoweringBudget);
+                if (!matrix.size) continue;
+                lowerMatrix(matrix, "", wires, options.maxInlineStatements, stmt.span,
+                    (name, modifier, angles, selected) {
+                        pulseLoweringBudget.spend(1);
+                        if (modifier.length) replacement.put(modifier ~ " @ ");
+                        replacement.put(name);
+                        if (angles.length) {
+                            string[] values;
+                            foreach (angle; angles)
+                                values ~= angle.exact ? unshadowedPhase(angle.turnsOfPi.piText()) :
+                                          format!"%.17g"(angle.radians);
+                            replacement.put("(" ~ values.join(", ") ~ ")");
+                        }
+                        if (selected.length) {
+                            string[] operands_;
+                            foreach (wire; selected) operands_ ~= wire.text;
+                            replacement.put(" " ~ operands_.join(", "));
+                        }
+                        replacement.put(";\n");
+                    });
+            }
+        } catch (AnalysisUnavailable) {
+            throw new Diagnostic(stmt.span, "pulse unitary lowering exceeded its work budget or needs static values");
+        } catch (Diagnostic error) {
+            throw error;
+        } catch (Exception error) {
+            throw new Diagnostic(stmt.span, "pulse model " ~ stmt.name ~ ": " ~ error.msg);
+        }
+        replacement.put("}");
+        rotationEdits ~= Edit(stmt.span, replacement.data);
     }
 
     void simulatePulseBlock(Statement stmt, Shot shot) {

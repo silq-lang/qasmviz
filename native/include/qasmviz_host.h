@@ -49,6 +49,9 @@ int qasmviz_host_call_v1(const char *name, const char *arguments,
  * model may supply qubits for its unitary and updates keyed by capture name.
  * A compile-time timing probe uses kind "duration". This query has no
  * execution effects and returns an object with duration or null.
+ * A compile-time lowering query uses kind "unitary". This query has no
+ * execution effects and returns the unitary for static arguments, operands,
+ * and duration.
  * The status and reply buffer follow the extern convention.
  */
 int qasmviz_pulse_call_v1(const char *name, const char *context,

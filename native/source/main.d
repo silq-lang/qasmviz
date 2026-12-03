@@ -53,7 +53,7 @@ int main(string[] args) {
                         writeln("--clifford-t lowers supported operations to Clifford+T.");
                         writeln("--eps sets the error budget per approximated Rz rotation (default 1e-10).");
                         writeln("--input NAME=VALUE binds an OpenQASM input for simulation or specialization.");
-                        writeln("--host-library FILE provides OpenQASM extern implementations and pulse models for --run.");
+                        writeln("--host-library FILE provides OpenQASM extern implementations and calibration models.");
                         writeln("--legacy-u interprets OpenQASM 3 U with the OpenQASM 2 and Qiskit phase convention.");
                         writeln("Approximate synthesis: ", hasGridSynth ? "available" : "build with GRIDSYNTH=1");
                         writeln("FakeFez routing: ", hasFakeFez ? "available" : "build with FEZ=1");
@@ -139,10 +139,7 @@ int main(string[] args) {
         }
         if (epsilonSet && !options.cliffordT) throw new Exception("--eps requires --clifford-t");
         if (loopLimit && !options.cliffordT) throw new Exception("--max-loop-variants requires --clifford-t");
-        if (hostLibrary.length) {
-            if (!options.simulate) throw new Exception("--host-library requires --run");
-            options.host = new HostLibrary(hostLibrary);
-        }
+        if (hostLibrary.length) options.host = new HostLibrary(hostLibrary);
         scope(exit) if (options.host !is null) options.host.close();
         if (!paths.length) paths = ["-"];
         const selectedOutput = options.show || dump || options.dump2 || options.simulate || cost || json;

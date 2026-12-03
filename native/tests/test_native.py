@@ -2876,6 +2876,45 @@ bit observed; pulse_gate(turn) $0; observed = measure $0;
             failed = cli(definitions + 'bad_gate $0;', host, '--run', check=False)
             self.assertIn('pulse model matrix is not unitary', failed.stderr)
 
+    def test_host_unitary_models_lower_static_pulse_calls_in_dynamic_circuits(self):
+        if not which('cc'):
+            self.skipTest('C compiler required for a test pulse library')
+        plugin = r'''
+#include "qasmviz_host.h"
+#include <string.h>
+int qasmviz_pulse_call_v1(const char *name, const char *context, const char **reply, size_t *size) {
+    static const char phase[] = "{\"unitary\":[[{\"re\":1,\"im\":0},{\"re\":0,\"im\":0}],"
+                                         "[{\"re\":0,\"im\":0},{\"re\":0,\"im\":1}]]}";
+    static const char invalid[] = "{\"unitary\":[[{\"re\":2,\"im\":0},{\"re\":0,\"im\":0}],"
+                                           "[{\"re\":0,\"im\":0},{\"re\":1,\"im\":0}]]}";
+    if (!strstr(context, "\"qubits\":[1]") || !strstr(context, "phase_variant")) return 1;
+    if (!strstr(context, "\"kind\":\"gate\"") && !strstr(context, "\"kind\":\"unitary\"")) return 2;
+    *reply = !strcmp(name, "bad_phase") ? invalid : phase;
+    *size = strlen(*reply);
+    return 0;
+}
+'''
+        source = HEADER + """defcalgrammar "device";
+defcal shift(pi/2) $1 { phase_variant(); }
+defcal bad_phase(pi/2) $1 { phase_variant(); }
+x $0; bit m = measure $0; h $1;
+if (m) { shift(pi/2)[5ns] $1; }
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            host = host_option(directory, plugin)
+            expected = json.loads(cli(source, host, '--run', '--json').stdout)
+            for target in ('--clifford-t', '--cx-u'):
+                with self.subTest(target=target):
+                    report = json.loads(cli(source, host, target, '--dump', '--cost', '--json').stdout)
+                    self.assertNotIn('shift', report['gate-counts'])
+                    self.assertIn('box[5ns]', report['qasm3'])
+                    lowered = json.loads(cli(report['qasm3'], '--run', '--json').stdout)
+                    for a, b in zip(expected['statevector'], lowered['statevector'], strict=True):
+                        self.assertEqual(a['basis'], b['basis'])
+                        self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']))
+            bad = cli(source.replace('{ shift(', '{ bad_phase('), host, '--clifford-t', '--dump', check=False)
+            self.assertIn('pulse model matrix is not unitary', bad.stderr)
+
     def test_host_pulse_models_return_typed_readouts_and_feed_back(self):
         if not which('cc'):
             self.skipTest('C compiler required for a test pulse library')
