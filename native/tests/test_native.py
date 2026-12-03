@@ -1321,6 +1321,18 @@ if (first == 1 && second == 2) { x q[4]; }
         invalid = source.replace('readPair(q[1:2])', 'readPair(q[1:3])')
         self.assertIn('register argument width', cli(invalid, '--dump', check=False).stderr)
 
+    def test_scalar_subroutine_qubits_capture_runtime_selection_at_call_entry(self):
+        source = HEADER + """def flip(qubit address, int ignored) { x address; }
+def change(mutable array[int, 1] index) -> int { index[0] = 2; return 0; }
+qubit[3] q; array[int, 1] index = {1};
+flip(q[index[0]], change(index));
+"""
+        report = json.loads(cli(source, '--clifford-t', '--run', '--dump', '--json').stdout)
+        self.assertEqual([entry['basis'] for entry in report['run']['statevector']], ['010'])
+        self.assertEqual(json.loads(cli(report['qasm3'], '--run', '--json').stdout), report['run'])
+        duplicate = HEADER + 'def f(qubit a, qubit b) { x a; h b; } qubit[3] q; int n=1; f(q[n],q[n]);'
+        self.assertIn('overlapping subroutine arguments', cli(duplicate, '--dump', check=False).stderr)
+
     def test_unbounded_classical_execution_stops_with_a_diagnostic(self):
         source = HEADER + 'qubit q; while(true){t q;}'
         out = cli(source, '--run', check=False)

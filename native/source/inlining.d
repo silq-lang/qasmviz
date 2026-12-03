@@ -1510,6 +1510,7 @@ private class Expander {
         if (expression is null) return true;
         if (expression.kind == ExprKind.call || expression.kind == ExprKind.index) return false;
         if (expression.kind == ExprKind.name && !names.get(expression.text, Name.init).stable) return false;
+        foreach (argument; expression.arguments) if (!isStable(argument, names)) return false;
         return isStable(expression.left, names) && isStable(expression.right, names);
     }
 
@@ -1552,12 +1553,24 @@ private class Expander {
                 auto index = argument.kind == ExprKind.index ? argument.right : null;
                 auto operand = Reference(argument.span, argument.text, index);
                 auto vector = vectorOperand(operand, names);
-                if ((actual.type != Type.qubit && !argument.text.isPhysical) || !isStable(index, names) ||
+                auto stable = isStable(index, names);
+                if ((actual.type != Type.qubit && !argument.text.isPhysical) || (!stable && !scalarIndex(index)) ||
                     (formal.width !is null) != vector)
-                    throw new Diagnostic(argument.span, "quantum argument must have the requested shape and a stable index");
-                auto selection = selected(argument.text, index, argument.span, names);
+                    throw new Diagnostic(argument.span, "quantum argument must have the requested shape and a stable register selection");
+                string runtimeIndex;
+                if (!stable) {
+                    if (!actual.register) throw new Diagnostic(argument.span, "cannot index a scalar qubit");
+                    runtimeIndex = value(index, names);
+                }
+                auto selection = stable ? selected(argument.text, index, argument.span, names) :
+                                          actual.text ~ "[" ~ runtimeIndex ~ "]";
                 if (selection in actualWires) throw new Diagnostic(argument.span, "overlapping subroutine arguments");
                 actualWires[selection] = true;
+                if (!stable) {
+                    auto captured = fresh();
+                    line("int " ~ captured ~ " = " ~ runtimeIndex ~ ";");
+                    selection = actual.text ~ "[" ~ captured ~ "]";
+                }
                 auto regions = quantumRegions(operand, names);
                 foreach (region; regions) {
                     foreach (earlier; borrowedQubits.get(region.registerName, []))
