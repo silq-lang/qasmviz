@@ -3,6 +3,7 @@ module main;
 import approximation : hasGridSynth;
 import basis : parseBasis;
 import frontend : Bound, Options, Result, analyze;
+import includes : resolveIncludes;
 import routing : hasFakeFez;
 import syntax : Diagnostic, parse;
 import target : parseTarget;
@@ -124,7 +125,7 @@ int main(string[] args) {
                 foreach (line; stdin.byLine(Yes.keepTerminator)) buffer.put(line);
                 source = buffer.data;
             } else source = readText(path);
-            auto result = analyze(parse(source), options);
+            auto result = analyze(resolveIncludes(parse(source), path), options);
             const withCosts = !noCost && (cost || !selectedOutput ||
                 (json ? !dump && !options.dump2 && !options.simulate && !options.show : options.show));
             if (json) {

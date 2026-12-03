@@ -200,11 +200,11 @@ struct Program {
     bool minorOne;
 }
 
-Program parse(string source) {
+Program parse(string source, bool allowEmpty = false) {
     Parser parser;
     parser.lexer.source = source;
     parser.next = parser.lexer.next();
-    return parser.program();
+    return parser.program(allowEmpty);
 }
 
 private struct Parser {
@@ -239,7 +239,7 @@ private struct Parser {
         if (++nesting > 256) throw new Diagnostic(next.span, "syntax nesting exceeds 256 levels");
     }
 
-    Program program() {
+    Program program(bool allowEmpty) {
         Program result;
         result.source = lexer.source;
         if (accept("OPENQASM")) {
@@ -251,7 +251,8 @@ private struct Parser {
             result.headerEnd = require(";").span.end;
         }
         while (next.kind != Kind.eof) result.statements ~= statement();
-        if (!result.statements.length) throw new Diagnostic(next.span, "expected an OpenQASM statement");
+        if (!result.statements.length && !allowEmpty && !result.headerEnd)
+            throw new Diagnostic(next.span, "expected an OpenQASM statement");
         if (!result.headerEnd) result.minorOne = needsMinorOne;
         return result;
     }

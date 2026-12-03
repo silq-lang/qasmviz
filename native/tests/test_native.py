@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 BINARY = str(Path(sys.argv.pop(1)).resolve())
@@ -14,6 +15,25 @@ def cli(source, *args, check=True):
 
 
 class NativeTests(unittest.TestCase):
+    def test_nested_relative_includes_produce_self_contained_qasm(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'library').mkdir()
+            (root / 'params.inc').write_text('const float[64] theta = pi;')
+            (root / 'library/gates.inc').write_text(
+                'include "stdgates.inc"; include "../params.inc"; gate turn(a) wire { rx(a) wire; }')
+            source = root / 'main.qasm'
+            source.write_text(HEADER + 'include "library/gates.inc"; qubit q; turn(theta) q;')
+            result = json.loads(cli('', '--clifford-t', '--dump', '--run', '--json', str(source)).stdout)
+            self.assertEqual(result['qasm3'].count('include "stdgates.inc"'), 1)
+            self.assertNotIn('gates.inc', result['qasm3'].replace('stdgates.inc', ''))
+            self.assertEqual([state['basis'] for state in result['run']['statevector']], ['1'])
+            self.assertEqual(json.loads(cli(result['qasm3'], '--run', '--json').stdout), result['run'])
+
+            (root / 'params.inc').write_text('include "library/gates.inc";')
+            failed = cli('', '--dump', str(source), check=False)
+            self.assertIn('recursive include', failed.stderr)
+
     def test_integer_feedback_is_preserved_while_quantum_ops_are_lowered(self):
         source = (ROOT / 'tests/conformance/classical-dataflow.qasm').read_text()
         out = json.loads(cli(source, '--clifford-t', '--json', '--dump', '--cost').stdout)
