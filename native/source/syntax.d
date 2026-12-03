@@ -96,7 +96,7 @@ private struct Lexer {
                     if (((c == '=' || c == '!' || c == '<' || c == '>' || c == '+' ||
                           c == '-' || c == '*' || c == '/' || c == '%' || c == '&' ||
                           c == '|' || c == '^') && peek == '=') ||
-                        ((c == '&' || c == '|' || c == '<' || c == '>' || c == '*') && peek == c) ||
+                        ((c == '&' || c == '|' || c == '<' || c == '>' || c == '*' || c == '+') && peek == c) ||
                         (c == '-' && peek == '>')) advance();
                     break;
                 default:
@@ -109,7 +109,7 @@ private struct Lexer {
 }
 
 enum Type { bit, bool_, int_, uint_, float_, angle, qubit }
-enum ExprKind { name, integer, decimal, boolean, unary, binary, cast_, index, call, bits }
+enum ExprKind { name, integer, decimal, boolean, unary, binary, cast_, index, call, bits, range, set }
 class Expr {
     ExprKind kind;
     Span span;
@@ -145,7 +145,7 @@ struct Formal {
     string name;
 }
 
-enum Op { include, declare, assign, measure, reset, barrier, gate, if_, block, for_, while_, break_, continue_, gateDef, subroutine, call, return_ }
+enum Op { include, declare, assign, measure, reset, barrier, gate, if_, block, for_, while_, break_, continue_, gateDef, subroutine, call, return_, alias_ }
 class Statement {
     Op op;
     Span span;
@@ -247,9 +247,35 @@ private struct Parser {
         return size;
     }
 
+    Expr selection() {
+        if (!accept("[")) return null;
+        auto span = next.span;
+        Expr result;
+        if (accept("{")) {
+            result = new Expr(ExprKind.set, span, "");
+            if (next.text != "}") {
+                do result.arguments ~= expression();
+                while (accept(",") && next.text != "}");
+            }
+            require("}");
+        } else {
+            auto first = next.text == ":" ? null : expression();
+            if (accept(":")) {
+                auto second = next.text == ":" || next.text == "]" ? null : expression();
+                result = new Expr(ExprKind.range, span, "");
+                if (accept(":"))
+                    result.arguments = [first, second, next.text == "]" ? null : expression()];
+                else result.arguments = [first, null, second];
+            } else result = first;
+        }
+        require("]");
+        result.span.end = previous.span.end - 1;
+        return result;
+    }
+
     Reference reference() {
         auto name = identifier();
-        auto index = width();
+        auto index = selection();
         auto span = name.span;
         span.end = previous.span.end;
         return Reference(span, name.text, index);
@@ -326,6 +352,12 @@ private struct Parser {
             result = new Statement(Op.return_, span);
             if (accept("measure")) result.wires = [reference()];
             else if (next.text != ";") result.value = expression();
+        } else if (accept("let")) {
+            result = new Statement(Op.alias_, span);
+            result.name = identifier().text;
+            require("=");
+            do result.wires ~= reference();
+            while (accept("++"));
         } else if (accept("if")) {
             result = new Statement(Op.if_, span);
             require("(");
@@ -487,7 +519,7 @@ private struct Parser {
                 left.arguments = arguments();
             } else {
                 left = new Expr(ExprKind.name, token.span, token.text);
-                auto index = width();
+                auto index = selection();
                 if (index !is null) left = new Expr(ExprKind.index, token.span, token.text, left, index);
             }
         } else {

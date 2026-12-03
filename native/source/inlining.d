@@ -100,6 +100,14 @@ private class Expander {
                 return format!"(%s %s %s)"(left, expression.text, right);
             case ExprKind.cast_:
                 return typeText(expression.castType, expression.castWidth, names) ~ "(" ~ expr(expression.left, names) ~ ")";
+            case ExprKind.set:
+                string[] set;
+                foreach (item; expression.arguments) set ~= expr(item, names);
+                return "{" ~ set.join(", ") ~ "}";
+            case ExprKind.range:
+                auto items = expression.arguments;
+                auto step = items[1] is null ? "" : expr(items[1], names) ~ ":";
+                return expr(items[0], names) ~ ":" ~ step ~ expr(items[2], names);
             case ExprKind.call:
                 if (expression.text in definitions)
                     throw new Diagnostic(expression.span, "subroutine calls must be whole expressions, casts or negations");
@@ -154,6 +162,19 @@ private class Expander {
                     if (stmt.wires.length) declaration ~= " = measure " ~ refText(stmt.wires[0], names);
                     line(declaration ~ ";");
                     names[stmt.name] = Name(binding, stmt.type, stmt.size !is null, false, stmt.constant);
+                    break;
+                case Op.alias_:
+                    if (stmt.name in locals || top && stmt.name in definitions)
+                        throw new Diagnostic(stmt.span, "duplicate declaration of " ~ stmt.name);
+                    locals[stmt.name] = true;
+                    auto binding = top ? stmt.name : fresh();
+                    line("let " ~ binding ~ " = " ~ wires(stmt.wires, names).join(" ++ ") ~ ";");
+                    auto first = stmt.wires[0];
+                    auto source = names.get(first.name, Name.init);
+                    auto array = stmt.wires.length > 1 ||
+                        (first.index is null ? source.register :
+                            first.index.kind == ExprKind.range || first.index.kind == ExprKind.set);
+                    names[stmt.name] = Name(binding, source.type, array);
                     break;
                 case Op.assign:
                     auto replacement = value(stmt.value, names);

@@ -103,6 +103,7 @@ private class Binding {
     string name;
     Number* value;
     double numeric;
+    Wire[] wireView;
 }
 
 private class Shot {
@@ -172,6 +173,7 @@ private class Frontend {
     Binding[Expr] reads;
     Binding[Statement] destinations;
     Binding[size_t] operands;
+    Wire[][size_t] selections;
     Binding[] bitRegisters;
     size_t[][Statement] effectSets;
 
@@ -398,7 +400,7 @@ private class Frontend {
                 } else whole = known(e.left, shot);
                 if (whole is null) return null;
                 return new Number(Rational(((whole.value.numerator >> value.toLong()) & 1) == 1));
-            case ExprKind.call:
+            case ExprKind.call, ExprKind.range, ExprKind.set:
                 return null;
             case ExprKind.unary:
                 auto a = known(e.left, shot);
@@ -556,11 +558,56 @@ private class Frontend {
     size_t index(Reference operand, Binding binding) {
         if (!binding.array)
             throw new Diagnostic(operand.span, format!"'%s' is not an indexed register"(operand.name));
-        auto value = integer(operand.index, "register index must resolve to an integer");
-        if (value < 0) value += binding.size;
-        if (value < 0 || cast(ulong) value >= binding.size)
-            throw new Diagnostic(operand.span, "register index out of range");
+        return staticOffset(operand.index, binding.size);
+    }
+
+    size_t staticOffset(Expr expr, size_t width) {
+        auto value = integer(expr, "register index must resolve to an integer");
+        if (value < 0) value += width;
+        if (value < 0 || cast(ulong) value >= width)
+            throw new Diagnostic(expr.span, "register index out of range");
         return cast(size_t) value;
+    }
+
+    static bool slice(Expr expr) {
+        return expr !is null && (expr.kind == ExprKind.set || expr.kind == ExprKind.range);
+    }
+
+    Wire boundWire(Binding binding, size_t offset) {
+        if (binding.wireView.length) return binding.wireView[offset];
+        auto text = binding.array ? format!"%s[%s]"(binding.name, offset) : binding.name;
+        return Wire(binding.first + offset, text);
+    }
+
+    Wire[] quantumSelection(Reference operand, Binding binding) {
+        if (auto cached = operand.span.begin in selections) return *cached;
+        if (!binding.array) throw new Diagnostic(operand.span, "cannot slice a scalar qubit");
+        auto subscript = operand.index;
+        Wire[] selected;
+        if (subscript.kind == ExprKind.set) {
+            bool[size_t] seen;
+            foreach (item; subscript.arguments) {
+                auto offset = staticOffset(item, binding.size);
+                if (offset in seen) throw new Diagnostic(item.span, "duplicate index in quantum selection");
+                seen[offset] = true;
+                selected ~= boundWire(binding, offset);
+            }
+        } else {
+            auto parts = subscript.arguments;
+            auto step = parts[1] is null ? 1L : integer(parts[1], "slice step must be a constant integer");
+            if (!step) throw new Diagnostic(subscript.span, "slice step must be nonzero");
+            long first = parts[0] is null ? (step > 0 ? 0 : binding.size - 1) : staticOffset(parts[0], binding.size);
+            long last = parts[2] is null ? (step > 0 ? binding.size - 1 : 0) : staticOffset(parts[2], binding.size);
+            for (long i = first; step > 0 ? i <= last : i >= last;) {
+                if (selected.length == 1_000_000)
+                    throw new Diagnostic(subscript.span, "quantum selection exceeds one million qubits");
+                selected ~= boundWire(binding, cast(size_t)i);
+                if (step > 0 ? step > last - i : step < last - i) break;
+                i += step;
+            }
+        }
+        if (!selected.length) throw new Diagnostic(subscript.span, "empty quantum selection");
+        return selections[operand.span.begin] = selected;
     }
 
     size_t operandSize(Reference operand, Type type) {
@@ -569,6 +616,10 @@ private class Frontend {
         if (binding.type != type) throw new Diagnostic(operand.span, "operand has the wrong register type");
         checkExpr(operand.index);
         if (operand.index !is null) {
+            if (slice(operand.index)) {
+                if (type != Type.qubit) throw new Diagnostic(operand.span, "classical register slicing is unavailable");
+                return quantumSelection(operand, binding).length;
+            }
             if (known(operand.index) !is null) index(operand, binding);
             else if (!binding.array) throw new Diagnostic(operand.span, "scalar operand cannot be indexed");
             return 1;
@@ -578,9 +629,36 @@ private class Frontend {
 
     Wire wireAt(Reference operand, size_t element) {
         auto binding = requireBinding(operand);
+        if (auto selected = operand.span.begin in selections) {
+            return (*selected)[(*selected).length == 1 ? 0 : element];
+        }
         auto i = operand.index is null ? (binding.size == 1 ? 0 : element) : index(operand, binding);
-        auto text = binding.array ? format!"%s[%s]"(operand.name, i) : operand.name;
-        return Wire(binding.first + i, text);
+        return boundWire(binding, i);
+    }
+
+    void aliasDeclaration(Statement stmt) {
+        if (stmt.name in scopes[$-1] || recognizedGate(stmt.name))
+            throw new Diagnostic(stmt.span, "duplicate declaration of " ~ stmt.name);
+        auto binding = new Binding;
+        binding.name = stmt.name;
+        binding.type = Type.qubit;
+        binding.array = stmt.wires.length > 1;
+        bool[size_t] already;
+        foreach (operand; stmt.wires) {
+            auto size = operandSize(operand, Type.qubit);
+            auto underlying = requireBinding(operand);
+            binding.array |= operand.index is null ? underlying.array : slice(operand.index);
+            if (binding.wireView.length + size > 1_000_000)
+                throw new Diagnostic(stmt.span, "quantum alias exceeds one million qubits");
+            foreach (i; 0 .. size) {
+                auto wire = wireAt(operand, i);
+                if (wire.id in already) throw new Diagnostic(operand.span, "overlapping quantum alias parts");
+                already[wire.id] = true;
+                binding.wireView ~= wire;
+            }
+        }
+        binding.size = binding.wireView.length;
+        scopes[$-1][stmt.name] = binding;
     }
 
     void checkMeasurement(Reference operand, Reference target, bool hasTarget) {
@@ -599,6 +677,7 @@ private class Frontend {
                     includeEnd = stmt.span.end;
                     break;
                 case Op.declare: declare(stmt, counts); break;
+                case Op.alias_: aliasDeclaration(stmt); break;
                 case Op.assign:
                     auto target = requireBinding(stmt.target);
                     destinations[stmt] = target;
@@ -955,6 +1034,18 @@ private class Frontend {
     }
 
     void validateBroadcast(Statement stmt, size_t copies) {
+        foreach (operand; stmt.wires) {
+            if (!requireBinding(operand).wireView.length && !slice(operand.index)) continue;
+            foreach (i; 0 .. copies) {
+                size_t[] ids;
+                foreach (item; stmt.wires) {
+                    auto id = wireAt(item, i).id;
+                    if (ids.canFind(id)) throw new Diagnostic(stmt.span, "overlapping gate operands");
+                    ids ~= id;
+                }
+            }
+            return;
+        }
         Wire[] first;
         bool[] moves;
         foreach (operand; stmt.wires) {
@@ -1098,7 +1189,9 @@ private class Frontend {
                 try {
                     foreach (wire; runtimeWires(operand, new Shot())) set[wire] = true;
                 } catch (AnalysisUnavailable) {
-                    foreach (wire; binding.first .. binding.first + binding.size) set[wire] = true;
+                    if (binding.wireView.length)
+                        foreach (wire; binding.wireView) set[wire.id] = true;
+                    else foreach (wire; binding.first .. binding.first + binding.size) set[wire] = true;
                 }
             }
             foreach (child; item.body) add(child);
@@ -1138,7 +1231,7 @@ private class Frontend {
             spendSchedule();
             ScheduleNode node;
             switch (stmt.op) {
-                case Op.include: break;
+                case Op.include, Op.alias_: break;
                 case Op.declare:
                     if (!stmt.wires.length) break;
                     goto case Op.measure;
@@ -1383,7 +1476,7 @@ private class Frontend {
                     continue;
                 }
                 final switch (stmt.op) {
-                    case Op.include: break;
+                    case Op.include, Op.alias_: break;
                     case Op.barrier:
                         if (shot.exact !is null) shot.clock.apply(Layer(affected(stmt)));
                         break;
@@ -1614,8 +1707,16 @@ private class Frontend {
 
     size_t[] runtimeWires(Reference operand, Shot shot) {
         auto address = operands[operand.span.begin];
-        if (operand.index !is null) return [address.first + offsetOf(operand, address, shot)];
         size_t[] result;
+        if (auto view = operand.span.begin in selections) {
+            foreach (wire; *view) result ~= wire.id;
+            return result;
+        }
+        if (operand.index !is null) return [boundWire(address, offsetOf(operand, address, shot)).id];
+        if (address.wireView.length) {
+            foreach (wire; address.wireView) result ~= wire.id;
+            return result;
+        }
         foreach (wire; address.first .. address.first + address.size) result ~= wire;
         return result;
     }
@@ -1870,7 +1971,7 @@ private class Frontend {
         foreach (stmt; statements) {
             writer.step();
             final switch (stmt.op) {
-                case Op.include:
+                case Op.include, Op.alias_:
                     break;
                 case Op.declare:
                     if (stmt.type == Type.qubit || stmt.constant) break;

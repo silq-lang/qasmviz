@@ -89,6 +89,35 @@ class NativeTests(unittest.TestCase):
         report = json.loads(cli(source, '--json').stdout)
         self.assertEqual(report['t-count'], {'lower': 10000000, 'upper': 10000000})
 
+    def test_quantum_aliases_and_slices_keep_wire_order_and_scope(self):
+        source = HEADER + """qubit[6] q; bit[2] c;
+let even = q[0:2:4];
+let reverse = even[-1:-1:0];
+let pair = reverse[2] ++ reverse[0];
+{ let pair = q[{1, 5}]; x pair; }
+x pair[1];
+c = measure q[{4, 0}];
+reset pair[1];
+if (c == 1) { cx q[{1, 5}], q[{2, 3}]; }"""
+        result = json.loads(cli(source, '--clifford-t', '--dump', '--dump2', '--run', '--cost', '--json').stdout)
+        self.assertIn('cx q[5], q[3];', result['qasm3'])
+        self.assertEqual(result['run']['clbits'], '01')
+        self.assertEqual([entry['basis'] for entry in result['run']['statevector']], ['011101'])
+        for name in ('qasm2', 'qasm3'):
+            replay = json.loads(cli(result[name], '--run', '--json').stdout)
+            self.assertEqual(replay, result['run'])
+
+    def test_sliced_operands_validate_every_broadcast_pair(self):
+        for statements, message in (
+            ('let same = q[0:2] ++ q[2];', 'overlapping quantum alias'),
+            ('cx q[{0, 1}], q[{2, 1}];', 'overlapping gate operands'),
+            ('x q[1:0:3];', 'nonzero'),
+            ('x q[3:1];', 'empty'),
+            ('x q[{4}];', 'out of range'),
+        ):
+            with self.subTest(statements=statements):
+                self.assertIn(message, cli(HEADER + 'qubit[4] q; ' + statements, check=False).stderr)
+
     def test_counted_loops_keep_feedback_and_specialize_only_quantum_operations(self):
         source = HEADER + """qubit[3] q; bit[3] m;
 for int i in [2:-1:0] { p((i+1)*pi/4) q[i]; m[i] = measure q[i]; }
