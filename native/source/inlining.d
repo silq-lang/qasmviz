@@ -59,6 +59,8 @@ private struct Control {
     bool vector;
 }
 
+private enum Eigenbasis { diagonal, x, y, h, xx, yy, zz, bell }
+
 private struct Definition {
     Statement node;
     Name[string] globals;
@@ -723,10 +725,17 @@ private class Expander {
         long repetitions = 1;
         auto modifiers = stmt.modifiers;
         if (stmt.modifier.length) modifiers = [GateModifier(stmt.span, stmt.modifier)];
+        auto spectral = modifiers.canFind!(modifier => modifier.name == "pow" && integerConstant(modifier.parameter, names) is null);
+        auto inheritedInverse = inverse;
+        Expr[] exponents;
         foreach (modifier; modifiers) {
             switch (modifier.name) {
                 case "inv": inverse = !inverse; break;
                 case "pow":
+                    if (spectral) {
+                        exponents ~= modifier.parameter;
+                        break;
+                    }
                     repetitions *= integerModifier(modifier, names);
                     if (repetitions < -1_000_000 || repetitions > 1_000_000)
                         throw new Diagnostic(modifier.span, "gate power exceeds one million repetitions");
@@ -749,7 +758,8 @@ private class Expander {
         }
         auto operands = stmt.wires[first .. $];
         bool runtime = !callStack.length || definitions[callStack[$-1]].node.op != Op.gateDef;
-        auto arguments = expressionList(stmt.arguments, names, runtime);
+        auto parameters = expressionList(exponents ~ stmt.arguments, names, runtime);
+        auto arguments = parameters[exponents.length .. $];
         auto definition = visibleDefinition(stmt.name, stmt.span);
         if (definition !is null && definition.node.op == Op.extern_)
             throw new Diagnostic(stmt.span, "an extern cannot be used as a quantum gate");
@@ -763,6 +773,17 @@ private class Expander {
             Signature spec;
             if (!signature(gateName, spec) || spec.wires != operands.length || spec.arguments != arguments.length)
                 throw new Diagnostic(stmt.span, "invalid modified gate signature for " ~ gateName);
+        }
+        if (spectral) {
+            if (definition !is null) throw new Diagnostic(stmt.span, "real powers need a gate with a supported eigenspectrum");
+            foreach (control; controls)
+                if (control.vector) throw new Diagnostic(stmt.span, "real gate powers need scalar operands");
+            foreach (operand; operands)
+                if (vectorOperand(operand, names)) throw new Diagnostic(operand.span, "real gate powers need scalar operands");
+            countExpansion(stmt.span, 1);
+            poweredGate(canonicalName(gateName), arguments, wires(operands, names), controls,
+                        modifiers, parameters[0 .. exponents.length], inheritedInverse, stmt.span);
+            return;
         }
         if (controls.length > 1) {
             foreach (control; controls)
@@ -780,6 +801,92 @@ private class Expander {
                 throw new Diagnostic(stmt.span, "gate modifier expansion exceeds --max-inline-statements");
             builtinGate(gateName, arguments, wires(operands, names), controls, inverse, stmt.span);
         }
+    }
+
+    void poweredGate(string name, string[] args, string[] wires, Control[] controls,
+                     GateModifier[] modifiers, string[] exponents, bool inverse, Span span) {
+        // Literals preserve the built-in angles even when a source binding shadows pi.
+        enum pi = "3.141592653589793", tau = "6.283185307179586";
+        string zeroPhase = "0", onePhase = "0", extraPhase = "0";
+        Eigenbasis basis;
+        size_t internalControls;
+        switch (name) {
+            case "ccx": internalControls = 2; name = "x"; break;
+            case "cu1": internalControls = 1; name = "p"; break;
+            case "cx", "cy", "cz", "ch", "cp", "crx", "cry", "crz", "cswap":
+                internalControls = 1; name = name[1 .. $]; break;
+            default: break;
+        }
+        foreach (wire; wires[0 .. internalControls]) controls ~= Control(wire);
+        wires = wires[internalControls .. $];
+        switch (name) {
+            case "id": return;
+            case "gphase": zeroPhase = "float[64](" ~ args[0] ~ ")"; break;
+            case "s": onePhase = pi ~ "/2"; break;
+            case "sdg": onePhase = "-" ~ pi ~ "/2"; break;
+            case "t": onePhase = pi ~ "/4"; break;
+            case "tdg": onePhase = "-" ~ pi ~ "/4"; break;
+            case "p", "u1": onePhase = "float[64](" ~ args[0] ~ ")"; break;
+            case "z": onePhase = pi; break;
+            case "x": basis = Eigenbasis.x; onePhase = pi; break;
+            case "y": basis = Eigenbasis.y; onePhase = pi; break;
+            case "h": basis = Eigenbasis.h; onePhase = pi; break;
+            case "sx": basis = Eigenbasis.x; onePhase = pi ~ "/2"; break;
+            case "sxdg": basis = Eigenbasis.x; onePhase = "-" ~ pi ~ "/2"; break;
+            case "swap": basis = Eigenbasis.bell; extraPhase = pi; break;
+            case "iswap": basis = Eigenbasis.bell; onePhase = pi ~ "/2"; extraPhase = "-" ~ pi ~ "/2"; break;
+            case "rx", "ry", "rz", "rxx", "ryy", "rzz":
+                switch (name) {
+                    case "rx": basis = Eigenbasis.x; break;
+                    case "ry": basis = Eigenbasis.y; break;
+                    case "rxx": basis = Eigenbasis.xx; break;
+                    case "ryy": basis = Eigenbasis.yy; break;
+                    case "rzz": basis = Eigenbasis.zz; break;
+                    default: break;
+                }
+                onePhase = "float[64](" ~ args[0] ~ ")/2";
+                zeroPhase = "-(" ~ onePhase ~ ")";
+                break;
+            default: throw new Diagnostic(span, "real powers need a gate with a supported eigenspectrum");
+        }
+
+        string power(string phase) {
+            if (phase == "0") return phase;
+            size_t i = exponents.length;
+            foreach_reverse (modifier; modifiers) {
+                if (modifier.name == "inv") phase = "-(" ~ phase ~ ")";
+                else if (modifier.name == "pow") {
+                    // The principal phase is in (-pi, pi]. Each power uses the spectrum of its operand.
+                    auto principal = format!"(%s-mod(mod(%s-(%s),%s)+%s,%s))"(pi, pi, phase, tau, tau, tau);
+                    phase = "(" ~ exponents[--i] ~ ")*" ~ principal;
+                }
+            }
+            return inverse ? "-(" ~ phase ~ ")" : phase;
+        }
+
+        auto zero = power(zeroPhase), one = power(onePhase);
+        if (zero != "0") builtinGate("gphase", [zero], [], controls, false, span);
+        if (!wires.length) return;
+        auto difference = zero == "0" ? one : "(" ~ one ~ ")-(" ~ zero ~ ")";
+        auto yAxis = basis == Eigenbasis.y || basis == Eigenbasis.yy;
+        auto hadamards = yAxis || basis == Eigenbasis.x || basis == Eigenbasis.xx;
+        auto parity = wires.length == 2;
+        if (basis == Eigenbasis.h) writeGate("ry", ["-" ~ pi ~ "/4"], wires);
+        if (yAxis) foreach (wire; wires) writeGate("sdg", [], [wire]);
+        if (hadamards) foreach (wire; wires) writeGate("h", [], [wire]);
+        if (parity) writeGate("cx", [], wires);
+        if (basis == Eigenbasis.bell) writeGate("h", [], wires[0 .. 1]);
+
+        if (difference != "0") builtinGate("p", [difference], wires[$-1 .. $], controls, false, span);
+        if (basis == Eigenbasis.bell) {
+            auto extra = "(" ~ power(extraPhase) ~ ")-(" ~ one ~ ")";
+            builtinGate("p", [extra], wires[1 .. 2], controls ~ Control(wires[0]), false, span);
+            writeGate("h", [], wires[0 .. 1]);
+        }
+        if (parity) writeGate("cx", [], wires);
+        if (hadamards) foreach (wire; wires) writeGate("h", [], [wire]);
+        if (yAxis) foreach (wire; wires) writeGate("s", [], [wire]);
+        if (basis == Eigenbasis.h) writeGate("ry", [pi ~ "/4"], wires);
     }
 
     void writeGate(string name, string[] args, string[] operands, string modifier = "") {

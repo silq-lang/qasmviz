@@ -111,6 +111,31 @@ class OracleTests(unittest.TestCase):
         self.assertNotIn('t q[1]', out)
         np.testing.assert_allclose(Operator(parse(out)).data, Operator(parse(source)).data, atol=1e-12, rtol=0)
 
+    def test_real_gate_powers_use_the_principal_phase_in_modifier_order(self):
+        from qiskit.circuit.library import RXGate, SGate, SwapGate, SXGate, XGate
+
+        swap = Operator(SwapGate()).data
+        square_root_swap = (np.eye(4) + swap + 1j * (np.eye(4) - swap)) / 2
+        root_iswap = np.eye(4, dtype=complex)
+        root_iswap[1:3, 1:3] = np.array([[1, 1j], [1j, 1]]) / np.sqrt(2)
+        cases = (
+            (1, 'pow(0.5) @ inv @ x q[0];', Operator(SXGate()).data),
+            (1, 'inv @ pow(0.5) @ x q[0];', Operator(SXGate().inverse()).data),
+            (1, 'pow(0.5) @ pow(2) @ x q[0];', np.eye(2)),
+            (1, 'pow(2) @ pow(0.5) @ x q[0];', Operator(XGate()).data),
+            (1, 'pow(0.5) @ rx(3*pi) q[0];', Operator(RXGate(-np.pi/2)).data),
+            (1, 'pow(0.5) @ rz(2*pi) q[0];', 1j * np.eye(2)),
+            (2, 'negctrl @ pow(0.5) @ z q[0],q[1];', Operator(SGate().control(ctrl_state=0)).data),
+            (2, 'pow(0.5) @ swap q[0],q[1];', square_root_swap),
+            (2, 'pow(0.5) @ iswap q[0],q[1];', root_iswap),
+        )
+        for width, operation, expected in cases:
+            with self.subTest(operation=operation):
+                source = f'OPENQASM 3.0; include "stdgates.inc"; qubit[{width}] q; {operation}'
+                out = subprocess.run([BINARY, '--clifford-t', '--dump'], input=source, text=True,
+                                     capture_output=True, check=True).stdout
+                np.testing.assert_allclose(Operator(parse(out)).data, expected, atol=1e-12, rtol=0)
+
     def test_multi_controlled_rotations_and_clean_ancillas_preserve_unitaries(self):
         source = ('OPENQASM 3.0; include "stdgates.inc"; qubit[4] q; '
                   'ctrl(3) @ x q[0],q[1],q[2],q[3]; '

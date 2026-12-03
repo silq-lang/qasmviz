@@ -731,6 +731,15 @@ view = true; x q[int(m)];
         self.assertIn('if (m)', report['qasm3'])
         self.assertEqual(report['run']['statevector'][0]['basis'], '01')
 
+    def test_real_power_can_use_a_measurement_derived_exponent(self):
+        source = HEADER + """qubit[2] q; x q[0]; bit m = measure q[0];
+pow(int(m)/2.0) @ x q[1];"""
+        result = json.loads(cli(source, '--clifford-t', '--run', '--dump', '--json').stdout)
+        state = {v['basis']: complex(v['re'], v['im']) for v in result['run']['statevector']}
+        self.assertEqual(set(state), {'10', '11'})
+        self.assertAlmostEqual(state['10'], (1+1j)/2)
+        self.assertAlmostEqual(state['11'], (1-1j)/2)
+
     def test_local_cliffords_and_swap_cannot_generate_cx(self):
         reply = cli(HEADER + 'qubit q; h q;', '--clifford-t-ext=[h,s,swap]', '--dump', check=False)
         self.assertEqual(reply.returncode, 2)

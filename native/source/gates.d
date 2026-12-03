@@ -308,6 +308,7 @@ struct Synthesis {
         }
 
         switch (name) {
+            case "gphase": phase(args[0]); break;
             case "id": break;
             case "h", "s", "sdg", "t", "tdg": emit(name, qs[0]); break;
             case "x": x(qs[0]); break;

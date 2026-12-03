@@ -711,6 +711,10 @@ private class Frontend {
         if (!arity) return null;
         if (call.arguments.length != arity) throw new Diagnostic(call.span, "incorrect argument count for " ~ name);
         auto a = known(call.arguments[0], shot);
+        if (name == "mod") {
+            auto b = known(call.arguments[1], shot);
+            return a is null || b is null ? null : binary(call.span, "%", a, b);
+        }
         if (a is null || a.inPi || a.fractional) return null;
         if (name == "popcount") {
             if (a.value.numerator < 0) return null;
@@ -718,7 +722,6 @@ private class Frontend {
         }
         auto b = known(call.arguments[1], shot);
         if (b is null || b.inPi || b.fractional) return null;
-        if (name == "mod") return binary(call.span, "%", a, b);
         if (!a.unsignedInt || !a.integerWidth) return null;
         auto width = cast(long) a.integerWidth;
         auto distance = b.value.numerator % width;
@@ -801,9 +804,11 @@ private class Frontend {
                 return new Number(Rational(a.value.numerator / b.value.numerator, BigInt(1)));
             return new Number(a.value / b.value, pi, true);
         case "%":
-            if (pi || fractional) return null;
             if (b.value.isZero()) throw new Diagnostic(span, "division by zero");
-            return new Number(Rational(a.value.numerator % b.value.numerator, BigInt(1)));
+            if (!sameUnit) return floatingBinary(span, operation, a, b);
+            auto quotient = a.value / b.value;
+            auto truncated = Rational(quotient.numerator / quotient.denominator, BigInt(1));
+            return new Number(a.value - b.value * truncated, pi, fractional);
         case "**":
             if (pi || fractional || b.value.numerator < 0) return floatingBinary(span, operation, a, b);
             return new Number(Rational(integerPower(a.value.numerator, b.value.numerator), BigInt(1)));
@@ -2441,7 +2446,7 @@ private class Frontend {
         const runtimeWires = runtime.length != 0;
         foreach (arg; stmt.arguments) checkExpr(arg, &runtime);
 
-        if (!stmt.wires.length && stmt.name == "gphase") return;
+        if (!stmt.wires.length && stmt.name == "gphase" && (!targeted || runtime.length)) return;
 
         Bound[string] loweredCounts;
         string replacement;
