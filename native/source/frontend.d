@@ -2741,7 +2741,7 @@ private class Frontend {
                 stmt.modifier = first.name;
                 stmt.modifiers = stmt.modifiers[1 .. $];
             }
-            if (!(eulerGate(stmt.name) || stmt.name in poweredDefinitions) ||
+            if (!(eulerGate(stmt.name) || stmt.name == "cu" || stmt.name in poweredDefinitions) ||
                 stmt.modifiers.canFind!(mod => mod.name != "pow" && mod.name != "inv"))
                 throw new Diagnostic(stmt.span, "unresolved gate modifier");
         }
@@ -2802,6 +2802,11 @@ private class Frontend {
         auto custom = stmt.name in poweredDefinitions;
         if (custom !is null) spec = Signature(1, custom.parameters.length);
         normalizeGateModifiers(stmt);
+        if (stmt.name == "cu" && stmt.modifiers.length) {
+            if (stmt.modifier.length) throw new Diagnostic(stmt.span, "a fractional cu gate already has one control");
+            stmt.modifier = "ctrl";
+            spec.wires = 1;
+        }
         auto pulseOnly = (!standard || stmt.size !is null) && (stmt.name in calibrated) !is null;
         if (pulseOnly && (targeted || options.simulate))
             throw new Diagnostic(stmt.span, "gate " ~ stmt.name ~ " requires its pulse backend");
@@ -3146,9 +3151,11 @@ private class Frontend {
         }
 
         auto zero = Angle(Rational(0));
-        if (eulerGate(stmt.name) && stmt.name != "u2" && angles[0].exact && angles[0].turnsOfPi.isInteger() &&
+        if ((eulerGate(stmt.name) || stmt.name == "cu") && stmt.name != "u2" && angles[0].exact &&
+            angles[0].turnsOfPi.isInteger() &&
             angles[0].turnsOfPi.numerator % 2 == 0) {
             auto base = stmt.name == "U" ? zero : angles[0].half();
+            if (stmt.name == "cu") base = base.add(angles[3]);
             auto a = transform(base), b = transform(base.add(angles[1]).add(angles[2]));
             return [zero, zero, b.add(a.negated()), a];
         }
@@ -3163,7 +3170,8 @@ private class Frontend {
         } else {
             double[] original;
             foreach (angle; angles) original ~= angle.numeric();
-            base = unitary(stmt.name, original);
+            base = stmt.name == "cu" ? withPhase(unitary("u3", original[0 .. 3]), original[3]) :
+                                      unitary(stmt.name, original);
         }
         auto result = euler(transformEigenphases(base, (phase) => transform(Angle(phase)).numeric()));
         Angle[] output;

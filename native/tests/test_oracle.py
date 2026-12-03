@@ -112,12 +112,13 @@ class OracleTests(unittest.TestCase):
         np.testing.assert_allclose(Operator(parse(out)).data, Operator(parse(source)).data, atol=1e-12, rtol=0)
 
     def test_real_gate_powers_use_the_principal_phase_in_modifier_order(self):
-        from qiskit.circuit.library import RXGate, SGate, SwapGate, SXGate, XGate
+        from qiskit.circuit.library import ECRGate, RXGate, SGate, SwapGate, SXGate, XGate
 
         swap = Operator(SwapGate()).data
         square_root_swap = (np.eye(4) + swap + 1j * (np.eye(4) - swap)) / 2
         root_iswap = np.eye(4, dtype=complex)
         root_iswap[1:3, 1:3] = np.array([[1, 1j], [1j, 1]]) / np.sqrt(2)
+        root_ecr = ((1+1j) * np.eye(4) + (1-1j) * Operator(ECRGate()).data) / 2
         cases = (
             (1, 'pow(0.5) @ inv @ x q[0];', Operator(SXGate()).data),
             (1, 'inv @ pow(0.5) @ x q[0];', Operator(SXGate().inverse()).data),
@@ -128,6 +129,9 @@ class OracleTests(unittest.TestCase):
             (2, 'negctrl @ pow(0.5) @ z q[0],q[1];', Operator(SGate().control(ctrl_state=0)).data),
             (2, 'pow(0.5) @ swap q[0],q[1];', square_root_swap),
             (2, 'pow(0.5) @ iswap q[0],q[1];', root_iswap),
+            (2, 'pow(0.5) @ ecr q[0],q[1];', root_ecr),
+            (2, 'pow(0.5) @ cu(0,0,pi,pi) q[0],q[1];', np.diag([1, 1j, 1, 1])),
+            (2, 'pow(0.5) @ cu3(0,0,pi) q[0],q[1];', Operator(SGate().control()).data),
         )
         for width, operation, expected in cases:
             with self.subTest(operation=operation):

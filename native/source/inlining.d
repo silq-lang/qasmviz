@@ -1024,11 +1024,18 @@ private class Expander {
                     retainPoweredGate(*definition, stmt.span, arguments.length, actual.length);
                     writeEulerPower(stmt.name, arguments, wires(actual, scope_), selected,
                                     modifiers, exponents_, inheritedInverse, stmt.span);
-                } else if (eulerGate(name))
-                    writeEulerPower(name, arguments, wires(actual, scope_), selected,
-                                    modifiers, exponents_, inheritedInverse, stmt.span);
-                else poweredGate(name, arguments, wires(actual, scope_), selected, modifiers,
-                                 exponents_, inheritedInverse, stmt.span);
+                } else {
+                    auto targets = wires(actual, scope_);
+                    if (name == "cu3") {
+                        writeEulerPower("u3", arguments, targets[1 .. 2], selected ~ Control(targets[0]),
+                                        modifiers, exponents_, inheritedInverse, stmt.span);
+                    } else if (eulerGate(name) || name == "cu") {
+                        if (name == "cu" && selected.length)
+                            throw new Diagnostic(stmt.span, "a fractional cu gate already has one control");
+                        writeEulerPower(name, arguments, targets, selected, modifiers, exponents_, inheritedInverse, stmt.span);
+                    } else poweredGate(name, arguments, targets, selected, modifiers,
+                                       exponents_, inheritedInverse, stmt.span);
+                }
             } else if (repeatedPower) {
                 repeatGate(parameters[0 .. exponents.length], inverse, stmt.span, (adjoint) {
                     if (definition !is null)
@@ -1131,6 +1138,18 @@ private class Expander {
                      GateModifier[] modifiers, string[] exponents, bool inverse, Span span) {
         // Literals preserve the built-in angles even when a source binding shadows pi.
         enum pi = "3.141592653589793", tau = "6.283185307179586";
+        if (name == "ecr") {
+            // ECR is a conjugated X. Undo the basis change before powering
+            // X, then restore it on the two target wires.
+            writeGate("h", [], wires[1 .. 2]);
+            writeGate("rzz", [pi ~ "/4"], wires);
+            writeGate("h", [], wires[1 .. 2]);
+            poweredGate("x", [], wires[0 .. 1], controls, modifiers, exponents, inverse, span);
+            writeGate("h", [], wires[1 .. 2]);
+            writeGate("rzz", ["-" ~ pi ~ "/4"], wires);
+            writeGate("h", [], wires[1 .. 2]);
+            return;
+        }
         string zeroPhase = "0", onePhase = "0", extraPhase = "0";
         Eigenbasis basis;
         size_t internalControls;
