@@ -1396,7 +1396,7 @@ private class Frontend {
             }
             if (subscripts.length == rank || number is null) return number;
             if (!bitAddressable(array.type) || !array.valueWidth)
-                throw new Diagnostic(expression.span, "bit indexing requires a sized integer or angle array element");
+                throw new Diagnostic(expression.span, "bit indexing requires a sized bit, integer or angle array element");
             if (slice(subscripts[$-1]) && array.valueWidth <= 4096)
                 return selectedBits(number, selectionOffsets(subscripts[$-1], array.valueWidth, shot));
             auto bit = arrayIndex(subscripts[$-1], array.valueWidth, shot);
@@ -1567,7 +1567,8 @@ private class Frontend {
     Bound operandWidth(Reference operand, Type type) {
         auto binding = requireBinding(operand);
         operands[operand.span.begin] = binding;
-        if (binding.type != type) throw new Diagnostic(operand.span, "operand has the wrong register type");
+        if (binding.type != type || binding.dimensions.length)
+            throw new Diagnostic(operand.span, "operand has the wrong register type");
         checkExpr(operand.index);
         if (operand.index !is null) {
             if (slice(operand.index)) {
@@ -1841,7 +1842,7 @@ private class Frontend {
     }
 
     static bool integerType(Type type) { return type == Type.int_ || type == Type.uint_; }
-    static bool bitAddressable(Type type) { return integerType(type) || type == Type.angle; }
+    static bool bitAddressable(Type type) { return integerType(type) || type == Type.angle || type == Type.bit; }
 
     bool integerExpression(Expr value) {
         switch (value.kind) {
@@ -2776,7 +2777,8 @@ private class Frontend {
         binding.type = stmt.type;
         binding.name = stmt.name;
         binding.declarationLoop = loopDepth;
-        binding.array = stmt.size !is null && (stmt.type == Type.qubit || stmt.type == Type.bit);
+        binding.array = stmt.size !is null && !stmt.dimensions.length &&
+                        (stmt.type == Type.qubit || stmt.type == Type.bit);
         binding.immutableValue = stmt.constant || stmt.direction == Direction.input;
         if (stmt.size !is null) {
             checkExpr(stmt.size);
@@ -2905,7 +2907,7 @@ private class Frontend {
     }
 
     void arrayShape(Binding binding, Expr[] dimensions, Span span) {
-        if (dimensions.length > 7 || binding.type == Type.bit || binding.type == Type.qubit || binding.type == Type.stretch)
+        if (dimensions.length > 7 || binding.type == Type.qubit || binding.type == Type.stretch)
             throw new Diagnostic(span, "invalid array element type or rank");
         binding.cells = 1;
         foreach (extent; dimensions) {
@@ -4129,7 +4131,7 @@ private class Frontend {
     ScheduleNode classicalCopy(Statement stmt, Shot statics, bool arm) {
         auto binding = destinations.get(stmt, null);
         if (binding !is null && integerType(binding.type)) return integerCopy(stmt, binding, statics, arm);
-        if (binding is null || arm || binding.size > 4096 ||
+        if (binding is null || arm || binding.dimensions.length || binding.size > 4096 ||
             (binding.type != Type.bit && binding.type != Type.bool_) ||
             (stmt.op == Op.assign && stmt.name != "=")) throw new AnalysisUnavailable();
         auto node = new ScheduleNode(LayerKind.copy);
@@ -4779,9 +4781,11 @@ private class Frontend {
         auto raw = value.value.numerator;
         switch (destination.type) {
             case Type.bit:
-                if (destination.size > 4096) break;
-                if (raw >= 0 && raw < (BigInt(1) << destination.size))
-                    return new Number(value.value, false, false, true, destination.size, double.nan, destination.array);
+                auto packed = destination.dimensions.length ? destination.valueWidth != 0 : destination.array;
+                auto width = destination.dimensions.length ? max(1, destination.valueWidth) : destination.size;
+                if (width > 4096) break;
+                if (raw >= 0 && raw < (BigInt(1) << width))
+                    return new Number(value.value, false, false, true, width, double.nan, packed);
                 break;
             case Type.int_, Type.uint_:
                 if (value.fractional) break;
@@ -5172,9 +5176,13 @@ private class Frontend {
     static string bitText(Binding binding, Shot shot) {
         auto value = shot.values.get(binding, null);
         auto raw = value is null ? BigInt(0) : value.value.numerator;
-        auto text = new char[binding.size];
-        foreach (i; 0 .. binding.size)
-            text[binding.size - i - 1] = ((raw >> i) & 1) == 1 ? '1' : '0';
+        return bitString(raw, binding.size);
+    }
+
+    static string bitString(BigInt raw, size_t width) {
+        auto text = new char[width];
+        foreach (i; 0 .. width)
+            text[width - i - 1] = ((raw >> i) & 1) == 1 ? '1' : '0';
         return text.idup;
     }
 
@@ -5207,6 +5215,7 @@ private class Frontend {
         if (binding.type == Type.float_ || binding.type == Type.angle) return JSONValue(asDouble(value));
         if (binding.type == Type.complex_) return JSONValue(["re": JSONValue(value.floating), "im": JSONValue(value.imaginary)]);
         auto raw = value.value.numerator;
+        if (binding.type == Type.bit && value.bits) return JSONValue(bitString(raw, value.integerWidth));
         enum maxJsonInteger = 9007199254740991L;
         return raw < -maxJsonInteger || raw > maxJsonInteger ? JSONValue(format!"%s"(raw))
                                                             : JSONValue(raw.toLong());

@@ -455,6 +455,21 @@ if (bit[4](phase_value) == "0110" && -phase_value == 5*pi/4 && tie == quarter) {
         self.assertEqual(result['expected-counts']['t-count'], {'numerator': 2, 'denominator': 1})
         self.assertAlmostEqual(result['run']['outputs']['phase_value'], 2.356194490192345)
 
+    def test_arrays_of_bits_keep_element_widths_and_support_borrowed_updates(self):
+        source = HEADER + """qubit q;
+def edit(mutable array[bit[3], #dim=1] dst) { dst[0][1] = 1; dst[1][0:1] = "11"; }
+array[bit[3],2] data = {"101", "010"};
+output array[bit[3],2] packed;
+output array[bit,2] flags;
+packed = data; edit(packed);
+flags = {packed[0][2], int(packed[1]) == 3};
+if (flags[0] && flags[1]) { x q; }
+"""
+        result = json.loads(cli(source, '--clifford-t', '--run', '--json').stdout)
+        self.assertEqual(result['outputs']['packed'], ['111', '011'])
+        self.assertEqual(result['outputs']['flags'], [1, 1])
+        self.assertEqual(result['statevector'][0]['basis'], '1')
+
     def test_multidimensional_arrays_keep_copies_and_measurement_paths_independent(self):
         source = HEADER + """array[int[8],2,2] data = {{1,2},{3,4}};
 array[int[8],2,2] copied;
