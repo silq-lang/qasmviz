@@ -9,6 +9,7 @@ import schedule : LayerKind, ScheduleNode;
 struct FeedbackResult {
     Rational*[string] counts;
     Rational*[size_t] probabilities;
+    Rational*[][ScheduleNode] marginals;
     bool partial;
 }
 
@@ -78,10 +79,17 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ProofBudget budget) {
     foreach (i, node; nodes) {
         budget.spend(1);
         if (node.kind == LayerKind.measure) {
+            Rational*[] samples;
             foreach (j, key; node.keys) {
                 auto last = key in lastNeeded;
-                if (last !is null && *last > i) result.probabilities[key] = facts.probability(node.wires[j]);
+                Rational* p;
+                if (last !is null && *last > i) {
+                    p = facts.probability(node.wires[j]);
+                    result.probabilities[key] = p;
+                }
+                samples ~= p;
             }
+            result.marginals[node] = samples;
             facts.boundary();
             add("measurements", new Rational(cast(long) node.wires.length));
         } else if (node.kind == LayerKind.choice) {

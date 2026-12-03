@@ -266,6 +266,18 @@ seen=measure q; if(seen){t q;}"""
         self.assertEqual(report['expected-counts']['t-count'], {'numerator': 75, 'denominator': 1})
         self.assertEqual(report['expected-counts']['measurements'], {'numerator': 150, 'denominator': 1})
 
+    def test_streamed_depth_uses_readout_versions_and_avoids_competing_maxima(self):
+        header = HEADER + 'qubit[31] q; bit b; '
+        repeated = header + (
+            'reset q[0]; h q[0]; b=measure q[0]; if(b){t q[1];} ' * 100)
+        result = json.loads(cli(repeated, '--json').stdout)
+        self.assertEqual(result['expected-depths']['t-depth'], {'numerator': 50, 'denominator': 1})
+        parallel = header + """bit c; h q[0]; h q[1]; b=measure q[0]; c=measure q[1];
+if(b){t q[2];} if(c){t q[3];}"""
+        result = json.loads(cli(parallel, '--json').stdout)
+        self.assertNotIn('expected-depths', result)
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
+
     def test_unsupported_synthesis_and_malformed_inputs_have_locations(self):
         for body, message in [
             ('qubit q; float a; rz(a) q;', 'finite loop domain or one scalar bit'),

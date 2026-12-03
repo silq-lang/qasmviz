@@ -11,6 +11,7 @@ import syntax;
 import simulation : Statevector;
 import schedule : Clock, Layer, LayerKind, Metric, ScheduleNode;
 import qasm2 : Qasm2Writer, Qasm2ExportError;
+import mean_depth : expectedDepth;
 import probability : AnalysisUnavailable, ExactVector, ProofBudget, Quadratic;
 import std.algorithm : canFind, max, min, sort;
 import std.array : appender, join, replace;
@@ -1151,6 +1152,16 @@ private class Frontend {
                 auto budget = new ProofBudget(2048 + min(program.source.length, 500_000) * 24);
                 auto streamed = analyzeFeedback(nodes, budget);
                 attachFeedbackCounts(streamed);
+                foreach (i, name; depthNames) {
+                    auto bound = name in result.depthBounds;
+                    if (bound is null || !bound.unknownUpper && bound.lower == bound.upper) continue;
+                    auto depth = expectedDepth(nodes, streamed.marginals, i, budget);
+                    if (depth !is null) {
+                        auto mean = fraction(Quadratic(1) * *depth);
+                        if (!mean.isNull) result.expectedDepths[name] = mean;
+                    }
+                }
+                if (result.expectedDepths.length) result.expectedDepths["initial-state"] = JSONValue("zero");
             }
         } catch (AnalysisUnavailable) {
         } catch (ArithmeticLimit) {

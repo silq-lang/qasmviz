@@ -1,0 +1,185 @@
+module mean_depth;
+
+import exact : Rational;
+import probability : ProofBudget;
+import schedule : Layer, LayerKind, ScheduleNode;
+import std.algorithm : max, min;
+
+private struct Depth {
+    long low, high, offset;
+    size_t expression;
+    Rational* mean;
+}
+
+private struct Increment {
+    size_t parent, sample;
+    long weight;
+}
+
+private struct Conditional {
+    size_t sample, left, right;
+    long leftOffset, rightOffset;
+}
+
+/// A scheduling max has a mean when one input dominates on every shot.
+/// A conditional adds a weighted bit to the mean only when its arms share
+/// a common scheduling expression. No independence assumptions are used.
+private final class DepthExpressions {
+    private Increment[size_t] byID;
+    private size_t[Increment] increments;
+    private size_t[Conditional] conditions;
+    private size_t next = 1;
+    Depth zero;
+
+    this() { zero.mean = new Rational(0); }
+
+    Depth add(Depth source, long weight) {
+        source.low += weight;
+        source.high += weight;
+        source.offset += weight;
+        if (weight && source.mean !is null) source.mean = (*source.mean + Rational(weight)).boxed();
+        return source;
+    }
+
+    private bool dominates(Depth a, Depth b) {
+        if (a.low >= b.high) return true;
+        long[8] deltas;
+        size_t[8] samples;
+        size_t terms;
+        auto x = a.expression, y = b.expression;
+        foreach (_; 0 .. 8) {
+            if (x == y) break;
+            auto latest = max(x, y);
+            auto step = latest in byID;
+            if (step is null) return false;
+            size_t index;
+            while (index < terms && samples[index] != step.sample) ++index;
+            if (index == terms) samples[terms++] = step.sample;
+            if (x == latest) {
+                x = step.parent;
+                deltas[index] += step.weight;
+            } else {
+                y = step.parent;
+                deltas[index] -= step.weight;
+            }
+        }
+        auto gap = a.offset - b.offset;
+        foreach (change; deltas[0 .. terms]) gap += min(0, change);
+        return x == y && gap >= 0;
+    }
+
+    Depth latest(Depth[] candidates) {
+        if (!candidates.length) return zero;
+        auto highest = candidates[0];
+        foreach (other; candidates[1 .. $])
+            if (other.high > highest.high || other.high == highest.high && other.low > highest.low) highest = other;
+
+        auto lower = highest.low;
+        bool proof = true;
+        foreach (other; candidates) {
+            lower = max(lower, other.low);
+            proof = proof && dominates(highest, other);
+        }
+        if (proof) return highest;
+        // This maximum is a new, unresolved joint expression.
+        return Depth(lower, highest.high, 0, next++, null);
+    }
+
+    Depth choose(size_t sample, Rational* probability, Depth absent, Depth present) {
+        if (probability !is null) {
+            if (probability.isZero()) return absent;
+            if (*probability == Rational(1)) return present;
+        }
+        auto lo = min(absent.low, present.low), hi = max(absent.high, present.high);
+        if (absent.expression == present.expression) {
+            auto delta = present.offset - absent.offset;
+            if (!delta) return absent;
+            auto increment = Increment(absent.expression, sample, delta);
+            auto existing = increment in increments;
+            size_t id;
+            if (existing is null) {
+                id = next++;
+                increments[increment] = id;
+                byID[id] = increment;
+            } else id = *existing;
+            Rational* mean;
+            if (absent.mean !is null && probability !is null)
+                mean = (*absent.mean + *probability * Rational(delta)).boxed();
+            return Depth(lo, hi, absent.offset, id, mean);
+        }
+        auto combination = Conditional(sample, absent.expression, present.expression, absent.offset, present.offset);
+        auto prior = combination in conditions;
+        if (prior is null) {
+            conditions[combination] = next++;
+            prior = combination in conditions;
+        }
+        return Depth(lo, hi, 0, *prior, null);
+    }
+}
+
+Rational* expectedDepth(ScheduleNode[] nodes, Rational*[][ScheduleNode] marginals,
+                        size_t metric, ProofBudget budget) {
+    auto expressions = new DepthExpressions();
+    struct Readout { size_t ordinal; Depth ready; Rational* probability; }
+    size_t sequence;
+    Readout[size_t] bits;
+    Depth[size_t] clocks;
+    auto zero = expressions.zero;
+
+    bool update(ref Depth[size_t] state, Layer[] layers) {
+        foreach (layer; layers) {
+            budget.spend(1 + layer.wires.length);
+            if (metric == 1 && layer.unknownT) return false;
+            if (!(layer.metrics & (1U << metric))) continue;
+            Depth[] incoming;
+            foreach (wire; layer.wires) incoming ~= state.get(wire, zero);
+            auto finish = expressions.add(expressions.latest(incoming), cast(long) layer.work[metric]);
+            foreach (wire; layer.wires) state[wire] = finish;
+        }
+        return true;
+    }
+
+    bool arm(ref Depth[size_t] state, ScheduleNode[] block) {
+        foreach (node; block) {
+            budget.spend(1);
+            final switch (node.kind) {
+                case LayerKind.gates: if (!update(state, node.layers)) return false; break;
+                case LayerKind.fence: if (!update(state, [Layer(node.wires)])) return false; break;
+                case LayerKind.reset:
+                    foreach (wire; node.wires) if (!update(state, [Layer.operation([wire], 0)])) return false;
+                    break;
+                case LayerKind.measure, LayerKind.choice: return false;
+            }
+        }
+        return true;
+    }
+
+    foreach (node; nodes) {
+        budget.spend(1);
+        if (node.kind == LayerKind.measure) {
+            auto probabilities = marginals.get(node, []);
+            foreach (i, wire; node.wires) {
+                Depth[] incoming = [clocks.get(wire, zero)];
+                if (node.keys.length && node.keys[i] in bits) incoming ~= bits[node.keys[i]].ready;
+                auto finish = expressions.add(expressions.latest(incoming), metric == 0 ? 1 : 0);
+                clocks[wire] = finish;
+                if (node.keys.length) bits[node.keys[i]] = Readout(++sequence, finish,
+                    probabilities.length ? probabilities[i] : null);
+            }
+        } else if (node.kind == LayerKind.choice) {
+            if (node.keys.length != 1 || node.complexGuard) return null;
+            auto measurement = node.keys[0] in bits;
+            if (measurement is null) return null;
+            Depth[size_t] yes, no;
+            foreach (wire; node.wires) {
+                auto start = expressions.latest([clocks.get(wire, zero), measurement.ready]);
+                yes[wire] = no[wire] = start;
+            }
+            if (!arm(yes, node.positiveGuard ? node.yes : node.no) ||
+                !arm(no, node.positiveGuard ? node.no : node.yes)) return null;
+            foreach (wire; node.wires)
+                clocks[wire] = expressions.choose(measurement.ordinal, measurement.probability, no[wire], yes[wire]);
+        } else if (!arm(clocks, [node])) return null;
+    }
+    return expressions.latest(clocks.values).mean;
+}
