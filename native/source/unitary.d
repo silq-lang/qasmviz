@@ -213,6 +213,7 @@ Euler euler(Matrix matrix) {
 
 /// Transform the two eigenphases of a U(2) matrix and retain its eigenvectors.
 Matrix transformEigenphases(Matrix matrix, scope double delegate(double) transform) {
+    if (matrix.size == 4) return transformPairEigenphases(matrix, transform);
     assert(matrix.size == 2);
     auto phase = arg(matrix.at(0, 0) * matrix.at(1, 1) - matrix.at(0, 1) * matrix.at(1, 0)) / 2;
     auto scale = cis(-phase);
@@ -236,4 +237,71 @@ Matrix transformEigenphases(Matrix matrix, scope double delegate(double) transfo
     result.at(0, 1) = difference * Complex64(x / axisLength, -y / axisLength);
     result.at(1, 0) = difference * Complex64(x / axisLength, y / axisLength);
     return result;
+}
+
+private Matrix hermitianEigenvectors(Matrix h) {
+    auto vectors = Matrix.identity(h.size);
+    foreach (sweep; 0 .. 24) {
+        bool changed;
+        foreach (p; 0 .. h.size)
+            foreach (q; p + 1 .. h.size) {
+                auto magnitude = abs(h.at(p, q));
+                if (magnitude <= 2 * double.epsilon) continue;
+                changed = true;
+                auto tau = (h.at(q, q).re - h.at(p, p).re) / (2 * magnitude);
+                auto tangent = (tau < 0 ? -1 : 1) / ((tau < 0 ? -tau : tau) + hypot(1.0, tau));
+                auto cosine = 1 / hypot(1.0, tangent);
+                auto sine = h.at(p, q) * cast(double)(cosine * tangent / magnitude);
+                auto jacobi = Matrix.identity(h.size);
+                jacobi.at(p, p) = jacobi.at(q, q) = Complex64(cosine, 0);
+                jacobi.at(p, q) = sine;
+                jacobi.at(q, p) = Complex64(-sine.re, sine.im);
+                h = jacobi.conjugateTranspose() * h * jacobi;
+                vectors = vectors * jacobi;
+            }
+        if (!changed) break;
+    }
+    return vectors;
+}
+
+private Matrix transformPairEigenphases(Matrix matrix, scope double delegate(double) transform) {
+    import std.algorithm : max;
+    import std.math : PI;
+
+    auto adjoint = matrix.conjugateTranspose();
+    Matrix bestBasis, diagonal;
+    double residual = double.infinity;
+    // An eigenphase pair can have equal real projections for one shift
+    // modulo pi. Test seven shifts to separate up to six pairs.
+    foreach (i; 0 .. 7) {
+        auto projection = Matrix(matrix.size);
+        auto rotation = cis(cast(double)PI * i / 7);
+        auto inverse = Complex64(rotation.re, -rotation.im);
+        foreach (j; 0 .. matrix.size * matrix.size)
+            projection.data[j] = (rotation * matrix.data[j] + inverse * adjoint.data[j]) / 2;
+        auto basis = hermitianEigenvectors(projection);
+        auto projected = basis.conjugateTranspose() * matrix * basis;
+        double error = 0;
+        foreach (row; 0 .. matrix.size)
+            foreach (col; 0 .. matrix.size)
+                if (row != col) error = max(error, abs(projected.at(row, col)));
+        if (error < residual) {
+            residual = error;
+            bestBasis = basis;
+            diagonal = projected;
+        }
+        if (residual <= 4 * double.epsilon) break;
+    }
+    if (residual > 1e-12) throw new EigenphaseError();
+    auto powered = Matrix(matrix.size);
+    foreach (i; 0 .. matrix.size) {
+        auto phase = arg(diagonal.at(i, i));
+        if (phase < -cast(double)PI + 8 * double.epsilon) phase = cast(double)PI;
+        powered.at(i, i) = cis(transform(phase));
+    }
+    return bestBasis * powered * bestBasis.conjugateTranspose();
+}
+
+class EigenphaseError : Exception {
+    this() { super("could not resolve eigenphases of the powered unitary"); }
 }

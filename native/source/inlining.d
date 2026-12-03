@@ -1494,24 +1494,25 @@ private class Expander {
 
     void retainPoweredGate(Definition definition, Span span, size_t parameters, size_t wires) {
         auto gate = definition.node;
-        if (gate.op != Op.gateDef || wires != 1 || gate.formals.length != parameters + 1 ||
-            gate.formals[$-1].type != Type.qubit ||
-            gate.formals[0 .. $-1].canFind!(formal => formal.type != Type.angle))
-            throw new Diagnostic(span, "real powers of custom gates require a single-qubit unitary");
+        if (gate.op != Op.gateDef || wires < 1 || wires > 2 || gate.formals.length != parameters + wires ||
+            gate.formals[parameters .. $].canFind!(formal => formal.type != Type.qubit) ||
+            gate.formals[0 .. parameters].canFind!(formal => formal.type != Type.angle))
+            throw new Diagnostic(span, "real powers of custom gates require a unitary on one or two qubits");
         if (gate in retained) return;
         auto previous = source;
         source = appender!string();
         scope(exit) source = previous;
         auto names = definition.globals.dup;
-        string[] arguments;
+        string[] arguments, operands;
         foreach (formal; gate.formals) {
             names[formal.name] = Name(formal.name, formal.type);
             if (formal.type == Type.angle) arguments ~= formal.name;
+            else operands ~= formal.name;
         }
         annotate(gate);
         auto declaration = "gate " ~ gate.name;
         if (arguments.length) declaration ~= "(" ~ arguments.join(", ") ~ ")";
-        line(declaration ~ " " ~ gate.formals[$-1].name ~ " {");
+        line(declaration ~ " " ~ operands.join(", ") ~ " {");
         enter(span, gate.name);
         scope(exit) callStack.length -= 1;
         emitGateBody(gate.body, names, [], false);

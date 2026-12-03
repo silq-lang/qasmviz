@@ -1043,6 +1043,18 @@ h q[1]; pow(k) @ U(0,0,pi) q[1];
             self.assertAlmostEqual(state['11'], 1j * 2 ** -0.5)
             self.assertEqual('pow(' in result['qasm3'], not flags)
 
+    def test_fractional_two_qubit_gate_reuses_nested_power_with_a_runtime_exponent(self):
+        source = HEADER + """gate controlled_x a,b { cx a,b; }
+gate step a,b { pow(0.5) @ controlled_x a,b; }
+qubit[3] q; x q[0]; bit seed = measure q[0]; x q[1];
+pow(float(seed)+1.0) @ step q[1],q[2];"""
+        result = json.loads(cli(source, '--run', '--dump', '--json').stdout)
+        self.assertIn('pow(', result['qasm3'])
+        state, = result['run']['statevector']
+        self.assertEqual(state['basis'], '111')
+        self.assertAlmostEqual(state['re'], 1)
+        self.assertAlmostEqual(state['im'], 0)
+
     def test_real_powers_of_user_defined_phase_gates_follow_feedback(self):
         source = HEADER + """gate own(theta) wire { p(theta) wire; }
 qubit[2] q; x q[0]; bit m = measure q[0]; h q[1];

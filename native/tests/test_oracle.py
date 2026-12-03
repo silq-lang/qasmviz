@@ -233,6 +233,35 @@ class OracleTests(unittest.TestCase):
         self.assertNotEqual(outcome.returncode, 0)
         self.assertIn('finite iterations within --max-inline-statements', outcome.stderr)
 
+    def test_fractional_two_qubit_definitions_preserve_spectrum_and_wire_order(self):
+        import json
+        from qiskit import QuantumCircuit
+        from qiskit.circuit.library import UnitaryGate
+
+        base = QuantumCircuit(2)
+        base.h(0)
+        base.cx(1, 0)
+        base.rx(0.341, 1)
+        base.cp(0.287, 0, 1)
+        base.global_phase = 0.193
+        phases, vectors = np.linalg.eig(Operator(base).data)
+        powered = vectors @ np.diag(np.exp(0.63j * np.angle(phases))) @ np.linalg.inv(vectors)
+        reference = QuantumCircuit(3)
+        reference.append(UnitaryGate(powered).control(ctrl_state=0), [1, 2, 0])
+        expected = Operator(reference).data
+        header = ('OPENQASM 3.0; include "stdgates.inc"; '
+                  'gate pair(a) x_, y_ { h x_; cx y_, x_; rx(a) y_; '
+                  'cp(0.287) x_, y_; gphase(0.193); } qubit[3] q; ')
+        for column in range(8):
+            with self.subTest(column=column):
+                prep = ''.join(f'x q[{i}];' for i in range(3) if column & (1 << i))
+                source = header + prep + 'negctrl @ pow(0.63) @ pair(0.341) q[1],q[2],q[0];'
+                report = json.loads(subprocess.check_output([BINARY, '--run', '--json'], input=source, text=True))
+                actual = np.zeros(8, dtype=complex)
+                for entry in report['statevector']:
+                    actual[int(entry['basis'][::-1], 2)] = complex(entry['re'], entry['im'])
+                np.testing.assert_allclose(actual, expected[:, column], atol=1e-12, rtol=0)
+
     def test_controlled_and_powered_register_gates_broadcast_per_lane(self):
         from qiskit import QuantumCircuit
 

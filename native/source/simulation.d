@@ -61,6 +61,14 @@ final class Statevector {
         apply(unitary(name, args), wires[controls .. $], mask, required);
     }
 
+    void gate(Matrix matrix, size_t[] wires, string modifier) {
+        if (!modifier.length) apply(matrix, wires, 0, 0);
+        else {
+            auto control = 1UL << wires[0];
+            apply(matrix, wires[1 .. $], control, modifier == "ctrl" ? control : 0);
+        }
+    }
+
     private void apply(Matrix gate, size_t[] wires, ulong control, ulong required) {
         spend(amplitudes.length * gate.size);
         ulong[] flips = [0];

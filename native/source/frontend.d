@@ -20,7 +20,7 @@ import optimize : Edit, GateSite, applyEdits, simplifyGates;
 import probability : AnalysisUnavailable, ExactVector, ProofBudget, Quadratic;
 import routing : FezLayout;
 import static_costs : staticCosts;
-import unitary : Complex64, Matrix, cis, euler, eulerGate, transformEigenphases, unitary, withPhase;
+import unitary : Complex64, EigenphaseError, Matrix, cis, controlled, euler, eulerGate, transformEigenphases, unitary, withPhase;
 import std.complex : arg;
 import std.algorithm : canFind, max, min, sort;
 import std.array : appender, join, replace;
@@ -134,6 +134,12 @@ private class SelectionShapeError : Diagnostic {
 private struct PoweredDefinition {
     Statement[] body;
     Binding[] parameters;
+    string[] wires;
+}
+
+private struct GateArguments {
+    Angle[] angles;
+    Matrix matrix;
 }
 
 private class Binding {
@@ -441,7 +447,7 @@ private class Frontend {
         try {
             Wire[] wires;
             foreach (operand; stmt.wires) wires ~= scalarWire(operand, statics);
-            return GateSite(stmt, canonicalName(stmt.name), wires, anglesOf(stmt, statics));
+            return GateSite(stmt, canonicalName(stmt.name), wires, gateArguments(stmt, statics).angles);
         } catch (AnalysisUnavailable) {
             return GateSite.init;
         } catch (SynthesisError) {
@@ -2871,18 +2877,27 @@ private class Frontend {
             if (!(eulerGate(stmt.name) || stmt.name == "cu" || stmt.name in poweredDefinitions) ||
                 stmt.modifiers.canFind!(mod => mod.name != "pow" && mod.name != "inv"))
                 throw new Diagnostic(stmt.span, "unresolved gate modifier");
+            if (stmt.name == "cu") {
+                if (stmt.modifier.length) throw new Diagnostic(stmt.span, "a fractional cu gate already has one control");
+                stmt.modifier = "ctrl";
+            }
         }
     }
 
     void declarePoweredGate(Statement stmt) {
         if (scopes.length != 1 || lookup(stmt.name) !is null || stmt.name in externs ||
-            stmt.name in poweredDefinitions || !stmt.formals.length || stmt.formals[$-1].type != Type.qubit)
-            throw new Diagnostic(stmt.span, "powered gate requires a unique global single-qubit definition");
+            stmt.name in poweredDefinitions)
+            throw new Diagnostic(stmt.span, "powered gate requires a unique global definition");
         scopes.length += 1;
         scope(exit) scopes.length -= 1;
         Binding[] parameters;
-        foreach (formal; stmt.formals[0 .. $-1]) {
-            if (formal.type != Type.angle || formal.name in scopes[$-1])
+        string[] wires;
+        foreach (formal; stmt.formals) {
+            if (formal.type == Type.qubit && !wires.canFind(formal.name) && formal.name !in scopes[$-1]) {
+                wires ~= formal.name;
+                continue;
+            }
+            if (formal.type != Type.angle || wires.length || formal.name in scopes[$-1])
                 throw new Diagnostic(stmt.span, "invalid parameter in a powered gate");
             auto binding = new Binding;
             binding.type = Type.angle;
@@ -2890,7 +2905,8 @@ private class Frontend {
             scopes[$-1][formal.name] = binding;
             parameters ~= binding;
         }
-        auto wire = stmt.formals[$-1].name;
+        if (!wires.length || wires.length > 2)
+            throw new Diagnostic(stmt.span, "powered gate requires one or two formal qubits");
         void validate(Statement[] body) {
             foreach (item; body) {
                 if (item.op == Op.block) {
@@ -2911,19 +2927,25 @@ private class Frontend {
                     throw new Diagnostic(item.span, "real powers of custom gates need a bounded unitary");
                 normalizeGateModifiers(item);
                 Signature spec;
-                if (auto other = item.name in poweredDefinitions) spec = Signature(1, other.parameters.length);
+                if (auto other = item.name in poweredDefinitions) spec = Signature(other.wires.length, other.parameters.length);
                 else if (!signature(item.name, spec) || (!stdgates && item.name != "U" && item.name != "gphase"))
                     throw new Diagnostic(item.span, "undefined gate in powered definition " ~ item.name);
                 auto width = spec.wires + (item.modifier.length ? 1 : 0);
-                if (width > 1 || item.wires.length != width || item.arguments.length != spec.arguments ||
-                    width && (item.wires[0].name != wire || item.wires[0].index !is null))
-                    throw new Diagnostic(item.span, "a powered gate must act on its single formal qubit");
+                if (item.name == "cu" && item.modifiers.length) --width;
+                if (width > wires.length || item.wires.length != width || item.arguments.length != spec.arguments)
+                    throw new Diagnostic(item.span, "incorrect signature inside a powered gate");
+                string[] used;
+                foreach (operand; item.wires) {
+                    if (!wires.canFind(operand.name) || used.canFind(operand.name) || operand.index !is null)
+                        throw new Diagnostic(operand.span, "a powered gate must act on distinct formal qubits");
+                    used ~= operand.name;
+                }
                 foreach (argument; item.arguments) checkExpr(argument);
                 foreach (modifier; item.modifiers) checkExpr(modifier.parameter);
             }
         }
         validate(stmt.body);
-        poweredDefinitions[stmt.name] = PoweredDefinition(stmt.body, parameters);
+        poweredDefinitions[stmt.name] = PoweredDefinition(stmt.body, parameters, wires);
         if (targeted) {
             auto original = stmt.span;
             if (stmt.annotations.length) original.begin = stmt.annotations[0].begin;
@@ -2936,13 +2958,9 @@ private class Frontend {
         Signature spec;
         auto standard = signature(stmt.name, spec);
         auto custom = stmt.name in poweredDefinitions;
-        if (custom !is null) spec = Signature(1, custom.parameters.length);
+        if (custom !is null) spec = Signature(custom.wires.length, custom.parameters.length);
         normalizeGateModifiers(stmt);
-        if (stmt.name == "cu" && stmt.modifiers.length) {
-            if (stmt.modifier.length) throw new Diagnostic(stmt.span, "a fractional cu gate already has one control");
-            stmt.modifier = "ctrl";
-            spec.wires = 1;
-        }
+        if (stmt.name == "cu" && stmt.modifiers.length) spec.wires = 1;
         auto pulseOnly = (!standard || stmt.size !is null) && (stmt.name in calibrated) !is null;
         if (pulseOnly && (targeted || options.simulate))
             throw new Diagnostic(stmt.span, "gate " ~ stmt.name ~ " requires its pulse backend");
@@ -3210,7 +3228,7 @@ private class Frontend {
         }
     }
 
-    Angle[] anglesOf(Statement stmt, Shot shot = null, ProofBudget matrixBudget = null) {
+    GateArguments gateArguments(Statement stmt, Shot shot = null, ProofBudget matrixBudget = null) {
         Angle[] angles;
         foreach (arg; stmt.arguments) {
             auto value = known(arg, shot);
@@ -3225,7 +3243,24 @@ private class Frontend {
                 angles ~= angleFromRadians(radians);
             }
         }
-        return stmt.modifiers.length ? poweredEuler(stmt, angles, shot, matrixBudget) : angles;
+        if (!stmt.modifiers.length) return GateArguments(angles);
+        Matrix base;
+        if (auto custom = stmt.name in poweredDefinitions) {
+            if (matrixBudget is null) matrixBudget = new ProofBudget(options.maxInlineStatements);
+            try { base = gateMatrix(*custom, angles, matrixBudget); }
+            catch (AnalysisUnavailable) {
+                throw new SynthesisError(stmt.span, "powered gate needs finite iterations within --max-inline-statements");
+            }
+        }
+        auto transform = phaseTransform(stmt, shot);
+        if (base.size > 2) {
+            try {
+                return GateArguments(angles, transformEigenphases(base, (phase) => transform(Angle(phase)).numeric()));
+            } catch (EigenphaseError exc) {
+                throw new SynthesisError(stmt.span, exc.msg);
+            }
+        }
+        return GateArguments(poweredEuler(stmt, angles, base, transform));
     }
 
     static Angle angleFromRadians(double radians) {
@@ -3242,7 +3277,7 @@ private class Frontend {
             auto angle = arguments[i];
             shot.values[binding] = angle.exact ? new Number(angle.turnsOfPi, true, true) : floatingNumber(angle.numeric());
         }
-        auto matrix = Matrix.identity(2);
+        auto matrix = Matrix.identity(1UL << definition.wires.length);
         void apply(Statement[] body) {
             foreach (item; body) {
                 budget.spend(1);
@@ -3263,32 +3298,44 @@ private class Frontend {
                     continue;
                 }
                 if (item.op != Op.gate) continue;
-                auto angles = anglesOf(item, shot, budget);
+                auto arguments = gateArguments(item, shot, budget);
                 double[] parameters;
-                foreach (angle; angles) {
+                foreach (angle; arguments.angles) {
                     auto radians = angle.numeric();
                     if (!isFinite(radians)) throw new SynthesisError(item.span, "powered gate needs finite angles");
                     parameters ~= radians;
                 }
                 Matrix operation;
-                if (item.modifiers.length) {
+                if (arguments.matrix.size) {
+                    operation = arguments.matrix;
+                } else if (item.modifiers.length) {
                     operation = withPhase(unitary("u3", parameters[0 .. 3]), parameters[3]);
                 } else if (item.name == "gphase") {
+                    if (!item.modifier.length) {
+                        matrix = withPhase(matrix, parameters[0]);
+                        continue;
+                    }
                     operation = Matrix.identity(2);
                     auto phase = cis(parameters[0]);
-                    if (item.modifier != "ctrl") operation.at(0, 0) = phase;
-                    if (item.modifier != "negctrl") operation.at(1, 1) = phase;
+                    const index = item.modifier == "ctrl" ? 1 : 0;
+                    operation.at(index, index) = phase;
                 } else if (auto other = item.name in poweredDefinitions) {
-                    operation = gateMatrix(*other, angles, budget);
+                    operation = gateMatrix(*other, arguments.angles, budget);
                 } else operation = unitary(item.name, parameters);
-                matrix = operation * matrix;
+                if (item.modifier.length && item.name != "gphase")
+                    operation = controlled(operation, item.modifier == "negctrl");
+                size_t[] wires;
+                foreach (operand; item.wires)
+                    foreach (i, wire; definition.wires)
+                        if (operand.name == wire) wires ~= i;
+                matrix = operation.placed(definition.wires.length, wires) * matrix;
             }
         }
         apply(definition.body);
         return matrix;
     }
 
-    Angle[] poweredEuler(Statement stmt, Angle[] angles, Shot shot, ProofBudget matrixBudget) {
+    Angle delegate(Angle) phaseTransform(Statement stmt, Shot shot) {
         struct Exponent { double value; Rational* exact; }
         Exponent[] exponents;
         foreach_reverse (mod; stmt.modifiers) {
@@ -3329,6 +3376,10 @@ private class Frontend {
             return phase;
         }
 
+        return &transform;
+    }
+
+    Angle[] poweredEuler(Statement stmt, Angle[] angles, Matrix baseMatrix, scope Angle delegate(Angle) transform) {
         auto zero = Angle(Rational(0));
         if ((eulerGate(stmt.name) || stmt.name == "cu") && stmt.name != "u2" && angles[0].exact &&
             angles[0].turnsOfPi.isInteger() &&
@@ -3338,13 +3389,8 @@ private class Frontend {
             auto a = transform(base), b = transform(base.add(angles[1]).add(angles[2]));
             return [zero, zero, b.add(a.negated()), a];
         }
-        Matrix base;
-        if (auto custom = stmt.name in poweredDefinitions) {
-            if (matrixBudget is null) matrixBudget = new ProofBudget(options.maxInlineStatements);
-            try { base = gateMatrix(*custom, angles, matrixBudget); }
-            catch (AnalysisUnavailable) {
-                throw new SynthesisError(stmt.span, "powered gate needs finite iterations within --max-inline-statements");
-            }
+        auto base = baseMatrix;
+        if (base.size) {
             if (base.at(0, 1) == Complex64(0, 0) && base.at(1, 0) == Complex64(0, 0)) {
                 auto a = transform(angleFromRadians(arg(base.at(0, 0))));
                 auto b = transform(angleFromRadians(arg(base.at(1, 1))));
@@ -3363,7 +3409,10 @@ private class Frontend {
         return output;
     }
 
-    Primitive[] decompose(Statement stmt, Angle[] angles, Wire[] wires, bool logical = false) {
+    Primitive[] decompose(Statement stmt, GateArguments arguments, Wire[] wires, bool logical = false) {
+        if (arguments.matrix.size)
+            throw new SynthesisError(stmt.span, "target synthesis of fractional two-qubit gates is unavailable");
+        auto angles = arguments.angles;
         if (!stmt.modifiers.length) return lowerGate(canonicalName(stmt.name), stmt.modifier, angles, wires, stmt.span, logical);
         Primitive[] result;
         if (angles[0].numeric()) {
@@ -3401,7 +3450,7 @@ private class Frontend {
         Wire[] wires;
         foreach (i; 0 .. stmt.wires.length) wires ~= Wire(i, "");
         try {
-            foreach (primitive; decompose(stmt, anglesOf(stmt), wires))
+            foreach (primitive; decompose(stmt, gateArguments(stmt), wires))
                 if (primitive.name == "t" || primitive.name == "tdg") add(counts, "t-count", copies);
         } catch (SynthesisError) {
             add(counts, "t-count", Bound(0, 0, true));
@@ -3497,12 +3546,12 @@ private class Frontend {
             countRawGate(stmt, Bound(copies, copies), counts);
             return "";
         }
-        auto angles = anglesOf(stmt);
+        auto arguments = gateArguments(stmt);
         auto replacement = appender!string;
         foreach (i; 0 .. copies) {
             Wire[] wires;
             foreach (operand; stmt.wires) wires ~= wireAt(operand, i);
-            auto operations = decompose(stmt, angles, wires);
+            auto operations = decompose(stmt, arguments, wires);
             if (!operations.length) return "";
             foreach (primitive; operations) {
                 if (++emitted > 1_000_000)
@@ -3906,11 +3955,11 @@ private class Frontend {
                     node = new ScheduleNode(LayerKind.gates);
                     visitGate(stmt, statics, (ids, operandList) {
                         Primitive[] lowered;
-                        Angle[] angles;
+                        GateArguments arguments;
                         bool unknown;
                         try {
-                            angles = anglesOf(stmt, statics);
-                            lowered = decompose(stmt, angles, operandList);
+                            arguments = gateArguments(stmt, statics);
+                            lowered = decompose(stmt, arguments, operandList);
                         }
                         catch (SynthesisError) { unknown = true; }
                         if (unknown && targeted) throw new AnalysisUnavailable();
@@ -3919,11 +3968,12 @@ private class Frontend {
                         if (!result.dynamic) {
                             if (targeted) node.selected ~= lowered;
                             else {
-                                double[] arguments;
-                                auto selected = stmt.modifiers.length && angles.length == 4 ? angles[0 .. 3] : angles;
-                                foreach (angle; selected) arguments ~= angle.numeric();
-                                auto name = stmt.modifiers.length ? "u3" : canonicalName(stmt.name);
-                                node.selected ~= Primitive(name, operandList, "", arguments);
+                                double[] parameters;
+                                bool euler = stmt.modifiers.length && !arguments.matrix.size && arguments.angles.length == 4;
+                                auto selected = euler ? arguments.angles[0 .. 3] : arguments.angles;
+                                foreach (angle; selected) parameters ~= angle.numeric();
+                                auto name = euler ? "u3" : canonicalName(stmt.name);
+                                node.selected ~= Primitive(name, operandList, "", parameters);
                             }
                         }
                         if (targeted) {
@@ -3936,7 +3986,7 @@ private class Frontend {
                             }
                             if (cliffordT) node.events ~= lowered;
                             else {
-                                try { node.events ~= decompose(stmt, anglesOf(stmt, statics), operandList, true); }
+                                try { node.events ~= decompose(stmt, arguments, operandList, true); }
                                 catch (SynthesisError) { node.events ~= Primitive("unsupported", operandList); }
                             }
                         } else {
@@ -4722,7 +4772,7 @@ private class Frontend {
 
     void simulateGate(Statement stmt, Shot shot) {
         if (!stmt.wires.length && shot.exact !is null) return;
-        auto angles = anglesOf(stmt, shot);
+        auto arguments = gateArguments(stmt, shot);
         size_t[] dependencies;
         if (shot.exact !is null) {
             foreach (arg; stmt.arguments) dependencies ~= guardBits(arg, shot);
@@ -4734,22 +4784,26 @@ private class Frontend {
                 // Routing restores the initial layout after each gate. Simulate
                 // the equivalent logical operation without storing idle wires.
                 if (!targeted || !wires.length || options.hardware.isFez) {
+                    if (arguments.matrix.size) {
+                        shot.simulation.gate(arguments.matrix, indices, stmt.modifier);
+                        return;
+                    }
                     double[] params;
-                    foreach (angle; angles) params ~= angle.numeric();
+                    foreach (angle; arguments.angles) params ~= angle.numeric();
                     if (stmt.modifiers.length) {
                         shot.simulation.gate("u3", indices, params[0 .. 3], stmt.modifier);
                         if (params[3]) shot.simulation.gate("gphase", stmt.modifier.length ? indices[0 .. 1] : [],
                                                             params[3 .. 4], stmt.modifier);
                     } else shot.simulation.gate(stmt.name, indices, params, stmt.modifier);
                 } else {
-                    foreach (gate; decompose(stmt, angles, wires)) {
+                    foreach (gate; decompose(stmt, arguments, wires)) {
                         size_t[] actual;
                         foreach (wire; gate.wires) actual ~= wire.id;
                         shot.simulation.gate(gate.name, actual, gate.parameters);
                     }
                 }
             } else if (wires.length) {
-                auto lowered = decompose(stmt, angles, wires);
+                auto lowered = decompose(stmt, arguments, wires);
                 shot.clock.sync(indices, dependencies);
                 shot.clock.gate(gateLayers(indices, lowered));
                 foreach (primitive; lowered) {
@@ -4923,7 +4977,7 @@ private class Frontend {
                                     foreach_reverse (mod; stmt.modifiers)
                                         label = (mod.parameter is null ? mod.name : "pow(" ~ text(mod.parameter.span) ~ ")") ~ " @ " ~ label;
                                     diagram.gate(label, ids, stmt.modifier);
-                                } else foreach (gate; decompose(stmt, anglesOf(stmt, statics), wireList)) {
+                                } else foreach (gate; decompose(stmt, gateArguments(stmt, statics), wireList)) {
                                     if (gate.name == "gphase") continue;
                                     size_t[] wires;
                                     foreach (wire; gate.wires) wires ~= wire.id;
@@ -5136,17 +5190,19 @@ private class Frontend {
                     break;
                 case Op.gate:
                     if (stmt.size !is null) throw new Qasm2ExportError("OpenQASM 2 cannot represent timing constraints");
-                    auto angles = anglesOf(stmt, statics);
+                    auto arguments = gateArguments(stmt, statics);
                     visitGate(stmt, statics, (actual, wires) {
                         if (!targeted || !wires.length) {
+                            if (arguments.matrix.size)
+                                throw new Qasm2ExportError("export of fractional two-qubit gates is unavailable");
                             double[] parameters;
-                            foreach (angle; angles) parameters ~= angle.numeric();
+                            foreach (angle; arguments.angles) parameters ~= angle.numeric();
                             if (stmt.modifiers.length) {
                                 writer.gate("u3", actual, parameters[0 .. 3], guard, stmt.modifier);
                                 if (parameters[3]) writer.gate("gphase", stmt.modifier.length ? actual[0 .. 1] : [],
                                                                parameters[3 .. 4], guard, stmt.modifier);
                             } else writer.gate(stmt.name, actual, parameters, guard, stmt.modifier);
-                        } else foreach (gate; decompose(stmt, angles, wires)) {
+                        } else foreach (gate; decompose(stmt, arguments, wires)) {
                             size_t[] indices;
                             foreach (wire; gate.wires) indices ~= wire.id;
                             writer.gate(gate.name, indices, gate.parameters, guard);
