@@ -15,6 +15,14 @@ def cli(source, *args, check=True):
     return subprocess.run([BINARY, *args], input=source, text=True, capture_output=True, check=check)
 
 
+def host_option(directory, plugin):
+    root = Path(directory)
+    (root / 'host.c').write_text(plugin)
+    subprocess.run(['cc', '-shared', '-fPIC', '-I', str(ROOT / 'native/include'),
+                    str(root / 'host.c'), '-o', str(root / 'host.so')], check=True, capture_output=True)
+    return '--host-library=' + str(root / 'host.so')
+
+
 class NativeTests(unittest.TestCase):
     def test_inputs_specialize_rotations_and_simulation_returns_typed_outputs(self):
         source = HEADER + """input float[64] theta; input bool flip;
@@ -1820,11 +1828,7 @@ if (false && advance() > 0) { x q[1]; }
 record(mark); attempts = advance();
 """
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / 'host.c').write_text(plugin)
-            subprocess.run(['cc', '-shared', '-fPIC', '-I', str(ROOT / 'native/include'),
-                            str(root / 'host.c'), '-o', str(root / 'host.so')], check=True, capture_output=True)
-            host = '--host-library=' + str(root / 'host.so')
+            host = host_option(directory, plugin)
             report = json.loads(cli(source, host, '--run', '--cost', '--json').stdout)
             self.assertEqual(report['run']['outputs']['attempts'], 4)
             state, = report['run']['statevector']
@@ -1834,6 +1838,43 @@ record(mark); attempts = advance();
             invalid = cli(HEADER + 'extern advance -> bool; output bool b; b = advance();',
                           host, '--run', check=False)
             self.assertIn('outside its declared type', invalid.stderr)
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and which('cc'), 'requires a C shared library')
+    def test_host_array_views_write_back_only_to_the_borrowed_cells(self):
+        plugin = r"""
+#include "qasmviz_host.h"
+#include <string.h>
+
+int qasmviz_host_call_v1(const char *name, const char *args, const char **reply, size_t *size) {
+    if (strcmp(name, "combine") != 0 || !strstr(args, "[5,6]") || !strstr(args, "[1,2]")) return 1;
+    *reply = "{\"result\":null,\"updates\":[[8,9],null]}";
+    *size = strlen(*reply);
+    return 0;
+}
+"""
+        source = HEADER + """extern combine(mutable array[int[8], #dim=1], readonly array[int[8],2]);
+qubit q;
+output array[int[8],2,3] table;
+array[int[8],2,3] backup;
+table = {{1,2,3},{4,5,6}};
+backup = table;
+x q; bit selected = measure q; reset q;
+combine(table[int(selected),1:2], table[0,0:1]);
+if (table[1,1] == 8 && backup[1,1] == 5) { x q; t q; }
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            host = host_option(directory, plugin)
+            report = json.loads(cli(source, host, '--run', '--cost', '--json').stdout)
+            self.assertEqual(report['run']['outputs']['table'], [[1, 2, 3], [4, 8, 9]])
+            self.assertEqual(report['run']['statevector'][0]['basis'], '1')
+            self.assertEqual(report['t-count'], {'lower': 0, 'upper': 1})
+            self.assertNotIn('t-count', report.get('expected-counts', {}))
+            overlapping = (source.replace('readonly array', 'mutable array')
+                           .replace('table[0,0:1]', 'table[1,0:1]'))
+            self.assertIn('overlapping mutable extern array arguments',
+                          cli(overlapping, host, '--run', check=False).stderr)
+            wrong_shape = source.replace('table[0,0:1]', 'table[0,0:2]')
+            self.assertIn('wrong shape or rank', cli(wrong_shape, '--dump', check=False).stderr)
 
     def test_calibration_bodies_are_preserved_as_opaque_source(self):
         source = HEADER + """defcalgrammar "openpulse";

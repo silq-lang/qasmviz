@@ -38,7 +38,7 @@ final class HostLibrary {
         if (invoke is null) throw new Exception("host library is closed");
         auto status = invoke(name.toStringz(), JSONValue(arguments).toString().toStringz(), &reply, &size);
         if (status) throw new Exception("host library rejected " ~ name ~ " (" ~ status.to!string ~ ")");
-        if (reply is null || !size || size > 64 * 1024)
+        if (reply is null || !size || size > 16 * 1024 * 1024)
             throw new Exception("host library returned an empty or oversized reply");
         return parseJSON(reply[0 .. size].idup);
     }

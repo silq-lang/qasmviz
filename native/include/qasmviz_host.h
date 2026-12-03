@@ -20,6 +20,12 @@ extern "C" {
  * An unsized angle is in radians. Reals may use "NaN", "Infinity" and
  * "-Infinity". Complex values have re and im fields. Durations have a unit
  * (ns or dt) and a value with integer numerator and denominator fields.
+ *
+ * Array arguments are objects with shape and nested values arrays. A null
+ * cell is uninitialized. If any parameter is mutable, the reply is an
+ * object with result and updates fields. The updates array follows the
+ * argument order. Supply nested values for a mutable array to update it.
+ * Use null for an unchanged array and for each non-mutable argument.
  */
 int qasmviz_host_call_v1(const char *name, const char *arguments,
                         const char **reply, size_t *reply_size);
