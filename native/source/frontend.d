@@ -178,6 +178,11 @@ private struct StretchTerm {
     TimingUnit unit;
 }
 
+private struct GateOperands {
+    size_t copies = 1, maximum = 1;
+    string loop;
+}
+
 private struct IntegerComparison {
     Binding variable;
     Number* limit;
@@ -335,6 +340,7 @@ private class Frontend {
     size_t rotationOperations, rotationTemporaries;
     string rotationPrefix;
     BigInt[size_t] rotationPeriods;
+    Approximation[double] rotationApproximations;
     Result result;
     Binding[Expr] reads;
     Binding[Expr] arrayCasts;
@@ -4237,6 +4243,13 @@ private class Frontend {
         }
     }
 
+    Approximation rotationApproximation(double epsilon) {
+        if (auto cached = epsilon in rotationApproximations) return *cached;
+        auto synthesis = new Approximation(epsilon);
+        rotationApproximations[epsilon] = synthesis;
+        return synthesis;
+    }
+
     void writeSelectedRotation(ref typeof(appender!string()) source, Span span, string name, string modifier,
                                Wire[] wires, int period, double epsilon, string argument, size_t fixedWidth = 0) {
         auto precision = cast(size_t)ceil(log2(16 * cast(double)PI) - log2(epsilon));
@@ -4247,7 +4260,7 @@ private class Frontend {
         auto selector = fixedWidth ? argument : quantizedRotation(source, argument, precision, period);
         // Leave room for quantization and up to three approximate Rz
         // rotations for each selected bit.
-        auto approximation = new Approximation(epsilon / (4 * retained));
+        auto approximation = rotationApproximation(epsilon / (4 * retained));
         foreach (index; width - retained .. width) {
             auto theta = Angle(Rational(BigInt(period), BigInt(1) << (width - index)));
             auto synthesis = Synthesis([], span, approximation);
@@ -4288,7 +4301,7 @@ private class Frontend {
                 if (gate == "gphase") source.put("gphase(" ~ value.runtime ~ ");\n");
                 else writeSelectedRotation(source, stmt.span, gate, "", operands, period, epsilon, value.runtime);
             } else {
-                auto synthesis = Synthesis([], stmt.span, new Approximation(epsilon));
+                auto synthesis = Synthesis([], stmt.span, rotationApproximation(epsilon));
                 synthesis.lower(gate, "", [value.constant], operands);
                 writeRotationPrimitives(source, stmt.span, synthesis.operations);
             }
@@ -4315,8 +4328,9 @@ private class Frontend {
         const euler = ["U", "u2", "u3", "cu", "cu3"].canFind(name) &&
             (!stmt.modifier.length || ["U", "u2", "u3"].canFind(name));
         const axial = ["p", "u1", "rx", "ry", "rz", "cp", "cu1", "crx", "cry", "crz",
-                       "rxx", "ryy", "rzz", "gphase"].canFind(name);
-        if (stmt.modifiers.length || !euler && !axial)
+                       "rxx", "ryy", "rzz", "gphase"].canFind(name) &&
+            (!stmt.modifier.length || ["p", "u1", "rx", "ry", "rz", "rxx", "ryy", "rzz", "gphase"].canFind(name));
+        if (stmt.modifiers.length || !stmt.wires.length || !euler && !axial)
             return false;
         auto argument = stmt.arguments[0];
         auto input = argument.kind == ExprKind.name ? reads.get(argument, null) : null;
@@ -4324,32 +4338,30 @@ private class Frontend {
         if (!fixed && (!parameters.canFind!(parameter => parameter.type == Type.float_) ||
                        stmt.arguments.canFind!(value => !realGateParameter(value))))
             return false;
-        string[] addresses;
-        Wire[] wires;
-        foreach (i, operand; stmt.wires) {
-            auto binding = requireBinding(operand);
-            auto selected = selections.get(operand.span.begin, []);
-            if (operand.index is null ? binding.size != 1 :
-                slice(operand.index) ? selected.length != 1 : !symbolicIndex(operand.index)) return false;
-            addresses ~= program.source[operand.span.begin .. operand.span.end];
-            wires ~= Wire(i, addresses[$-1]);
-        }
-        if (!wires.length) return false;
-        if (!stmt.wires.canFind!(operand => operand.index !is null && operand.span.begin !in selections &&
-                                known(operand.index) is null))
-            validateBroadcast(stmt, 1);
+        if (!symbolicOperands(stmt)) return false;
+        size_t[] temporary;
+        scope(exit) foreach (offset; temporary) selections.remove(offset);
+        auto operands = planGateOperands(stmt, true, temporary);
         auto replacement = appender!string;
         if (stmt.size !is null) {
             auto size = program.source[stmt.size.span.begin .. stmt.size.span.end];
+            string[] addresses;
+            foreach (wire; stmt.wires) addresses ~= program.source[wire.span.begin .. wire.span.end];
             replacement.put("box[" ~ size ~ "] {\nbarrier " ~ addresses.join(", ") ~ ";\n");
         } else replacement.put("{\n");
-        if (euler) writeEulerRotation(replacement, stmt, name, wires);
-        else {
-            auto period = fixed || ["p", "u1", "cp", "cu1", "gphase"].canFind(name) ? 2 : 4;
-            auto selector = fixed ? input.name : program.source[argument.span.begin .. argument.span.end];
-            writeSelectedRotation(replacement, stmt.span, name, stmt.modifier, wires, period,
-                                  options.epsilon, selector, fixed ? input.valueWidth : 0);
+        replacement.put(operands.loop);
+        foreach (lane; 0 .. operands.copies) {
+            Wire[] wires;
+            foreach (operand; stmt.wires) wires ~= wireAt(operand, lane);
+            if (euler) writeEulerRotation(replacement, stmt, name, wires);
+            else {
+                auto period = fixed || ["p", "u1", "cp", "cu1", "gphase"].canFind(name) ? 2 : 4;
+                auto selector = fixed ? input.name : program.source[argument.span.begin .. argument.span.end];
+                writeSelectedRotation(replacement, stmt.span, name, stmt.modifier, wires, period,
+                                      options.epsilon, selector, fixed ? input.valueWidth : 0);
+            }
         }
+        if (operands.loop.length) replacement.put("}\n}\n");
         replacement.put("}");
         rotationEdits ~= Edit(stmt.span, replacement.data);
         return true;
@@ -4792,13 +4804,10 @@ private class Frontend {
         return opening.data;
     }
 
-    string lower(Statement stmt, ref Bound[string] counts, bool symbolic = false, ParametricGate[] recipe = null) {
-        size_t[] temporary;
-        scope(exit) foreach (offset; temporary) selections.remove(offset);
+    GateOperands planGateOperands(Statement stmt, bool symbolic, ref size_t[] temporary) {
         size_t[string] symbols;
-        size_t copies = 1;
-        size_t maximum = 1;
-        string loop, lane;
+        GateOperands plan;
+        string lane;
         Wire symbolicWire(string name) {
             if (name !in symbols) symbols[name] = size_t.max - symbols.length;
             return Wire(symbols[name], name);
@@ -4832,14 +4841,14 @@ private class Frontend {
                             throw new SynthesisError(operand.span, "gate selection needs finite classical indices");
                         if (operand.index.kind == ExprKind.set) selections[offset] = symbolicSet(operand, binding);
                         else {
-                            if (!loop.length) {
+                            if (!plan.loop.length) {
                                 if (!rangeIndexPrefix.length) {
                                     rangeIndexPrefix = "__qasmviz_lane_";
                                     while (program.source.canFind(rangeIndexPrefix)) rangeIndexPrefix ~= "_";
                                 }
                                 lane = format!"%s%s"(rangeIndexPrefix, offset);
-                                loop = rangeLoop(operand, binding.size, lane);
-                                maximum = binding.size;
+                                plan.loop = rangeLoop(operand, binding.size, lane);
+                                plan.maximum = binding.size;
                             }
                             selections[offset] = [symbolicWire(operand.name ~ "[" ~ lane ~ "]")];
                         }
@@ -4852,14 +4861,21 @@ private class Frontend {
                 temporary ~= offset;
             }
             if (width != 1) {
-                if (copies != 1 && copies != width)
+                if (plan.copies != 1 && plan.copies != width)
                     throw new SelectionShapeError(stmt.span, "gate broadcast widths do not match");
-                copies = width;
+                plan.copies = width;
             }
         }
-        validateBroadcast(stmt, copies);
+        validateBroadcast(stmt, plan.copies);
+        return plan;
+    }
+
+    string lower(Statement stmt, ref Bound[string] counts, bool symbolic = false, ParametricGate[] recipe = null) {
+        size_t[] temporary;
+        scope(exit) foreach (offset; temporary) selections.remove(offset);
+        auto operands = planGateOperands(stmt, symbolic, temporary);
         if (!targeted) {
-            countRawGate(stmt, Bound(copies, copies), counts);
+            countRawGate(stmt, Bound(operands.copies, operands.copies), counts);
             return "";
         }
         auto arguments = recipe.length ? GateArguments.init : gateArguments(stmt);
@@ -4882,7 +4898,7 @@ private class Frontend {
             addedGates = true;
             if (nonstandardCliffords.canFind(name) || namedTargetGates.canFind(name)) definitionsNeeded[name] = true;
         }
-        foreach (i; 0 .. copies) {
+        foreach (i; 0 .. operands.copies) {
             Wire[] wires;
             foreach (operand; stmt.wires) wires ~= wireAt(operand, i);
             if (recipe.length) {
@@ -4897,12 +4913,12 @@ private class Frontend {
                 } else emit(primitive.name, primitiveLabel(primitive), primitive.wires, primitiveT(primitive));
             }
         }
-        if (!loop.length) return replacement.data;
+        if (!operands.loop.length) return replacement.data;
         foreach (ref bound; counts) {
-            if (bound.upper > ulong.max / maximum) bound.unknownUpper = true;
-            else bound.upper *= maximum;
+            if (bound.upper > ulong.max / operands.maximum) bound.unknownUpper = true;
+            else bound.upper *= operands.maximum;
         }
-        return loop ~ replacement.data ~ "}\n}\n";
+        return operands.loop ~ replacement.data ~ "}\n}\n";
     }
 
     static JSONValue fraction(Quadratic value) {

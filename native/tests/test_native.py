@@ -155,6 +155,24 @@ rz(pi/2+cycles*pi/4) q[0];
                     self.assertEqual(a['basis'], b['basis'])
                     self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), delta=3e-5)
 
+    def test_runtime_clifford_t_rotations_broadcast_on_fixed_and_runtime_ranges(self):
+        if 'Approximate synthesis: available' not in cli('', '--help').stdout:
+            self.skipTest('GridSynth submodule build is disabled')
+        source = HEADER + (
+            'input float[64] theta; input int[32] last; qubit[4] q; h q; '
+            'negctrl @ ry(theta) q[0:1], q[3]; ctrl @ U(theta,pi/2,0) q[{0,1}], q[2]; '
+            'rz(-theta) q[0:last];')
+        lowered = cli(source, '--clifford-t', '--eps=1e-5', '--max-loop-variants=1', '--dump').stdout
+        self.assertIn('for int __qasmviz_lane_', lowered)
+        self.assertNotIn('ctrl @', lowered)
+        for last in (0, 2, 3):
+            run = ('--input=theta=-0.37', '--input=last=' + str(last), '--run', '--json')
+            raw = json.loads(cli(source, *run).stdout)['statevector']
+            actual = json.loads(cli(lowered, *run).stdout)['statevector']
+            for a, b in zip(raw, actual, strict=True):
+                self.assertEqual(a['basis'], b['basis'])
+                self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), delta=3e-5)
+
     def test_hardware_single_qubit_rotations_can_keep_runtime_parameters(self):
         source = HEADER + """input float[64] theta; qubit[5] q;
 rx(theta+0.125) q[0]; ry(theta) q[1]; h q[2]; rz(theta) q[2];
@@ -2695,7 +2713,7 @@ if (n == 16) { s q[2]; }
 
     def test_unsupported_synthesis_and_malformed_inputs_have_locations(self):
         for body, message in [
-                       ('qubit q; complex a; rz(a) q;', 'finite classical domain'),
+            ('qubit q; complex a; rz(a) q;', 'finite classical domain'),
             ('qubit[2] q; cx q[0],q[0];', 'overlapping'),
             ('qubit[2] q; cx q,q[1];', 'overlapping'),
             ('qubit[2] q; x q[2];', 'out of range'),
