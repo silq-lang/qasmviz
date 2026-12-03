@@ -183,6 +183,8 @@ private struct GateOperands {
     string loop;
 }
 
+private enum GateScalar { invalid, integral, rational, exactAngle, floating, complex_ }
+
 private struct IntegerComparison {
     Binding variable;
     Number* limit;
@@ -4099,7 +4101,7 @@ private class Frontend {
             domains = plan(runtime);
             if (!domains.length) return "";
         } catch (SynthesisError exc) {
-            if (cliffordT && captureAngleRotation(stmt, parameters)) return "";
+            if (cliffordT && captureAngleRotation(stmt)) return "";
             if (auto recipe = parametricRecipe(stmt)) {
                 bool indirect = stmt.wires.canFind!(wire => wire.index !is null &&
                     wire.span.begin !in selections && known(wire.index) is null);
@@ -4323,7 +4325,7 @@ private class Frontend {
         if (stmt.modifier == "negctrl") flipControl();
     }
 
-    bool captureAngleRotation(Statement stmt, Binding[] parameters) {
+    bool captureAngleRotation(Statement stmt) {
         auto name = canonicalName(stmt.name);
         const euler = ["U", "u2", "u3", "cu", "cu3"].canFind(name) &&
             (!stmt.modifier.length || ["U", "u2", "u3"].canFind(name));
@@ -4335,9 +4337,15 @@ private class Frontend {
         auto argument = stmt.arguments[0];
         auto input = argument.kind == ExprKind.name ? reads.get(argument, null) : null;
         const fixed = !euler && input !is null && input.type == Type.angle && input.valueWidth && input.valueWidth <= 4096;
-        if (!fixed && (!parameters.canFind!(parameter => parameter.type == Type.float_) ||
-                       stmt.arguments.canFind!(value => !realGateParameter(value))))
-            return false;
+        if (!fixed) {
+            bool continuous;
+            foreach (value; stmt.arguments) {
+                auto scalar = gateScalar(value);
+                if (scalar == GateScalar.invalid || scalar == GateScalar.complex_) return false;
+                continuous |= scalar == GateScalar.floating && known(value) is null;
+            }
+            if (!continuous) return false;
+        }
         if (!symbolicOperands(stmt)) return false;
         size_t[] temporary;
         scope(exit) foreach (offset; temporary) selections.remove(offset);
@@ -4367,24 +4375,84 @@ private class Frontend {
         return true;
     }
 
-    bool realGateParameter(Expr expression) {
+    static GateScalar gateScalar(Type type, size_t width) {
+        switch (type) {
+            case Type.int_, Type.uint_, Type.bool_, Type.bit: return GateScalar.integral;
+            case Type.float_: return GateScalar.floating;
+            case Type.angle: return width ? GateScalar.exactAngle : GateScalar.floating;
+            case Type.complex_: return GateScalar.complex_;
+            default: return GateScalar.invalid;
+        }
+    }
+
+    GateScalar gateScalar(Expr expression) {
         auto value = known(expression);
-        if (value !is null) return value.finite && !value.timing && !value.complexValue;
+        if (value !is null) {
+            if (!value.finite || value.timing) return GateScalar.invalid;
+            if (value.complexValue) return GateScalar.complex_;
+            if (value.inPi) return GateScalar.exactAngle;
+            return value.floatWidth ? GateScalar.floating : value.fractional ? GateScalar.rational : GateScalar.integral;
+        }
         if (expression.kind == ExprKind.name) {
             auto binding = reads.get(expression, null);
-            return binding !is null && !binding.dimensions.length &&
-                [Type.int_, Type.uint_, Type.float_, Type.bool_, Type.bit].canFind(binding.type);
+            return binding is null || binding.dimensions.length ?
+                GateScalar.invalid : gateScalar(binding.type, binding.valueWidth);
         }
-        if (expression.kind == ExprKind.unary && expression.text == "-") return realGateParameter(expression.left);
-        return expression.kind == ExprKind.binary && ["+", "-", "*", "/", "%"].canFind(expression.text) &&
-            realGateParameter(expression.left) && realGateParameter(expression.right);
+        if (expression.kind == ExprKind.index) {
+            auto source = arraySource(expression);
+            if (source is null || !symbolicIndex(expression)) return GateScalar.invalid;
+            auto indices = axes(expression.right);
+            auto rank = source.dimensions.length;
+            if (indices.length < rank || indices.length > rank + 1 || indices[0 .. rank].canFind!slice)
+                return GateScalar.invalid;
+            if (indices.length == rank) return gateScalar(source.type, source.valueWidth);
+            return bitAddressable(source.type) && (source.array || source.valueWidth) ?
+                GateScalar.integral : GateScalar.invalid;
+        }
+        if (expression.kind == ExprKind.cast_) {
+            if (expression.castDimensions.length || gateScalar(expression.left) == GateScalar.invalid)
+                return GateScalar.invalid;
+            return gateScalar(expression.castType, castWidths.get(expression, 0));
+        }
+        if (expression.kind == ExprKind.call) {
+            auto name = expression.text;
+            if (name in externs || name == "sizeof") return GateScalar.invalid;
+            auto first = gateScalar(expression.arguments[0]);
+            if (first == GateScalar.invalid) return first;
+            if (["real", "imag"].canFind(name)) return GateScalar.floating;
+            if (["arccos", "arcsin", "arctan", "ceiling", "cos", "exp", "floor", "log", "sin", "sqrt", "tan"].canFind(name))
+                return first == GateScalar.complex_ ? first : GateScalar.floating;
+            if (name == "popcount") return first == GateScalar.integral ? first : GateScalar.invalid;
+            auto second = gateScalar(expression.arguments[1]);
+            if (second == GateScalar.invalid) return second;
+            return max(first, second);
+        }
+        if (expression.kind == ExprKind.unary) {
+            auto inner = gateScalar(expression.left);
+            if (expression.text == "-") return inner;
+            if (inner != GateScalar.invalid && expression.text == "!") return GateScalar.integral;
+            if (inner == GateScalar.integral && expression.text == "~") return inner;
+            return GateScalar.invalid;
+        }
+        if (expression.kind != ExprKind.binary) return GateScalar.invalid;
+        auto left = gateScalar(expression.left), right = gateScalar(expression.right);
+        if (left == GateScalar.invalid || right == GateScalar.invalid) return GateScalar.invalid;
+        if (["+", "-", "*", "/", "%", "**"].canFind(expression.text)) return max(left, right);
+        if (["==", "!=", "<", "<=", ">", ">=", "&&", "||"].canFind(expression.text)) return GateScalar.integral;
+        if (["&", "|", "^", "<<", ">>"].canFind(expression.text) && left == GateScalar.integral && right == left)
+            return left;
+        return GateScalar.invalid;
     }
 
     ParametricGate[] parametricRecipe(Statement stmt) {
-        if (!options.hardware.flag.length || !stmt.arguments.length || stmt.modifiers.length ||
-            stmt.arguments.canFind!(argument => !realGateParameter(argument))) return [];
+        if (!options.hardware.flag.length || !stmt.arguments.length || stmt.modifiers.length) return [];
         string[] arguments;
-        foreach (arg; stmt.arguments) arguments ~= program.source[arg.span.begin .. arg.span.end];
+        foreach (arg; stmt.arguments) {
+            auto scalar = gateScalar(arg);
+            if (scalar == GateScalar.invalid || scalar == GateScalar.complex_ ||
+                scalar == GateScalar.exactAngle && known(arg) is null) return [];
+            arguments ~= program.source[arg.span.begin .. arg.span.end];
+        }
         auto name = canonicalName(stmt.name);
         if (stmt.wires.length == 2) return options.hardware.parametricPair(name, stmt.modifier, arguments);
         if (stmt.wires.length != 1) return [];

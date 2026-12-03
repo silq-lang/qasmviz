@@ -173,6 +173,25 @@ rz(pi/2+cycles*pi/4) q[0];
                 self.assertEqual(a['basis'], b['basis'])
                 self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), delta=3e-5)
 
+    def test_clifford_t_accepts_runtime_array_elements_casts_and_math_functions(self):
+        if 'Approximate synthesis: available' not in cli('', '--help').stdout:
+            self.skipTest('GridSynth submodule build is disabled')
+        source = HEADER + """input int[64] index; qubit q; h q;
+array[float[64], 2] samples = {0.7, -0.3};
+complex[float[64]] value = complex[float[64]](samples[index]) + 0.2im;
+ry(sin(real(value)) + arctan(float[64](index))) q;
+rz(imag(value) + samples[index]) q;
+"""
+        lowered = cli(source, '--clifford-t', '--eps=1e-5', '--max-loop-variants=1', '--dump').stdout
+        self.assertIn('sin(real(value))', lowered)
+        for index in (0, 1):
+            run = ('--input=index=' + str(index), '--run', '--json')
+            raw = json.loads(cli(source, *run).stdout)['statevector']
+            actual = json.loads(cli(lowered, *run).stdout)['statevector']
+            for a, b in zip(raw, actual, strict=True):
+                self.assertEqual(a['basis'], b['basis'])
+                self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), delta=2e-5)
+
     def test_hardware_single_qubit_rotations_can_keep_runtime_parameters(self):
         source = HEADER + """input float[64] theta; qubit[5] q;
 rx(theta+0.125) q[0]; ry(theta) q[1]; h q[2]; rz(theta) q[2];
