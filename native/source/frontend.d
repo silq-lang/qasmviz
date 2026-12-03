@@ -2577,7 +2577,6 @@ private class Frontend {
                     after.visit(nodes, true, true);
                     result.depthBounds["mcm-depth"] = Bound(before.peak()[0], after.peak()[0]);
                 }
-                if (result.width >= 64) return;
                 auto streamed = analyzeFeedback(nodes, trace, budget);
                 attachFeedbackCounts(streamed);
                 foreach (i, name; depthNames) {

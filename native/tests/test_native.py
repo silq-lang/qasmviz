@@ -681,16 +681,21 @@ seen=measure q; if(seen){t q;}"""
 
     def test_ripple_adder_expected_counts_do_not_need_a_state_vector(self):
         source = (ROOT / 'tests/circuits/adder-31.qasm').read_text()
-        result = json.loads(cli(source, '--json').stdout)
-        expected = result['expected-counts']
-        self.assertEqual(result['width'], 31)
-        self.assertEqual(expected['t-count'], {'numerator': 36, 'denominator': 1})
-        self.assertEqual(expected['2q-count'], {'numerator': 291, 'denominator': 2})
-        self.assertEqual(expected['gate-counts']['cp'], {'numerator': 9, 'denominator': 2})
+        for padding in (0, 100):
+            with self.subTest(padding=padding):
+                circuit = source if not padding else source.replace(
+                    'qubit[31] q;', f'qubit[{padding}] unused; qubit[31] q;')
+                result = json.loads(cli(circuit, '--json').stdout)
+                expected = result['expected-counts']
+                self.assertEqual(result['width'], 31 + padding)
+                self.assertEqual(expected['t-count'], {'numerator': 36, 'denominator': 1})
+                self.assertEqual(expected['2q-count'], {'numerator': 291, 'denominator': 2})
+                self.assertEqual(expected['gate-counts']['cp'], {'numerator': 9, 'denominator': 2})
+                self.assertEqual(result['expected-depths']['depth'], {'numerator': 279, 'denominator': 2})
 
     def test_streamed_diagonal_feedback_scales_across_many_reused_bits(self):
-        source = HEADER + 'qubit[31] q; bit b; ' + (
-            'reset q[30]; h q[30]; b=measure q[30]; if(b){t q[29];}' * 150)
+        source = HEADER + 'qubit[256] q; bit b; ' + (
+            'reset q[255]; h q[255]; b=measure q[255]; if(b){t q[129];}' * 150)
         report = json.loads(cli(source, '--json').stdout)
         self.assertEqual(report['expected-counts']['t-count'], {'numerator': 75, 'denominator': 1})
         self.assertEqual(report['expected-counts']['measurements'], {'numerator': 150, 'denominator': 1})

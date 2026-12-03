@@ -2,7 +2,7 @@ module basis_facts;
 
 import basis : cliffordNames;
 import exact : Rational;
-import gates : Primitive;
+import gates : Primitive, Wire;
 import probability : AnalysisUnavailable, ProofBudget, Quadratic;
 import unitary : Complex64, Matrix, unitary;
 import core.bitop : bsf, popcnt;
@@ -134,23 +134,36 @@ private final class Pullback {
 
 private struct Record {
     Primitive gate;
-    ulong unknown, ones; // After the operation.
+    ubyte[5] before; // 0 for known zero, 1 for known one, 2 for unknown.
 }
 
-private struct Candidate {
-    size_t index;
-    ulong unknown, ones; // Before the opening H.
+private struct Opening {
+    size_t ordinal;
+    ubyte before;
+}
+
+private struct WireFacts {
+    uint[] expression;
+    size_t[] witnesses;
+    bool functional = true;
+    bool fair;
+
+    ubyte basisValue() const {
+        if (!expression.length) return 0;
+        return expression.length == 1 && expression[0] == 0 ? 1 : 2;
+    }
 }
 
 /// Track computational-basis support without a state vector. A functional
 /// wire is determined by its witnesses' Z-basis values, independently of phase.
 final class BasisFacts {
-    private ulong unknown, ones, fair, functional = ulong.max, candidates;
-    private ulong[64] witnesses, users;
-    private Candidate[64] starts;
-    private uint[][64] expressions;
+    private WireFacts[size_t] wires;
+    private bool[size_t][size_t] users;
+    private Opening[size_t] starts;
     private uint nextVariable;
-    private Record[] history;
+    private enum window = 32;
+    private Record[window + 1] history;
+    private size_t ordinal;
     private ProofBudget budget;
     private Pullback pullback;
 
@@ -160,20 +173,21 @@ final class BasisFacts {
     }
 
     Rational* probability(size_t wire) {
-        auto bit = 1UL << wire;
-        if (!(unknown & bit)) return new Rational((ones & bit) != 0 ? 1 : 0);
-        if (fair & bit) return (Rational(1) / Rational(2)).boxed();
+        auto entry = wires.get(wire, WireFacts.init);
+        auto basis = entry.basisValue;
+        if (basis != 2) return new Rational(basis);
+        if (entry.fair) return (Rational(1) / Rational(2)).boxed();
         return null;
     }
 
     void boundary() {
-        history.length = 0;
-        candidates = 0;
+        ordinal = 0;
+        starts = null;
     }
 
     void reset(size_t wire) {
         boundary();
-        change(wire, [], true, 0);
+        change(wire, [], true, []);
     }
 
     private uint[] fresh() { return [++nextVariable]; }
@@ -190,111 +204,115 @@ final class BasisFacts {
     }
 
     private void forget(size_t wire) {
-        auto bit = 1UL << wire;
-        auto links = witnesses[wire];
-        while (links) {
-            auto q = bsf(links);
-            links &= links - 1;
-            users[q] &= ~bit;
+        auto entry = wires.get(wire, WireFacts.init);
+        foreach (witness; entry.witnesses) {
+            if (auto readers = witness in users) {
+                (*readers).remove(wire);
+                if (!(*readers).length) users.remove(witness);
+            }
         }
-        witnesses[wire] = 0;
-        functional &= ~bit;
+        entry.witnesses = [];
+        entry.functional = false;
+        wires[wire] = entry;
     }
 
     private void setExpression(size_t wire, uint[] expression) {
-        expressions[wire] = expression;
-        auto bit = 1UL << wire;
-        if (!expression.length || expression == [0]) {
-            unknown &= ~bit;
-            functional |= bit;
-            if (expression.length) ones |= bit;
-            else ones &= ~bit;
-        } else {
-            unknown |= bit;
-            ones &= ~bit;
-        }
+        auto entry = wires.get(wire, WireFacts.init);
+        entry.expression = expression;
+        if (entry.basisValue != 2) entry.functional = true;
+        wires[wire] = entry;
     }
 
-    private void recordFunction(size_t wire, ulong dependencies) {
-        auto bit = 1UL << wire;
-        if ((dependencies & bit) || popcnt(dependencies) > 32) return;
-        witnesses[wire] = dependencies;
-        functional |= bit;
-        while (dependencies) {
-            auto q = bsf(dependencies);
-            dependencies &= dependencies - 1;
-            users[q] |= bit;
-        }
+    private void recordFunction(size_t wire, size_t[] dependencies) {
+        if (dependencies.length > 32 || dependencies.canFind(wire)) return;
+        auto entry = wires.get(wire, WireFacts.init);
+        entry.witnesses = dependencies;
+        entry.functional = true;
+        wires[wire] = entry;
+        foreach (dependency; dependencies) users[dependency][wire] = true;
     }
 
-    private void change(size_t wire, uint[] expression, bool deterministic, ulong dependencies) {
-        auto bit = 1UL << wire;
-        auto affected = users[wire] | bit;
-        budget.spend(1 + popcnt(affected));
-        while (affected) {
-            auto q = bsf(affected);
-            affected &= affected - 1;
-            forget(q);
-        }
-        fair &= ~bit;
+    private void change(size_t wire, uint[] expression, bool deterministic, size_t[] dependencies) {
+        auto readers = users.get(wire, null);
+        budget.spend(1 + readers.length);
+        foreach (dependent; readers.keys) forget(dependent);
+        forget(wire);
+        wires[wire].fair = false;
         setExpression(wire, expression.length <= 32 ? expression : fresh());
-        if (deterministic && (unknown & bit)) recordFunction(wire, dependencies);
+        if (deterministic && wires[wire].basisValue == 2) recordFunction(wire, dependencies);
     }
 
     void gate(Primitive operation) {
         budget.spend(1);
         if (operation.name == "gphase") return;
+        auto slot = ordinal % history.length;
+        if (ordinal >= history.length && history[slot].gate.name == "h") {
+            auto wire = history[slot].gate.wires[0].id;
+            if (auto opening = wire in starts)
+                if (opening.ordinal == ordinal - history.length) starts.remove(wire);
+        }
+        Record record;
+        record.gate = operation;
+        if (operation.wires.length <= record.before.length)
+            foreach (i, wire; operation.wires) record.before[i] = wires.get(wire.id, WireFacts.init).basisValue;
+
         if (operation.name == "h") {
             auto wire = operation.wires[0].id;
-            auto bit = 1UL << wire;
-            bool known = !(unknown & bit);
-            bool wasFunction = (functional & bit) != 0;
-            auto before = Candidate(history.length, unknown, ones);
-            change(wire, fresh(), false, 0);
-            if (wasFunction) fair |= bit;
-            if ((candidates & bit) && history.length - starts[wire].index <= 32)
-                recognize(wire, operation, starts[wire]);
-            candidates &= ~bit;
-            if (known) {
-                starts[wire] = before;
-                candidates |= bit;
-            }
+            auto prior = wires.get(wire, WireFacts.init);
+            change(wire, fresh(), false, []);
+            if (prior.functional) wires[wire].fair = true;
+            if (auto opening = wire in starts)
+                if (ordinal - opening.ordinal <= window) recognize(wire, operation, *opening);
+            starts.remove(wire);
+            if (prior.basisValue != 2) starts[wire] = Opening(ordinal, prior.basisValue);
         } else if (operation.name == "cx" || operation.name == "cy") {
             auto control = operation.wires[0].id, target = operation.wires[1].id;
-            auto bit = 1UL << target;
-            auto older = witnesses[target];
-            auto value = parity(expressions[control], expressions[target]);
-            change(target, value, (functional & bit) != 0, older | (1UL << control));
+            auto source = wires.get(control, WireFacts.init), previous = wires.get(target, WireFacts.init);
+            auto dependencies = previous.witnesses;
+            if (!dependencies.canFind(control)) dependencies = dependencies ~ control;
+            change(target, parity(source.expression, previous.expression), previous.functional, dependencies);
         } else if (operation.name == "x" || operation.name == "y") {
             auto wire = operation.wires[0].id;
-            setExpression(wire, parity(expressions[wire], [0]));
+            setExpression(wire, parity(wires.get(wire, WireFacts.init).expression, [0]));
         } else if (!diagonal(operation.name)) {
-            foreach (wire; operation.wires) change(wire.id, fresh(), false, 0);
+            foreach (wire; operation.wires) change(wire.id, fresh(), false, []);
         }
-        history ~= Record(operation, unknown, ones);
+        history[slot] = record;
+        ++ordinal;
     }
 
-    private void recognize(size_t wire, Primitive closing, Candidate opening) {
-        auto bit = 1UL << wire;
-        auto active = bit;
-        auto initialUnknown = opening.unknown, initialOnes = opening.ones;
+    private void recognize(size_t wire, Primitive closing, Opening opening) {
+        // The 64-bit Pauli representation is local to this proof. Each
+        // newly connected wire contributes its basis fact immediately
+        // before its first interaction with the observed wire's cone.
+        size_t[5] active;
+        active[0] = wire;
+        size_t activeLength = 1;
+        ulong initialUnknown, initialOnes = opening.before == 1 ? 1 : 0;
         Primitive[] local;
-        foreach (event; history[opening.index .. $]) {
+        foreach (index; opening.ordinal .. ordinal) {
             budget.spend(1);
-            auto mask = support(event.gate);
-            if (mask & active) {
-                active |= mask;
-                local ~= event.gate;
-            } else {
-                // The event commutes with the entire prefix. Move its support
-                // facts to the local proof's initial boundary.
-                initialUnknown = (initialUnknown & ~mask) | (event.unknown & mask);
-                initialOnes = (initialOnes & ~mask) | (event.ones & mask);
+            auto event = history[index % history.length];
+            bool touches;
+            foreach (operand; event.gate.wires) touches |= active[0 .. activeLength].canFind(operand.id);
+            if (!touches) continue;
+            if (event.gate.wires.length > active.length) return;
+            Wire[] operands;
+            foreach (i, operand; event.gate.wires) {
+                size_t address;
+                while (address < activeLength && active[address] != operand.id) ++address;
+                if (address == activeLength) {
+                    if (activeLength == active.length) return;
+                    active[activeLength++] = operand.id;
+                    if (event.before[i] == 2) initialUnknown |= 1UL << address;
+                    if (event.before[i] == 1) initialOnes |= 1UL << address;
+                }
+                operands ~= Wire(address, "");
             }
+            local ~= Primitive(event.gate.name, operands);
         }
-        local ~= closing;
-        if (popcnt(active) > 5) return;
-        Terms terms = [Pauli(0, bit): Quadratic(1)];
+        local ~= Primitive(closing.name, [Wire(0, "")]);
+        Terms terms = [Pauli(0, 1): Quadratic(1)];
         try {
             foreach_reverse (gate; local) terms = pullback.pull(terms, gate);
             terms = pullback.restrictKnown(terms, initialUnknown, initialOnes);
@@ -323,8 +341,16 @@ final class BasisFacts {
             else return;
             if (!values) break;
         }
-        fair &= ~bit;
+        wires[wire].fair = false;
         if (allZero || allOne) setExpression(wire, allOne ? [0] : []);
-        else recordFunction(wire, dependencies);
+        else {
+            size_t[] witnesses;
+            while (dependencies) {
+                auto index = bsf(dependencies);
+                dependencies &= dependencies - 1;
+                witnesses ~= active[index];
+            }
+            recordFunction(wire, witnesses);
+        }
     }
 }
