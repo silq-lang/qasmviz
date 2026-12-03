@@ -2007,6 +2007,24 @@ pow(exponent) @ twist q[0],q[1];
                 self.assertEqual(a['basis'], b['basis'])
                 self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), delta=2e-5)
 
+    def test_continuous_controlled_two_qubit_powers_preserve_both_control_branches(self):
+        if 'Approximate synthesis: available' not in cli('', '--help').stdout:
+            self.skipTest('GridSynth submodule build is disabled')
+        source = HEADER + """input float[64] exponent; qubit[3] q;
+h q[0]; x q[1]; h q[2];
+negctrl @ pow(exponent) @ dcx q[0],q[1],q[2];
+"""
+        lowered = cli(source, '--clifford-t', '--eps=1e-5', '--max-loop-variants=1', '--dump').stdout
+        self.assertNotIn('pow(', lowered)
+        for exponent in ('0.41', '-1.25'):
+            run = ('--input=exponent=' + exponent, '--run', '--json')
+            raw = {v['basis']: complex(v['re'], v['im'])
+                   for v in json.loads(cli(source, *run).stdout)['statevector']}
+            actual = {v['basis']: complex(v['re'], v['im'])
+                      for v in json.loads(cli(lowered, *run).stdout)['statevector']}
+            for basis in raw.keys() | actual.keys():
+                self.assertAlmostEqual(raw.get(basis, 0), actual.get(basis, 0), delta=1e-5)
+
     def test_fractional_euler_powers_specialize_a_classical_exponent(self):
         source = HEADER + """qubit[2] q; x q[0]; bit m = measure q[0];
 float[64] k = 0.25; if (m) { k = 0.5; }

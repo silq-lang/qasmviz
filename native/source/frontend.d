@@ -11,7 +11,7 @@ import exact : ArithmeticLimit, Rational, fixedPi;
 import inlining : expandDefinitions, sizedTypeName, typeName;
 import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, canonicalName, rotationPeriod, signature;
 import host : HostLibrary;
-import matrix_lowering : lowerMatrix;
+import matrix_lowering : lowerConditionalPhase, lowerMatrix;
 import syntax;
 import target : NativeTarget, ParametricGate, namedTargetGates, targetDefinitions;
 import simulation : Statevector, newStatevector;
@@ -4724,20 +4724,25 @@ private class Frontend {
     }
 
     void writeSelectedRotation(ref typeof(appender!string()) source, Span span, string name, string modifier,
-                               Wire[] wires, int period, double epsilon, string argument, size_t fixedWidth = 0) {
+                               Wire[] wires, int period, double epsilon, string argument, size_t fixedWidth = 0,
+                               bool multiControlledPhase = false) {
         auto precision = rotationPrecision(epsilon);
         if (!fixedWidth && precision > 1000)
             throw new SynthesisError(span, "--eps is too small for runtime angle reduction");
         auto width = fixedWidth ? fixedWidth : precision;
         auto retained = min(width, precision);
         auto selector = fixedWidth ? argument : quantizedRotation(source, argument, precision, period);
-        // Leave room for quantization and up to three approximate Rz
-        // rotations for each selected bit.
-        auto approximation = rotationApproximation(epsilon / (4 * retained));
+        // Reserve one share per bit for quantization in addition to
+        // the rotations used by its exact gate identity.
+        auto shares = multiControlledPhase ? 1UL << wires.length : 4;
+        auto approximation = rotationApproximation(epsilon / (shares * retained));
         foreach (index; width - retained .. width) {
             auto theta = Angle(Rational(BigInt(period), BigInt(1) << (width - index)));
             auto synthesis = Synthesis([], span, approximation);
-            synthesis.lower(name, modifier, [theta], wires);
+            if (multiControlledPhase)
+                lowerConditionalPhase(theta, wires, (gate, control, angles, operands) =>
+                    synthesis.lower(gate, control, angles, operands));
+            else synthesis.lower(name, modifier, [theta], wires);
             if (!synthesis.operations.length) continue;
             source.put(format!"if (%s[%s]) {\n"(selector, index));
             writeRotationPrimitives(source, span, synthesis.operations);
@@ -4959,9 +4964,7 @@ private class Frontend {
             foreach (argument; arguments) radians ~= argument.numeric();
             base = name == "cu" ? withPhase(unitary("u3", radians[0 .. 3]), radians[3]) : unitary(name, radians);
         }
-        const controlled = stmt.modifier.length != 0;
         const targets = base.size == 2 ? 1 : 2;
-        if (targets == 2 && controlled) return false;
         Angle[] phases;
         Matrix basis;
         if (targets == 1) {
@@ -5028,12 +5031,13 @@ private class Frontend {
             if (basis.size) changeBasis(basis.conjugateTranspose());
             foreach (i, selector; selectors) {
                 if (!selector.length) continue;
-                if (wires.length == 2)
+                if (wires.length > 1)
                     foreach (j; 0 .. targets)
                         if (!(i & (1UL << j))) fixedGate("x", [], target[j .. j+1]);
                 writeSelectedRotation(replacement, stmt.span, wires.length == 2 ? "cp" : "gphase",
-                    wires.length == 2 ? "" : i == 0 ? "negctrl" : "ctrl", wires, 2, epsilon, selector, precision);
-                if (wires.length == 2)
+                    wires.length > 1 ? "" : i == 0 ? "negctrl" : "ctrl", wires, 2, epsilon, selector, precision,
+                    wires.length > 2);
+                if (wires.length > 1)
                     foreach_reverse (j; 0 .. targets)
                         if (!(i & (1UL << j))) fixedGate("x", [], target[j .. j+1]);
             }

@@ -46,7 +46,7 @@ private Rotation[] eliminate(ref Matrix matrix) {
     return rotations;
 }
 
-private void conditionalPhase(Angle angle, Wire[] wires, scope Emit emit) {
+void lowerConditionalPhase(Angle angle, Wire[] wires, scope Emit emit) {
     if (!angle.numeric()) return;
     switch (wires.length) {
         case 0: emit("gphase", "", [angle], []); return;
@@ -70,8 +70,8 @@ private void conditionalPhase(Angle angle, Wire[] wires, scope Emit emit) {
 private void conditionalUnitary(Matrix matrix, Wire target, Wire[] controls, scope Emit emit) {
     if (abs(matrix.at(0, 1)) <= tolerance && abs(matrix.at(1, 0)) <= tolerance) {
         auto phase = arg(matrix.at(0, 0));
-        conditionalPhase(phaseAngle(phase), controls, emit);
-        conditionalPhase(phaseAngle(arg(matrix.at(1, 1)) - phase), controls ~ target, emit);
+        lowerConditionalPhase(phaseAngle(phase), controls, emit);
+        lowerConditionalPhase(phaseAngle(arg(matrix.at(1, 1)) - phase), controls ~ target, emit);
         return;
     }
     if (controls.length <= 1) {
@@ -81,7 +81,7 @@ private void conditionalUnitary(Matrix matrix, Wire target, Wire[] controls, sco
         emit("u3", controls.length ? "ctrl" : "",
              [phaseAngle(angles.theta), phaseAngle(angles.phi), phaseAngle(angles.lambda)],
              controls ~ target);
-        conditionalPhase(phaseAngle(angles.phase), controls, emit);
+        lowerConditionalPhase(phaseAngle(angles.phase), controls, emit);
         return;
     }
     auto root = transformEigenphases(matrix, (phase) => phase / 2);
@@ -149,7 +149,7 @@ void lowerMatrix(Matrix original, string modifier, Wire[] wires, size_t limit, S
     foreach (mask, phase; phases) {
         Wire[] selected = external;
         foreach (i, wire; wires) if (mask & (1UL << i)) selected ~= wire;
-        conditionalPhase(phaseAngle(phase), selected, &emit);
+        lowerConditionalPhase(phaseAngle(phase), selected, &emit);
     }
     foreach_reverse (rotation; rotations) twoLevel(rotation, wires, external, &emit);
     if (modifier == "negctrl") emit("x", "", [], external);
