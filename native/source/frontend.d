@@ -127,6 +127,10 @@ private struct Domain {
 
 private enum Flow { normal = 1, break_ = 2, continue_ = 4, end_ = 8 }
 
+private class SelectionShapeError : Diagnostic {
+    this(Span span, string message) { super(span, message); }
+}
+
 private struct PoweredDefinition {
     Statement[] body;
     Binding[] parameters;
@@ -1416,7 +1420,7 @@ private class Frontend {
             selected.length = range.length;
             foreach (i, ref index; selected) index = range.at(i);
         }
-        if (!selected.length) throw new Diagnostic(subscript.span, "empty bit or qubit selection");
+        if (!selected.length) throw new SelectionShapeError(subscript.span, "empty bit or qubit selection");
         return selected;
     }
 
@@ -3062,13 +3066,18 @@ private class Frontend {
             return domains;
         }
 
+        const savedVariants = variants, savedEmitted = emitted;
+        const savedAddedGates = addedGates;
+        auto savedDefinitions = definitionsNeeded.dup;
+        const addressChoices = runtime.length != parameters.length;
+        bool canKeepAddresses() { return addressChoices && !options.hardware.isFez && symbolicOperands(stmt); }
         GateDomain[] domains;
         bool symbolic;
         try {
             domains = plan(runtime);
             if (!domains.length) return "";
         } catch (SynthesisError exc) {
-            if (!targeted || options.hardware.isFez || runtime.length == parameters.length || !symbolicOperands(stmt))
+            if (!targeted || !canKeepAddresses())
                 throw exc;
             // The portable gate identities also hold on a runtime-selected
             // wire. Only values that change the operation need specialization.
@@ -3122,7 +3131,23 @@ private class Frontend {
             return dispatch(cases);
         }
 
-        return compile(0, counts);
+        try { return compile(0, counts); }
+        catch (SelectionShapeError exc) {
+            if (symbolic || !addressChoices ||
+                !domains.canFind!(domain => domain.length > 1) || targeted && !canKeepAddresses()) throw exc;
+            // Independently inferred domains can include combinations that
+            // cannot occur together, such as mismatched bounds of a slice.
+            variants = savedVariants;
+            emitted = savedEmitted;
+            addedGates = savedAddedGates;
+            definitionsNeeded = savedDefinitions;
+            counts = null;
+            if (!targeted) throw new SynthesisError(stmt.span, "gate addresses depend on correlated runtime values");
+            symbolic = true;
+            domains = plan(parameters);
+            if (!domains.length && parameters.length) return "";
+            return compile(0, counts);
+        }
     }
 
     static GateDomain gateDomain(Binding binding, Span span) {
@@ -3463,7 +3488,7 @@ private class Frontend {
             }
             if (width != 1) {
                 if (copies != 1 && copies != width)
-                    throw new Diagnostic(stmt.span, "gate broadcast widths do not match");
+                    throw new SelectionShapeError(stmt.span, "gate broadcast widths do not match");
                 copies = width;
             }
         }

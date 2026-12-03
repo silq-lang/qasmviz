@@ -921,6 +921,18 @@ x q[a]; cx q[{a,b}], q[{4,3}];
         overlapping = HEADER + 'input int i; qubit[4] q; cx q[{0,i}], q[0];'
         self.assertIn('overlapping gate operands', cli(overlapping, '--clifford-t', check=False).stderr)
 
+    def test_correlated_range_bounds_do_not_require_invalid_cartesian_variants(self):
+        source = HEADER + """qubit[5] q; x q[4]; bit m = measure q[4];
+int lo=1; int hi=1;
+if (m) { lo=3; hi=3; }
+x q[lo:hi];
+"""
+        raw = json.loads(cli(source, '--run', '--json').stdout)
+        compiled = json.loads(cli(source, '--clifford-t', '--run', '--dump', '--json').stdout)
+        self.assertEqual([entry['basis'] for entry in raw['statevector']], ['00011'])
+        self.assertIn('for int', compiled['qasm3'])
+        self.assertEqual([entry['basis'] for entry in compiled['run']['statevector']], ['00011'])
+
     def test_portable_targets_lower_one_symbolic_broadcast_range_to_a_loop(self):
         source = HEADER + """input int first; input int last; input int stride;
 qubit[7] q; x q[0];
