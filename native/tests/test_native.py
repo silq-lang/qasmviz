@@ -2046,6 +2046,17 @@ apply(q, flags);
         duplicate = default_only.replace('t q; }', 't q; } default {}')
         self.assertIn('duplicate switch default', cli(duplicate, '--dump', check=False).stderr)
 
+    def test_number_tokens_and_reserved_identifiers_use_reference_grammar_rules(self):
+        for literal in ('3__4', '3_4_', '0b123', '0B123', '0o789', '0x12g', '0X12g', '4.2e_3'):
+            with self.subTest(literal=literal):
+                error = cli(HEADER + literal + ';', '--dump', check=False)
+                self.assertRegex(error.stderr, r'digit|separator')
+        for name in ('int', 'def', 'input'):
+            with self.subTest(name=name):
+                self.assertIn('expected an identifier', cli(HEADER + f'int[8] {name};', '--dump', check=False).stderr)
+        result = cli(HEADER + 'output int[16] total; total = 0b10_10 + 0o7_1 + 0xA_F;', '--run', '--json')
+        self.assertEqual(json.loads(result.stdout)['outputs']['total'], 242)
+
     def test_timing_constraints_survive_lowering_without_changing_the_ideal_state(self):
         source = """OPENQASM 3.1; include "stdgates.inc";
 qubit[2] q; output duration programmed;

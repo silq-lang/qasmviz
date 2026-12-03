@@ -91,6 +91,23 @@ private struct Lexer {
         return 0;
     }
 
+    private void digitRun(uint radix, Span span) {
+        bool needsDigit = true;
+        while (peek.isDigit || peek == '_' || radix != 10 && peek.isAlpha) {
+            auto c = peek;
+            if (c == '_') {
+                if (needsDigit) throw new Diagnostic(span, "numeric separators must be between digits");
+                needsDigit = true;
+            } else {
+                auto digit = c.isDigit ? c - '0' : (c | 32) - 'a' + 10;
+                if (digit >= radix) throw new Diagnostic(span, format!"invalid digit in base %s"(radix));
+                needsDigit = false;
+            }
+            advance();
+        }
+        if (needsDigit) throw new Diagnostic(span, "expected a digit in numeric literal");
+    }
+
     Token next() {
         while (cursor < source.length) {
             if (peek.isWhite) {
@@ -126,23 +143,23 @@ private struct Lexer {
         } else if (c == '0' && (peek(1) == 'b' || peek(1) == 'B' || peek(1) == 'o' ||
                                peek(1) == 'x' || peek(1) == 'X')) {
             kind = Kind.integer;
+            auto prefix = peek(1) | 32;
             advance();
             advance();
-            while (peek.isDigit || peek.isAlpha || peek == '_') advance();
+            digitRun(prefix == 'b' ? 2 : prefix == 'o' ? 8 : 16, span);
         } else if (c.isDigit || (c == '.' && peek(1).isDigit)) {
             kind = Kind.integer;
-            while (peek.isDigit || peek == '_') advance();
+            if (c != '.') digitRun(10, span);
             if (peek == '.') {
                 kind = Kind.decimal;
                 advance();
-                while (peek.isDigit || peek == '_') advance();
+                if (peek.isDigit || peek == '_') digitRun(10, span);
             }
             if (peek == 'e' || peek == 'E') {
                 kind = Kind.decimal;
                 advance();
                 if (peek == '+' || peek == '-') advance();
-                if (!peek.isDigit) throw new Diagnostic(span, "expected exponent digits");
-                while (peek.isDigit || peek == '_') advance();
+                digitRun(10, span);
             }
         } else if (c == '"' || c == '\'') {
             kind = Kind.quoted;
@@ -306,8 +323,32 @@ private struct Parser {
         return take();
     }
 
-    Token identifier() {
-        if (next.kind != Kind.word) throw new Diagnostic(next.span, "expected an identifier");
+    static bool gateKeyword(string name) {
+        return name == "gphase" || name == "inv" || name == "pow" || name == "ctrl" || name == "negctrl";
+    }
+
+    static bool reserved(string name) {
+        Type type;
+        if (readType(name, type) || gateKeyword(name)) return true;
+        switch (name) {
+            case "OPENQASM", "include", "defcalgrammar", "def", "extern", "gate", "cal", "defcal",
+                 "let", "break", "continue", "if", "else", "end", "return", "for", "while", "in",
+                 "switch", "case", "default", "box", "nop", "pragma", "input", "output", "const",
+                 "readonly", "mutable", "creg", "qreg", "array", "void", "durationof", "delay",
+                 "reset", "measure", "barrier", "true", "false", "im":
+                return true;
+            default: return false;
+        }
+    }
+
+    Token word() {
+        if (next.kind != Kind.word) throw new Diagnostic(next.span, "expected a word");
+        return take();
+    }
+
+    Token identifier(bool gateHead = false) {
+        if (next.kind != Kind.word || (reserved(next.text) && !(gateHead && gateKeyword(next.text))))
+            throw new Diagnostic(next.span, "expected an identifier");
         return take();
     }
 
@@ -378,7 +419,7 @@ private struct Parser {
             require("array");
             require("[");
         }
-        auto keyword = identifier();
+        auto keyword = word();
         auto valid = readType(keyword.text, formal.type);
         const legacyRegister = formal.access == ArrayAccess.none && (keyword.text == "creg" || keyword.text == "qreg");
         if (legacyRegister) {
@@ -461,8 +502,8 @@ private struct Parser {
         return result;
     }
 
-    Reference reference() {
-        auto name = next.kind == Kind.physical ? take() : identifier();
+    Reference reference(bool gateHead = false) {
+        auto name = next.kind == Kind.physical ? take() : identifier(gateHead);
         auto index = subscripts();
         if (index !is null && name.kind == Kind.physical)
             throw new Diagnostic(name.span, "a physical qubit cannot be indexed");
@@ -556,7 +597,8 @@ private struct Parser {
             const definition = previous.text == "defcal";
             result = new Statement(definition ? Op.defcal : Op.cal, span);
             if (definition) {
-                result.name = identifier().text;
+                result.name = next.text == "measure" || next.text == "reset" || next.text == "delay" ?
+                    take().text : identifier().text;
                 if (accept("(")) {
                     size_t parentheses = 1;
                     while (parentheses) {
@@ -572,7 +614,7 @@ private struct Parser {
                     result.wires ~= Reference(wire.span, wire.text);
                 } while (accept(",") && next.text != "->" && next.text != "{");
                 if (accept("->")) {
-                    auto type_ = identifier();
+                    auto type_ = word();
                     if (!readType(type_.text, result.type) || result.type == Type.qubit)
                         throw new Diagnostic(type_.span, "expected a classical calibration return type");
                     result.size = width(result.type);
@@ -595,7 +637,7 @@ private struct Parser {
                 require(")");
             }
             if (accept("->")) {
-                auto keyword = identifier();
+                auto keyword = word();
                 if (!readType(keyword.text, result.type) || result.type == Type.qubit)
                     throw new Diagnostic(keyword.span, "expected a classical extern return type");
                 result.size = width(result.type);
@@ -620,7 +662,7 @@ private struct Parser {
                 do result.formals ~= Formal(Type.qubit, null, identifier().text);
                 while (accept(",") && next.text != "{");
             } else if (accept("->")) {
-                auto keyword = identifier();
+                auto keyword = word();
                 if (!readType(keyword.text, result.type) || result.type == Type.qubit)
                     throw new Diagnostic(keyword.span, "unsupported subroutine return type");
                 result.size = width(result.type);
@@ -673,7 +715,7 @@ private struct Parser {
             return result;
         } else if (accept("for")) {
             result = new Statement(Op.for_, span);
-            auto keyword = identifier();
+            auto keyword = word();
             if (!readType(keyword.text, result.type) || result.type == Type.qubit || result.type == Type.stretch)
                 throw new Diagnostic(keyword.span, "expected a scalar loop variable type");
             result.size = width(result.type);
@@ -732,7 +774,7 @@ private struct Parser {
             }
             auto array = accept("array");
             if (array) require("[");
-            auto keyword = identifier();
+            auto keyword = word();
             if (!readType(keyword.text, result.type))
                 throw new Diagnostic(keyword.span, "expected a scalar or register type");
             result.size = width(result.type);
@@ -787,11 +829,12 @@ private struct Parser {
             if ((next.kind != Kind.word && next.kind != Kind.physical) ||
                 next.text == "true" || next.text == "false" || next.text == "durationof")
                 return expressionStatement(span, expression());
-            auto head = reference();
+            auto head = reference(true);
             if (next.text == "=" || next.text == "+=" || next.text == "-=" ||
                 next.text == "*=" || next.text == "/=" || next.text == "%=" ||
                 next.text == "&=" || next.text == "|=" || next.text == "^=" ||
                 next.text == "<<=" || next.text == ">>=" || next.text == "**=") {
+                if (reserved(head.name)) throw new Diagnostic(head.span, "expected an assignment target");
                 auto op = take();
                 if (op.text == "=" && accept("measure")) {
                     result = new Statement(Op.measure, span);
@@ -826,7 +869,7 @@ private struct Parser {
                     }
                     require("@");
                     result.modifiers ~= GateModifier(head.span, head.name, parameter);
-                    head = reference();
+                    head = reference(true);
                 }
                 if (result.modifiers.length == 1) {
                     auto first = result.modifiers[0];
@@ -930,7 +973,7 @@ private struct Parser {
             left = new Expr(ExprKind.boolean, token.span, token.text);
         } else if (token.text == "array") {
             require("[");
-            auto element = identifier();
+            auto element = word();
             if (!readType(element.text, type)) throw new Diagnostic(element.span, "expected an array element type");
             auto size = width(type);
             auto shape = dimensions();
@@ -944,6 +987,8 @@ private struct Parser {
             left.timingBody = block();
             require(")");
         } else if (token.kind == Kind.word || token.kind == Kind.physical) {
+            if (reserved(token.text) && token.text != "pow")
+                throw new Diagnostic(token.span, "expected a classical expression");
             if (next.text == "(") {
                 left = new Expr(ExprKind.call, token.span, token.text);
                 left.arguments = arguments();
