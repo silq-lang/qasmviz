@@ -414,19 +414,17 @@ outside = wait;
 
     def test_durationof_solves_independent_local_stretches_exactly(self):
         source = HEADER + """qubit[2] q;
-output duration elapsed; output duration unresolved;
+output duration elapsed;
 elapsed = durationof({
     stretch leading; stretch trailing;
     delay[2*leading-9ns] q[0]; delay[leading-2ns] q[1];
     barrier q;
     delay[leading] q[0]; delay[trailing-3ns] q[1]; delay[trailing] q[1];
 });
-unresolved = durationof({ stretch first; stretch second; delay[first+second-4ns] q[0]; });
 """
         result = json.loads(cli(source, '--run', '--json').stdout)
         self.assertEqual(result['outputs'], {
             'elapsed': {'unit': 'ns', 'value': {'numerator': 7, 'denominator': 1}},
-            'unresolved': None,
         })
 
     def test_local_duration_aliases_and_fixed_stretch_intervals(self):
@@ -449,6 +447,35 @@ sampled = durationof({ duration t = 2dt + 0ns; delay[t] q[1]; });
             'sampled': {'unit': 'dt', 'value': {'numerator': 2, 'denominator': 1}},
         })
         impossible = cli(source.replace('4dt - equal', '3dt - equal'), '--run', check=False)
+        self.assertEqual(impossible.returncode, 2)
+        self.assertIn('stretch constraints have no nonnegative schedule', impossible.stderr)
+
+    def test_coupled_stretches_minimize_the_parallel_schedule(self):
+        body = """stretch leading; stretch trailing;
+    duration excess = leading + trailing - 7ns;
+    delay[excess] q[2]; delay[leading] q[0]; delay[2*trailing] q[1];
+    barrier q; delay[1ns] q[0];"""
+        source = HEADER + f"""qubit[3] q; output duration coupled; output duration tradeoff;
+coupled = durationof({{{body}}});
+tradeoff = durationof({{
+    stretch skew; delay[skew-2dt] q[0]; delay[8dt-skew] q[1];
+}});
+"""
+        report = json.loads(cli(source, '--run', '--json').stdout)
+        self.assertEqual(report['outputs'], {
+            'coupled': {'unit': 'ns', 'value': {'numerator': 17, 'denominator': 3}},
+            'tradeoff': {'unit': 'dt', 'value': {'numerator': 3, 'denominator': 1}},
+        })
+        short = cli(HEADER + f'qubit[3] q; box[5ns] {{ {body} }}', '--dump', check=False)
+        self.assertEqual(short.returncode, 2)
+        self.assertIn('box duration is shorter', short.stderr)
+        impossible = cli(HEADER + """qubit[2] q;
+output duration bad;
+bad = durationof({
+    stretch first; stretch second;
+    delay[first+second-4ns] q[0]; delay[3ns-first-second] q[1];
+});
+""", '--run', check=False)
         self.assertEqual(impossible.returncode, 2)
         self.assertIn('stretch constraints have no nonnegative schedule', impossible.stderr)
 
