@@ -45,6 +45,7 @@ private struct Name {
     bool stable;
     BigInt* constantInteger;
     size_t extent;
+    bool constantDeclaration;
 }
 
 private struct Control {
@@ -136,6 +137,21 @@ private class Expander {
         return typeName(type) ~ bracket;
     }
 
+    Name visibleName(string name, Span span, Name[string] names) {
+        if (auto binding = name in names) return *binding;
+        if (callStack.length && !name.isPhysical &&
+            !["pi", "π", "tau", "τ", "euler", "ℇ"].canFind(name))
+            throw new Diagnostic(span, name ~ " is not in scope of " ~ callStack[$-1]);
+        return Name(name);
+    }
+
+    Definition* visibleDefinition(string name, Span span) {
+        auto definition = name in definitions;
+        if (definition !is null && callStack.length && definition.node.span.begin > definitions[callStack[$-1]].node.span.begin)
+            throw new Diagnostic(span, name ~ " was declared after " ~ callStack[$-1]);
+        return definition;
+    }
+
     string expr(Expr expression, Name[string] names, bool runtime = false) {
         if (expression is null) return "";
         string operand(Expr item) { return expr(item, names, runtime); }
@@ -144,7 +160,7 @@ private class Expander {
             case ExprKind.integer, ExprKind.decimal, ExprKind.boolean:
                 return expression.text;
             case ExprKind.name:
-                return names.get(expression.text, Name(expression.text)).text;
+                return visibleName(expression.text, expression.span, names).text;
             case ExprKind.index:
                 return selected(expression.text, expression.right, expression.span, names, runtime);
             case ExprKind.unary:
@@ -182,7 +198,7 @@ private class Expander {
                 block(expression.timingBody, names, ReturnFrame.init);
                 return "durationof({\n" ~ source.data ~ "})";
             case ExprKind.call:
-                if (auto definition = expression.text in definitions) {
+                if (auto definition = visibleDefinition(expression.text, expression.span)) {
                     if (definition.node.op != Op.extern_) {
                         if (!runtime) throw new Diagnostic(expression.span, "subroutine call requires a runtime expression");
                         if (definition.node.op != Op.subroutine || !definition.node.returnsValue)
@@ -197,7 +213,7 @@ private class Expander {
     }
 
     string selected(string name, Expr index, Span span, Name[string] names, bool runtime = false) {
-        auto actual = names.get(name, Name(name));
+        auto actual = visibleName(name, span, names);
         if (index is null) return actual.text;
         if (actual.boundElement)
             throw new Diagnostic(span, "cannot index a scalar qubit parameter");
@@ -228,7 +244,10 @@ private class Expander {
                     if (!top || stmt.name in definitions || stmt.name in names)
                         throw new Diagnostic(stmt.span, "definition must have a unique global name");
                     validateDefinition(stmt);
-                    definitions[stmt.name] = Definition(stmt, names.dup);
+                    Name[string] constants;
+                    foreach (name, declaration; names)
+                        if (declaration.constantDeclaration) constants[name] = declaration;
+                    definitions[stmt.name] = Definition(stmt, constants);
                     break;
                 case Op.extern_:
                     if (!top || stmt.name in definitions || stmt.name in names)
@@ -259,6 +278,7 @@ private class Expander {
                         ancillaInsert = source.data.length;
                     auto declared = Name(binding, stmt.type, stmt.size !is null, false,
                                          stmt.constant || stmt.direction == Direction.input);
+                    declared.constantDeclaration = stmt.constant;
                     if (stmt.constant && (stmt.type == Type.int_ || stmt.type == Type.uint_))
                         declared.constantInteger = integerConstant(stmt.value, names);
                     if (stmt.type == Type.qubit && stmt.size !is null)
@@ -312,7 +332,7 @@ private class Expander {
                     break;
                 case Op.gate: emitGate(stmt, names); break;
                 case Op.call:
-                    auto definition = stmt.name in definitions;
+                    auto definition = visibleDefinition(stmt.name, stmt.span);
                     if (definition !is null && definition.node.op == Op.extern_) {
                         string[] arguments;
                         foreach (argument; stmt.arguments) arguments ~= value(argument, names);
@@ -566,7 +586,7 @@ private class Expander {
         string[] arguments;
         bool runtime = !callStack.length || definitions[callStack[$-1]].node.op != Op.gateDef;
         foreach (arg; stmt.arguments) arguments ~= expr(arg, names, runtime);
-        auto definition = stmt.name in definitions;
+        auto definition = visibleDefinition(stmt.name, stmt.span);
         if (definition !is null && definition.node.op == Op.extern_)
             throw new Diagnostic(stmt.span, "an extern cannot be used as a quantum gate");
         auto gateName = program.qasm2 && stmt.name == "cu1" ? "cp" : stmt.name;

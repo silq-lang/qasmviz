@@ -503,6 +503,24 @@ if (r) { s q; }"""
         self.assertEqual(reply.returncode, 2)
         self.assertIn('recursive', reply.stderr)
 
+    def test_subroutines_resolve_only_names_visible_at_the_definition(self):
+        positive = HEADER + """const int n=3;
+def helper() -> int { return n; }
+def f() -> int { return helper(); }
+output int value;
+{ const int n=8; value = f(); }
+"""
+        self.assertEqual(json.loads(cli(positive, '--run', '--json').stdout)['outputs']['value'], 3)
+        cases = (
+            ('int n=2; def f() -> int { return n; } int x=f();', 'n is not in scope'),
+            ('qubit q; def f() { h q; } f();', 'q is not in scope'),
+            ('def f() -> int { return n; } const int n=2; int x=f();', 'n is not in scope'),
+            ('def f() -> int { return g(); } def g() -> int { return 2; } int x=f();', 'g was declared after f'),
+        )
+        for body, reason in cases:
+            with self.subTest(body=body):
+                self.assertIn(reason, cli(HEADER + body, '--dump', check=False).stderr)
+
     def test_local_cliffords_and_swap_cannot_generate_cx(self):
         reply = cli(HEADER + 'qubit q; h q;', '--clifford-t-ext=[h,s,swap]', '--dump', check=False)
         self.assertEqual(reply.returncode, 2)
