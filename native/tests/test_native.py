@@ -2198,6 +2198,15 @@ calibrated_x $0;
         self.assertIn('requires its pulse backend', cli(source, '--clifford-t', '--dump', check=False).stderr)
         self.assertIn('unterminated calibration', cli(HEADER + 'cal { play(signal);', check=False).stderr)
 
+    def test_opaque_calibration_tokens_need_not_be_openpulse_strings(self):
+        source = HEADER + '''defcalgrammar "device";
+defcal rotate(angle[20] theta) $0 { marker(") { nested } }
+h $0;
+'''
+        report = json.loads(cli(source, '--dump', '--cost', '--json').stdout)
+        self.assertEqual(report['qasm3'], source)
+        self.assertEqual(report['gate-counts']['h'], {'lower': 1, 'upper': 1})
+
     def test_builtin_measure_preserves_calibrated_result_types_and_wire_addresses(self):
         calibrations = HEADER + """defcalgrammar "openpulse";
 defcal measure $3 -> complex[float[32]] { return capture_v2(drive); }

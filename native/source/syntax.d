@@ -56,20 +56,30 @@ private struct Lexer {
     }
 
     size_t calibrationEnd(Span start) {
+        auto saved = this;
+        if (auto end = scanCalibration(true)) return end;
+        // An opaque calibration grammar need not give quotes or comment
+        // markers their OpenPulse meaning.
+        this = saved;
+        if (auto end = scanCalibration(false)) return end;
+        throw new Diagnostic(start, "unterminated calibration block");
+    }
+
+    private size_t scanCalibration(bool quotedTokens) {
         size_t depth = 1;
         while (cursor < source.length) {
             auto c = peek;
             advance();
-            if (c == '"' || c == '\'') {
+            if (quotedTokens && (c == '"' || c == '\'')) {
                 while (cursor < source.length) {
                     auto quoted = peek;
                     advance();
                     if (quoted == c) break;
                     if (quoted == '\\' && cursor < source.length) advance();
                 }
-            } else if (c == '/' && peek == '/') {
+            } else if (quotedTokens && c == '/' && peek == '/') {
                 while (cursor < source.length && peek != '\n') advance();
-            } else if (c == '/' && peek == '*') {
+            } else if (quotedTokens && c == '/' && peek == '*') {
                 advance();
                 while (cursor < source.length && !(peek == '*' && peek(1) == '/')) advance();
                 if (cursor == source.length) break;
@@ -78,7 +88,7 @@ private struct Lexer {
             } else if (c == '{') ++depth;
             else if (c == '}' && --depth == 0) return cursor;
         }
-        throw new Diagnostic(start, "unterminated calibration block");
+        return 0;
     }
 
     Token next() {
