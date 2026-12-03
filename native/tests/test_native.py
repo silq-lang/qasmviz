@@ -1055,6 +1055,15 @@ pow(float(seed)+1.0) @ step q[1],q[2];"""
         self.assertAlmostEqual(state['re'], 1)
         self.assertAlmostEqual(state['im'], 0)
 
+    def test_fractional_diagonal_pair_has_exact_clifford_t_feedback_cost(self):
+        source = HEADER + """gate own a,b { cz a,b; }
+qubit[3] q; h q[0]; bit seed = measure q[0]; reset q[0];
+pow(float(seed)/2.0) @ own q[1],q[2];"""
+        result = json.loads(cli(source, '--clifford-t', '--cost', '--dump', '--json').stdout)
+        self.assertEqual(result['t-count'], {'lower': 0, 'upper': 3})
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 3, 'denominator': 2})
+        self.assertNotIn('pow(', result['qasm3'])
+
     def test_real_powers_of_user_defined_phase_gates_follow_feedback(self):
         source = HEADER + """gate own(theta) wire { p(theta) wire; }
 qubit[2] q; x q[0]; bit m = measure q[0]; h q[1];

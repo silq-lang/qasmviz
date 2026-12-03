@@ -10,6 +10,7 @@ import drawing : Drawing, DrawingUnavailable;
 import exact : ArithmeticLimit, Rational;
 import inlining : expandDefinitions, sizedTypeName, typeName;
 import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, canonicalName, signature;
+import matrix_lowering : lowerMatrix;
 import syntax;
 import target : NativeTarget, namedTargetGates, targetDefinitions;
 import simulation : Statevector;
@@ -3410,8 +3411,13 @@ private class Frontend {
     }
 
     Primitive[] decompose(Statement stmt, GateArguments arguments, Wire[] wires, bool logical = false) {
-        if (arguments.matrix.size)
-            throw new SynthesisError(stmt.span, "target synthesis of fractional two-qubit gates is unavailable");
+        if (arguments.matrix.size) {
+            Primitive[] operations;
+            lowerMatrix(arguments.matrix, stmt.modifier, wires, (name, modifier, angles, operands) {
+                operations ~= lowerGate(name, modifier, angles, operands, stmt.span, logical);
+            });
+            return operations;
+        }
         auto angles = arguments.angles;
         if (!stmt.modifiers.length) return lowerGate(canonicalName(stmt.name), stmt.modifier, angles, wires, stmt.span, logical);
         Primitive[] result;
@@ -5193,8 +5199,16 @@ private class Frontend {
                     auto arguments = gateArguments(stmt, statics);
                     visitGate(stmt, statics, (actual, wires) {
                         if (!targeted || !wires.length) {
-                            if (arguments.matrix.size)
-                                throw new Qasm2ExportError("export of fractional two-qubit gates is unavailable");
+                            if (arguments.matrix.size) {
+                                lowerMatrix(arguments.matrix, stmt.modifier, wires, (name, modifier, angles, operands) {
+                                    size_t[] indices;
+                                    double[] values;
+                                    foreach (wire; operands) indices ~= wire.id;
+                                    foreach (angle; angles) values ~= angle.numeric();
+                                    writer.gate(name, indices, values, guard, modifier);
+                                });
+                                return;
+                            }
                             double[] parameters;
                             foreach (angle; arguments.angles) parameters ~= angle.numeric();
                             if (stmt.modifiers.length) {

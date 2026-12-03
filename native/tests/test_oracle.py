@@ -235,7 +235,7 @@ class OracleTests(unittest.TestCase):
 
     def test_fractional_two_qubit_definitions_preserve_spectrum_and_wire_order(self):
         import json
-        from qiskit import QuantumCircuit
+        from qiskit import QuantumCircuit, qasm2
         from qiskit.circuit.library import UnitaryGate
 
         base = QuantumCircuit(2)
@@ -252,15 +252,43 @@ class OracleTests(unittest.TestCase):
         header = ('OPENQASM 3.0; include "stdgates.inc"; '
                   'gate pair(a) x_, y_ { h x_; cx y_, x_; rx(a) y_; '
                   'cp(0.287) x_, y_; gphase(0.193); } qubit[3] q; ')
+        operation = 'negctrl @ pow(0.63) @ pair(0.341) q[1],q[2],q[0];'
+        for target in ([], ['--cx-u'], ['--ecr-sx']):
+            with self.subTest(target=target):
+                report = json.loads(subprocess.check_output([BINARY, *target, '--dump', '--dump2', '--json'],
+                                                            input=header + operation, text=True))
+                np.testing.assert_allclose(Operator(qasm2.loads(report['qasm2'], strict=True)).data,
+                                           expected, atol=1e-12, rtol=0)
+                if target:
+                    np.testing.assert_allclose(Operator(parse(report['qasm3'])).data,
+                                               expected, atol=1e-12, rtol=0)
         for column in range(8):
             with self.subTest(column=column):
                 prep = ''.join(f'x q[{i}];' for i in range(3) if column & (1 << i))
-                source = header + prep + 'negctrl @ pow(0.63) @ pair(0.341) q[1],q[2],q[0];'
+                source = header + prep + operation
                 report = json.loads(subprocess.check_output([BINARY, '--run', '--json'], input=source, text=True))
                 actual = np.zeros(8, dtype=complex)
                 for entry in report['statevector']:
                     actual[int(entry['basis'][::-1], 2)] = complex(entry['re'], entry['im'])
                 np.testing.assert_allclose(actual, expected[:, column], atol=1e-12, rtol=0)
+
+    def test_fractional_two_qubit_target_approximation_preserves_phase(self):
+        if 'Approximate synthesis: available' not in subprocess.check_output([BINARY, '--help'], text=True):
+            self.skipTest('GridSynth submodule build is disabled')
+        from qiskit import QuantumCircuit
+
+        base = QuantumCircuit(2)
+        base.h(0)
+        base.cx(0, 1)
+        base.p(0.42, 0)
+        base.h(1)
+        values, basis = np.linalg.eig(Operator(base).data)
+        expected = basis @ np.diag(np.exp(-0.7j * np.angle(values))) @ np.linalg.inv(basis)
+        source = ('include "stdgates.inc"; gate own a,b { h a; cx a,b; p(0.42) a; h b; } '
+                  'qubit[2] q; inv @ pow(0.7) @ own q[0],q[1];')
+        compiled = subprocess.check_output([BINARY, '--clifford-t', '--eps=1e-7', '--dump'],
+                                           input=source, text=True)
+        self.assertLessEqual(np.linalg.norm(Operator(parse(compiled)).data - expected, 2), 6e-6)
 
     def test_controlled_and_powered_register_gates_broadcast_per_lane(self):
         from qiskit import QuantumCircuit
