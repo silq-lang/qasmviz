@@ -814,7 +814,11 @@ x q[0]; a = measure q[0]; b = measure q[1];
 t q[2*int(a) + int(b)];
 """
         self.assertEqual(cli(source, '--clifford-t', '--max-loop-variants=4', '--dump').returncode, 0)
-        failed = cli(source, '--clifford-t', '--max-loop-variants=3', '--dump', check=False)
+        symbolic = cli(source, '--clifford-t', '--max-loop-variants=3', '--dump').stdout
+        self.assertIn('t q[2*int(a) + int(b)];', symbolic)
+        varying_angle = source.replace('t q[2*int(a) + int(b)]', 'p((2*int(a)+int(b))*pi/4) q[2]')
+        self.assertEqual(cli(varying_angle, '--clifford-t', '--max-loop-variants=4', '--dump').returncode, 0)
+        failed = cli(varying_angle, '--clifford-t', '--max-loop-variants=3', '--dump', check=False)
         self.assertIn('--max-loop-variants', failed.stderr)
 
     def test_transpilation_tracks_small_result_sets_in_wide_classical_variables(self):
@@ -842,10 +846,10 @@ p(turns*pi/4) q[address];
         input_path = HEADER + """input int[64] unknown;
 qubit[4] q; bit m; m = measure q[0]; int n = 1;
 if (m) { n = unknown; }
-x q[n];
+p(n*pi/4) q[0];
 """
         loop_path = HEADER + """qubit[4] q; int n = 1;
-for int k in [0:1] { x q[n]; n += 1; }
+for int k in [0:1] { p(n*pi/4) q[0]; n += 1; }
 """
         for source in (input_path, loop_path):
             with self.subTest(source=source):
@@ -858,6 +862,24 @@ view = true; x q[int(m)];
         report = json.loads(cli(alias, '--clifford-t', '--run', '--dump', '--json').stdout)
         self.assertIn('if (m)', report['qasm3'])
         self.assertEqual(report['run']['statevector'][0]['basis'], '01')
+
+    def test_portable_targets_keep_unbounded_runtime_wire_addresses(self):
+        source = HEADER + """input int[64] address; qubit[4] q;
+x q[0]; bit selected = measure q[0];
+x q[address];
+p((1+int(selected))*pi/4) q[address];
+cx q[address], q[3];
+"""
+        for flags in (['--clifford-t'], ['--cz-rx']):
+            report = json.loads(cli(source, *flags, '--dump', '--cost', '--json').stdout)
+            self.assertIn('q[address]', report['qasm3'])
+            self.assertIn('if (selected)', report['qasm3'])
+            compiled = json.loads(cli(report['qasm3'], '--run', '--input', 'address=1', '--json').stdout)
+            [state] = compiled['statevector']
+            self.assertEqual(state['basis'], '1101')
+            self.assertAlmostEqual(complex(state['re'], state['im']), 1j)
+        overlapping = HEADER + 'input int i; qubit[3] q; cx q[i], q[i];'
+        self.assertIn('overlapping gate operands', cli(overlapping, '--clifford-t', check=False).stderr)
 
     def test_real_power_can_use_a_measurement_derived_exponent(self):
         source = HEADER + """qubit[2] q; x q[0]; bit m = measure q[0];

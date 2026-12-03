@@ -2742,7 +2742,7 @@ private class Frontend {
 
         Bound copies = Bound(1, 1);
         ulong fixedWidth = 1;
-        Binding[] runtime;
+        Binding[] runtime, parameters;
         foreach (operand; stmt.wires) {
             auto width = operandWidth(operand, Type.qubit);
             if (width.lower == width.upper && width.lower > 1) {
@@ -2756,8 +2756,9 @@ private class Frontend {
         }
         if (fixedWidth != 1) copies = Bound(fixedWidth, fixedWidth);
         const runtimeWires = runtime.length != 0;
-        foreach (mod; stmt.modifiers) checkExpr(mod.parameter, &runtime);
-        foreach (arg; stmt.arguments) checkExpr(arg, &runtime);
+        foreach (mod; stmt.modifiers) checkExpr(mod.parameter, &parameters);
+        foreach (arg; stmt.arguments) checkExpr(arg, &parameters);
+        foreach (binding; parameters) if (!runtime.canFind(binding)) runtime ~= binding;
 
         if (!stmt.wires.length && stmt.name == "gphase" && (!targeted || runtime.length)) return;
 
@@ -2768,7 +2769,7 @@ private class Frontend {
                 replacement = lower(stmt, loweredCounts);
             } else {
                 result.dynamic = true;
-                replacement = specialize(stmt, runtime, loweredCounts);
+                replacement = specialize(stmt, runtime, parameters, loweredCounts);
             }
         } catch (SynthesisError exc) {
             if (targeted) throw exc;
@@ -2800,22 +2801,48 @@ private class Frontend {
         append(counts, loweredCounts);
     }
 
-    string specialize(Statement stmt, Binding[] runtime, ref Bound[string] counts) {
-        GateDomain[] domains;
-        ulong total = 1;
-        auto allowed = min(options.maxLoopVariants, 1_000_000);
-        foreach (binding; runtime) {
-            auto domain = gateDomain(binding, stmt.span);
-            if (!domain.length) return "";
-            if (!(runtime.length == 1 && domain.boolean) && (variants >= allowed || domain.length > (allowed - variants) / total))
-                throw new SynthesisError(stmt.span, "gate specialization exceeds --max-loop-variants or one million cases");
-            total *= domain.length;
-            domains ~= domain;
+    bool symbolicIndex(Expr expression) {
+        if (expression is null) return true;
+        if (expression.kind == ExprKind.call && expression.text in externs) return false;
+        foreach (argument; expression.arguments) if (!symbolicIndex(argument)) return false;
+        return symbolicIndex(expression.left) && symbolicIndex(expression.right);
+    }
+
+    string specialize(Statement stmt, Binding[] runtime, Binding[] parameters, ref Bound[string] counts) {
+        GateDomain[] plan(Binding[] inputs) {
+            GateDomain[] domains;
+            ulong total = 1;
+            auto allowed = min(options.maxLoopVariants, 1_000_000);
+            foreach (binding; inputs) {
+                auto domain = gateDomain(binding, stmt.span);
+                if (!domain.length) return null;
+                if (!(inputs.length == 1 && domain.boolean) && (variants >= allowed || domain.length > (allowed - variants) / total))
+                    throw new SynthesisError(stmt.span, "gate specialization exceeds --max-loop-variants or one million cases");
+                total *= domain.length;
+                domains ~= domain;
+            }
+            if (domains.length && !(domains.length == 1 && domains[0].boolean)) variants += cast(size_t)total;
+            return domains;
         }
-        if (!(domains.length == 1 && domains[0].boolean)) variants += cast(size_t)total;
+
+        GateDomain[] domains;
+        bool symbolic;
+        try {
+            domains = plan(runtime);
+            if (!domains.length) return "";
+        } catch (SynthesisError exc) {
+            if (!targeted || options.hardware.isFez || runtime.length == parameters.length ||
+                stmt.wires.canFind!(wire => slice(wire.index) && wire.span.begin !in selections || !symbolicIndex(wire.index)))
+                throw exc;
+            // The portable gate identities also hold on a runtime-selected
+            // wire. Only values that change the operation need specialization.
+            symbolic = true;
+            domains = plan(parameters);
+            if (!domains.length && parameters.length) return "";
+        }
 
         string compile(size_t level, ref Bound[string] combined) {
-            if (level == domains.length) return lower(stmt, combined);
+            if (level == domains.length) return lower(stmt, combined, symbolic);
             auto domain = domains[level];
             auto binding = domain.binding;
             auto previous = binding.value;
@@ -3047,9 +3074,10 @@ private class Frontend {
         }
     }
 
-    string lower(Statement stmt, ref Bound[string] counts) {
+    string lower(Statement stmt, ref Bound[string] counts, bool symbolic = false) {
         size_t[] temporary;
         scope(exit) foreach (offset; temporary) selections.remove(offset);
+        size_t[string] symbols;
         size_t copies = 1;
         foreach (operand; stmt.wires) {
             auto offset = operand.span.begin;
@@ -3065,6 +3093,11 @@ private class Frontend {
                     }
                 }
                 width = selections[offset].length;
+            } else if (symbolic && operand.index !is null && known(operand.index) is null) {
+                auto name = program.source[offset .. operand.span.end];
+                if (name !in symbols) symbols[name] = size_t.max - symbols.length;
+                selections[offset] = [Wire(symbols[name], name)];
+                temporary ~= offset;
             }
             if (width != 1) {
                 if (copies != 1 && copies != width)
