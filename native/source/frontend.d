@@ -7,7 +7,7 @@ import feedback : FeedbackResult, analyzeFeedback, traceReadouts;
 import basis : CliffordBasis, cliffordDefinitions, cliffordNames, nonstandardCliffords;
 import classical : bitPattern, decimalLiteral, digits, doubleRational, integerLiteral, integerPower, popcount, signedPattern;
 import drawing : Drawing, DrawingUnavailable;
-import exact : ArithmeticLimit, Rational;
+import exact : ArithmeticLimit, Rational, fixedPi;
 import inlining : expandDefinitions, sizedTypeName, typeName;
 import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, canonicalName, signature;
 import host : HostLibrary;
@@ -333,6 +333,8 @@ private class Frontend {
     Edit[] edits;
     Edit[] rotationEdits;
     size_t rotationOperations;
+    string rotationPrefix;
+    BigInt[size_t] rotationPeriods;
     Result result;
     Binding[Expr] reads;
     Binding[Expr] arrayCasts;
@@ -4085,7 +4087,7 @@ private class Frontend {
             domains = plan(runtime);
             if (!domains.length) return "";
         } catch (SynthesisError exc) {
-            if (cliffordT && captureAngleRotation(stmt)) return "";
+            if (cliffordT && captureAngleRotation(stmt, parameters)) return "";
             if (auto recipe = parametricRecipe(stmt)) {
                 bool indirect = stmt.wires.canFind!(wire => wire.index !is null &&
                     wire.span.begin !in selections && known(wire.index) is null);
@@ -4177,14 +4179,49 @@ private class Frontend {
         }
     }
 
-    bool captureAngleRotation(Statement stmt) {
+    string quantizedRotation(ref typeof(appender!string()) source, string argument, size_t precision, int period) {
+        if (!rotationPrefix.length) {
+            rotationPrefix = "__qasmviz_rotation_";
+            while (program.source.canFind(rotationPrefix)) rotationPrefix ~= "_";
+        }
+        auto stem = format!"%s%s_"(rotationPrefix, rotationEdits.length);
+        auto sample = stem ~ "value", modulus = stem ~ "period", integer = stem ~ "integer";
+        auto fractional = stem ~ "fraction", scaled = stem ~ "scaled", remainder = stem ~ "remainder";
+        auto result = stem ~ "bits";
+        // A finite IEEE double has magnitude below 2^1024. The period
+        // carries enough extra bits that even that many wraps cost less
+        // than one bit of the fractional input quantization.
+        auto fractionalBits = precision + 4;
+        auto periodBits = 1024 + fractionalBits + 8;
+        auto integerType = format!"int[%s]"(periodBits + 1024 + 3);
+        auto piValue = periodBits in rotationPeriods;
+        if (piValue is null) {
+            rotationPeriods[periodBits] = fixedPi(periodBits);
+            piValue = periodBits in rotationPeriods;
+        }
+        source.put(format!"float[64] %s = float[64](%s);\n"(sample, argument));
+        source.put(format!"const %s %s = %s;\n"(integerType, modulus, *piValue * period));
+        source.put(format!"%s %s = %s(%s);\n"(integerType, integer, integerType, sample));
+        source.put(format!"%s %s = %s((%s - float[64](%s)) * float[64](%s));\n"(
+            integerType, fractional, integerType, sample, integer, BigInt(1) << fractionalBits));
+        source.put(format!"%s %s = (%s << %s) + (%s << %s);\n"(
+            integerType, scaled, integer, periodBits, fractional, periodBits - fractionalBits));
+        source.put(format!"%s %s = ((%s %% %s) + %s) %% %s;\n"(
+            integerType, remainder, scaled, modulus, modulus, modulus));
+        source.put(format!"uint[%s] %s = uint[%s]((%s << %s) / %s);\n"(
+            precision, result, precision, remainder, precision, modulus));
+        return result;
+    }
+
+    bool captureAngleRotation(Statement stmt, Binding[] parameters) {
         auto name = canonicalName(stmt.name);
         if (stmt.arguments.length != 1 || stmt.modifiers.length ||
             !["p", "u1", "rx", "ry", "rz", "cp", "crx", "cry", "crz", "rxx", "ryy", "rzz", "gphase"].canFind(name))
             return false;
         auto argument = stmt.arguments[0];
         auto input = argument.kind == ExprKind.name ? reads.get(argument, null) : null;
-        if (input is null || input.type != Type.angle || !input.valueWidth || input.valueWidth > 4096)
+        const fixed = input !is null && input.type == Type.angle && input.valueWidth && input.valueWidth <= 4096;
+        if (!fixed && (!parameters.canFind!(parameter => parameter.type == Type.float_) || !realGateParameter(argument)))
             return false;
         string[] addresses;
         Wire[] wires;
@@ -4200,25 +4237,30 @@ private class Frontend {
         if (!stmt.wires.canFind!(operand => operand.index !is null && operand.span.begin !in selections &&
                                 known(operand.index) is null))
             validateBroadcast(stmt, 1);
-        auto precision = cast(size_t)ceil(log2(8 * cast(double)PI) - log2(options.epsilon));
-        auto retained = min(input.valueWidth, precision);
-        // Truncation costs at most epsilon/4. A bit's controlled phase
-        // can use three synthesized rotations, each with its own budget.
+        auto precision = cast(size_t)ceil(log2(16 * cast(double)PI) - log2(options.epsilon));
+        if (!fixed && precision > 1000) throw new SynthesisError(stmt.span, "--eps is too small for runtime angle reduction");
+        const width = fixed ? input.valueWidth : precision;
+        auto retained = min(width, precision);
+        auto period = fixed || ["p", "u1", "cp", "gphase"].canFind(name) ? 2 : 4;
+        // Keep an error margin for quantization and up to three
+        // approximated Rz rotations for each selected bit.
         auto approximation = new Approximation(options.epsilon / (4 * retained));
         auto replacement = appender!string;
         if (stmt.size !is null) {
             auto size = program.source[stmt.size.span.begin .. stmt.size.span.end];
             replacement.put("box[" ~ size ~ "] {\nbarrier " ~ addresses.join(", ") ~ ";\n");
         } else replacement.put("{\n");
-        foreach (index; input.valueWidth - retained .. input.valueWidth) {
-            auto theta = Angle(Rational(BigInt(2), BigInt(1) << (input.valueWidth - index)));
+        auto selector = fixed ? input.name : quantizedRotation(replacement,
+            program.source[argument.span.begin .. argument.span.end], precision, period);
+        foreach (index; width - retained .. width) {
+            auto theta = Angle(Rational(BigInt(period), BigInt(1) << (width - index)));
             auto synthesis = Synthesis([], stmt.span, approximation);
             synthesis.lower(name, stmt.modifier, [theta], wires);
             if (!synthesis.operations.length) continue;
             if (synthesis.operations.length > 1_000_000 - rotationOperations)
                 throw new SynthesisError(stmt.span, "compiled output exceeds one million operations");
             rotationOperations += synthesis.operations.length;
-            replacement.put(format!"if (%s[%s]) {\n"(input.name, index));
+            replacement.put(format!"if (%s[%s]) {\n"(selector, index));
             foreach (gate; synthesis.operations) {
                 if (gate.name == "gphase") replacement.put("gphase(" ~ unshadowedPhase(gate.phase) ~ ");\n");
                 else {

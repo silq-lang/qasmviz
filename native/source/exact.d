@@ -7,6 +7,27 @@ class ArithmeticLimit : Exception {
     this() { super("constant arithmetic exceeds 4096 bits"); }
 }
 
+BigInt fixedPi(size_t fractionalBits) {
+    // Machin's identity. Guard bits bound the integer truncation in the
+    // two alternating series before rounding to the requested scale.
+    enum guard = 32;
+    auto scale = BigInt(1) << (fractionalBits + guard);
+    BigInt arctangent(uint base) {
+        auto reciprocal = scale / base;
+        auto sum = BigInt(0);
+        bool add = true;
+        for (uint denominator = 1; reciprocal != 0; denominator += 2) {
+            auto term = reciprocal / denominator;
+            if (term == 0) break;
+            sum = add ? sum + term : sum - term;
+            add = !add;
+            reciprocal /= base * base;
+        }
+        return sum;
+    }
+    return (16 * arctangent(5) - 4 * arctangent(239)) >> guard;
+}
+
 struct Rational {
     BigInt numerator;
     BigInt denominator;

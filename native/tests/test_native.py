@@ -112,6 +112,27 @@ rz(pi/2+cycles*pi/4) q[0];
             self.assertEqual(a['basis'], b['basis'])
             self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), delta=1e-6)
 
+    def test_continuous_runtime_rotations_compile_and_keep_phase_for_large_angles(self):
+        if 'Approximate synthesis: available' not in cli('', '--help').stdout:
+            self.skipTest('GridSynth submodule build is disabled')
+        source = HEADER + 'input float[64] theta; qubit q; h q; rz(theta) q;'
+        flags = ('--clifford-t', '--eps=1e-5', '--max-loop-variants=1')
+        lowered = cli(source, *flags, '--dump').stdout
+        self.assertIn('uint[', lowered)
+        self.assertIn('if (__qasmviz_rotation_', lowered)
+        for value in ('0.37', '-0.37', '8.4', '1e250', '-1e250'):
+            run = ('--input=theta=' + value, '--run', '--json')
+            raw = json.loads(cli(source, *run).stdout)['statevector']
+            actual = json.loads(cli(lowered, *run).stdout)['statevector']
+            for a, b in zip(raw, actual, strict=True):
+                self.assertEqual(a['basis'], b['basis'])
+                self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), delta=1e-5)
+
+        loop = HEADER + ('qubit q; float[64] theta = 0.37; '
+                         'for int i in [0:1] { rx(theta) q; theta += 0.25; }')
+        report = json.loads(cli(loop, *flags, '--dump', '--run', '--json').stdout)
+        self.assertEqual(json.loads(cli(report['qasm3'], '--run', '--json').stdout), report['run'])
+
     def test_hardware_single_qubit_rotations_can_keep_runtime_parameters(self):
         source = HEADER + """input float[64] theta; qubit[5] q;
 rx(theta+0.125) q[0]; ry(theta) q[1]; h q[2]; rz(theta) q[2];
@@ -2652,7 +2673,7 @@ if (n == 16) { s q[2]; }
 
     def test_unsupported_synthesis_and_malformed_inputs_have_locations(self):
         for body, message in [
-                       ('qubit q; float a; rz(a) q;', 'finite classical domain'),
+                       ('qubit q; complex a; rz(a) q;', 'finite classical domain'),
             ('qubit[2] q; cx q[0],q[0];', 'overlapping'),
             ('qubit[2] q; cx q,q[1];', 'overlapping'),
             ('qubit[2] q; x q[2];', 'out of range'),
