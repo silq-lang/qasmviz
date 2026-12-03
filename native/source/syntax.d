@@ -161,6 +161,12 @@ struct SwitchArm {
     Statement[] body;
 }
 
+struct GateModifier {
+    Span span;
+    string name;
+    Expr parameter;
+}
+
 class Statement {
     Op op;
     Span span;
@@ -173,6 +179,7 @@ class Statement {
     Reference[] wires;
     Expr[] arguments;
     string modifier;
+    GateModifier[] modifiers;
     Formal[] formals;
     bool returnsValue;
     Statement[] body, alternative;
@@ -502,16 +509,31 @@ private struct Parser {
             } else {
                 result = new Statement(Op.gate, span);
                 if (head.index !is null) throw new Diagnostic(head.span, "expected a gate name");
-                if (accept("@")) {
-                    result.modifier = head.name;
+                while (head.name == "inv" || head.name == "pow" || head.name == "ctrl" || head.name == "negctrl") {
+                    Expr parameter;
+                    if (head.name != "inv" && accept("(")) {
+                        parameter = expression();
+                        require(")");
+                    } else if (head.name == "pow") {
+                        throw new Diagnostic(head.span, "pow requires an exponent");
+                    }
+                    require("@");
+                    result.modifiers ~= GateModifier(head.span, head.name, parameter);
                     head = reference();
                     if (head.index !is null) throw new Diagnostic(head.span, "expected a gate name");
+                }
+                if (result.modifiers.length == 1) {
+                    auto first = result.modifiers[0];
+                    if ((first.name == "ctrl" || first.name == "negctrl") && first.parameter is null) {
+                        result.modifier = first.name;
+                        result.modifiers.length = 0;
+                    }
                 }
                 result.name = head.name;
                 const hasArguments = next.text == "(";
                 if (hasArguments) result.arguments = arguments();
                 if (next.text != ";") result.wires = operands();
-                else if (hasArguments && !result.modifier.length && result.name != "gphase")
+                else if (hasArguments && !result.modifier.length && !result.modifiers.length && result.name != "gphase")
                     result.op = Op.call;
             }
         }

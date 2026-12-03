@@ -41,6 +41,9 @@ struct Angle {
 
     Angle negated() const { return exact ? Angle(-turnsOfPi) : Angle(-radians); }
     Angle half() const { return exact ? Angle(turnsOfPi / Rational(2)) : Angle(radians / 2); }
+    Angle add(Angle other) const {
+        return exact && other.exact ? Angle(turnsOfPi + other.turnsOfPi) : Angle(numeric() + other.numeric());
+    }
 
     double numeric() const {
         if (!exact) return radians;
@@ -191,6 +194,28 @@ struct Synthesis {
         emit("cx", a, b);
     }
 
+    void controlledRotation(string axis, Angle theta, Wire control, Wire target) {
+        if (axis == "rx") emit("h", target);
+        auto base = axis == "ry" ? "ry" : "rz";
+        rotate(base, theta.half(), target);
+        emit("cx", control, target);
+        rotate(base, theta.half().negated(), target);
+        emit("cx", control, target);
+        if (axis == "rx") emit("h", target);
+    }
+
+    void controlledU(Angle theta, Angle phi, Angle lambda, Wire control, Wire target) {
+        auto sum = phi.add(lambda);
+        p(sum.half(), control);
+        p(lambda.add(phi.negated()).half(), target);
+        emit("cx", control, target);
+        p(sum.half().negated(), target);
+        rotate("ry", theta.half().negated(), target);
+        emit("cx", control, target);
+        rotate("ry", theta.half(), target);
+        p(phi, target);
+    }
+
     void lower(string name, string modifier, Angle[] args, Wire[] qs) {
         if (modifier == "ctrl" || modifier == "negctrl") {
             if (name == "gphase") {
@@ -202,13 +227,58 @@ struct Synthesis {
             }
             if (modifier == "negctrl") x(qs[0]);
             switch (name) {
+                case "id": break;
                 case "x": emit("cx", qs[0], qs[1]); break;
                 case "y": lower("cy", "", [], qs); break;
                 case "z": lower("cz", "", [], qs); break;
+                case "h":
+                    auto quarter = Angle(Rational(1) / Rational(4));
+                    rotate("ry", quarter.negated(), qs[1]);
+                    lower("cz", "", [], qs);
+                    rotate("ry", quarter, qs[1]);
+                    break;
                 case "p", "u1": cp(args[0], qs[0], qs[1]); break;
                 case "s": cp(Angle(Rational(1) / Rational(2)), qs[0], qs[1]); break;
                 case "sdg": cp(Angle(Rational(-1) / Rational(2)), qs[0], qs[1]); break;
-                case "cx": ccx(qs[0], qs[1], qs[2]); break;
+                case "t": cp(Angle(Rational(1) / Rational(4)), qs[0], qs[1]); break;
+                case "tdg": cp(Angle(Rational(-1) / Rational(4)), qs[0], qs[1]); break;
+                case "sx", "sxdg":
+                    emit("h", qs[1]);
+                    cp(Angle(Rational(name == "sx" ? 1 : -1) / Rational(2)), qs[0], qs[1]);
+                    emit("h", qs[1]);
+                    break;
+                case "rx", "ry", "rz": controlledRotation(name, args[0], qs[0], qs[1]); break;
+                case "U", "u2", "u3":
+                    auto theta = name == "u2" ? Angle(Rational(1) / Rational(2)) : args[0];
+                    controlledU(theta, args[$-2], args[$-1], qs[0], qs[1]);
+                    break;
+                case "cx", "CX": ccx(qs[0], qs[1], qs[2]); break;
+                case "cy":
+                    emit("sdg", qs[2]);
+                    ccx(qs[0], qs[1], qs[2]);
+                    emit("s", qs[2]);
+                    break;
+                case "cz":
+                    emit("h", qs[2]);
+                    ccx(qs[0], qs[1], qs[2]);
+                    emit("h", qs[2]);
+                    break;
+                case "swap":
+                    emit("cx", qs[2], qs[1]);
+                    ccx(qs[0], qs[1], qs[2]);
+                    emit("cx", qs[2], qs[1]);
+                    break;
+                case "dcx":
+                    ccx(qs[0], qs[1], qs[2]);
+                    ccx(qs[0], qs[2], qs[1]);
+                    break;
+                case "rzz", "rxx":
+                    if (name == "rxx") { emit("h", qs[1]); emit("h", qs[2]); }
+                    emit("cx", qs[1], qs[2]);
+                    controlledRotation("rz", args[0], qs[0], qs[2]);
+                    emit("cx", qs[1], qs[2]);
+                    if (name == "rxx") { emit("h", qs[1]); emit("h", qs[2]); }
+                    break;
                 default: throw new SynthesisError(span, format!"controlled %s is not supported"(name));
             }
             if (modifier == "negctrl") x(qs[0]);

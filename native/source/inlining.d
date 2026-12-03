@@ -1,16 +1,24 @@
 module inlining;
 
 import syntax;
+import classical : integerLiteral, integerPower;
+import gates : Signature, signature;
 import std.algorithm : canFind;
 import std.array : appender, join;
+import std.bigint : BigInt;
 import std.format : format;
 
-Program expandDefinitions(Program program, size_t limit) {
-    if (program.qasm2) return parse(new Expander(program, limit).run());
-    foreach (stmt; program.statements) {
-        if (stmt.op == Op.subroutine || stmt.op == Op.gateDef)
-            return parse(new Expander(program, limit).run());
+private bool needsExpansion(Statement[] statements) {
+    foreach (stmt; statements) {
+        if (stmt.op == Op.subroutine || stmt.op == Op.gateDef || stmt.modifiers.length ||
+            needsExpansion(stmt.body) || needsExpansion(stmt.alternative)) return true;
+        foreach (arm; stmt.cases) if (needsExpansion(arm.body)) return true;
     }
+    return false;
+}
+
+Program expandDefinitions(Program program, size_t limit) {
+    if (program.qasm2 || needsExpansion(program.statements)) return parse(new Expander(program, limit).run());
     return program;
 }
 
@@ -31,6 +39,12 @@ private struct Name {
     Type type;
     bool register, boundElement;
     bool stable;
+    BigInt* constantInteger;
+}
+
+private struct Control {
+    string wire;
+    bool negative;
 }
 
 private struct Definition {
@@ -162,6 +176,8 @@ private class Expander {
                     if (stmt.wires.length) declaration ~= " = measure " ~ refText(stmt.wires[0], names);
                     line(declaration ~ ";");
                     names[stmt.name] = Name(binding, stmt.type, stmt.size !is null, false, stmt.constant);
+                    if (stmt.constant && (stmt.type == Type.int_ || stmt.type == Type.uint_))
+                        names[stmt.name].constantInteger = integerConstant(stmt.value, names);
                     break;
                 case Op.alias_:
                     if (stmt.name in locals || top && stmt.name in definitions)
@@ -187,19 +203,7 @@ private class Expander {
                 case Op.reset, Op.barrier:
                     line((stmt.op == Op.reset ? "reset " : "barrier ") ~ wires(stmt.wires, names).join(", ") ~ ";");
                     break;
-                case Op.gate:
-                    if (auto definition = stmt.name in definitions) {
-                        inlineGate(stmt, *definition, names);
-                        break;
-                    }
-                    string[] arguments;
-                    foreach (arg; stmt.arguments) arguments ~= expr(arg, names);
-                    auto params = arguments.length ? "(" ~ arguments.join(", ") ~ ")" : "";
-                    auto modifier = stmt.modifier.length ? stmt.modifier ~ " @ " : "";
-                    auto operands = stmt.wires.length ? " " ~ wires(stmt.wires, names).join(", ") : "";
-                    auto gateName = program.qasm2 && stmt.name == "cu1" ? "cp" : stmt.name;
-                    line(modifier ~ gateName ~ params ~ operands ~ ";");
-                    break;
+                case Op.gate: emitGate(stmt, names); break;
                 case Op.call:
                     auto definition = stmt.name in definitions;
                     if (definition is null || definition.node.op != Op.subroutine)
@@ -356,20 +360,177 @@ private class Expander {
         callStack ~= name;
     }
 
-    void inlineGate(Statement stmt, Definition definition, Name[string] names) {
+    BigInt* integerConstant(Expr value, Name[string] names) {
+        if (value is null) return null;
+        switch (value.kind) {
+            case ExprKind.integer: return new BigInt(integerLiteral(value.text, value.span));
+            case ExprKind.name: return names.get(value.text, Name.init).constantInteger;
+            case ExprKind.unary:
+                if (value.text != "-") return null;
+                auto operand = integerConstant(value.left, names);
+                return operand is null ? null : new BigInt(-*operand);
+            case ExprKind.binary:
+                auto lhs = integerConstant(value.left, names), rhs = integerConstant(value.right, names);
+                if (lhs is null || rhs is null) return null;
+                switch (value.text) {
+                    case "+": return new BigInt(*lhs + *rhs);
+                    case "-": return new BigInt(*lhs - *rhs);
+                    case "*": return new BigInt(*lhs * *rhs);
+                    case "/": return *rhs == 0 ? null : new BigInt(*lhs / *rhs);
+                    case "**": return *rhs < 0 ? null : new BigInt(integerPower(*lhs, *rhs));
+                    default: return null;
+                }
+            default: return null;
+        }
+    }
+
+    long integerModifier(GateModifier modifier, Name[string] names) {
+        if (modifier.parameter is null) return 1;
+        auto value = integerConstant(modifier.parameter, names);
+        if (value is null || *value < -1_000_000 || *value > 1_000_000)
+            throw new Diagnostic(modifier.span, modifier.name ~ " needs a bounded constant integer");
+        return value.toLong();
+    }
+
+    void emitGate(Statement stmt, Name[string] names, Control[] inherited = null, bool inverse = false) {
+        auto controls = inherited.dup;
+        size_t first;
+        long repetitions = 1;
+        auto modifiers = stmt.modifiers;
+        if (stmt.modifier.length) modifiers = [GateModifier(stmt.span, stmt.modifier)];
+        foreach (modifier; modifiers) {
+            switch (modifier.name) {
+                case "inv": inverse = !inverse; break;
+                case "pow":
+                    repetitions *= integerModifier(modifier, names);
+                    if (repetitions < -1_000_000 || repetitions > 1_000_000)
+                        throw new Diagnostic(modifier.span, "gate power exceeds one million repetitions");
+                    break;
+                case "ctrl", "negctrl":
+                    auto count = integerModifier(modifier, names);
+                    if (count <= 0 || cast(ulong)count > stmt.wires.length - first)
+                        throw new Diagnostic(modifier.span, "invalid number of control operands");
+                    foreach (operand; stmt.wires[first .. first + count])
+                        controls ~= Control(refText(operand, names), modifier.name == "negctrl");
+                    first += count;
+                    break;
+                default: assert(0);
+            }
+        }
+        if (repetitions < 0) {
+            inverse = !inverse;
+            repetitions = -repetitions;
+        }
+        auto operands = stmt.wires[first .. $];
+        string[] arguments;
+        foreach (arg; stmt.arguments) arguments ~= expr(arg, names);
+        auto definition = stmt.name in definitions;
+        auto gateName = program.qasm2 && stmt.name == "cu1" ? "cp" : stmt.name;
+        if (definition is null && (stmt.modifiers.length || controls.length > 1 || inverse)) {
+            Signature spec;
+            if (!signature(gateName, spec) || spec.wires != operands.length || spec.arguments != arguments.length)
+                throw new Diagnostic(stmt.span, "invalid modified gate signature for " ~ gateName);
+        }
+        foreach (_; 0 .. repetitions) {
+            if (stmt.modifiers.length && ++generated > limit)
+                throw new Diagnostic(stmt.span, "gate modifier expansion exceeds --max-inline-statements");
+            if (definition !is null) inlineGate(stmt, *definition, names, operands, controls, inverse);
+            else builtinGate(gateName, arguments, wires(operands, names), controls, inverse, stmt.span);
+        }
+    }
+
+    void writeGate(string name, string[] args, string[] operands, string modifier = "") {
+        auto prefix = modifier.length ? modifier ~ " @ " : "";
+        auto params = args.length ? "(" ~ args.join(", ") ~ ")" : "";
+        auto suffix = operands.length ? " " ~ operands.join(", ") : "";
+        line(prefix ~ name ~ params ~ suffix ~ ";");
+    }
+
+    void builtinGate(string name, string[] args, string[] operands, Control[] controls, bool inverse, Span span) {
+        if (inverse) {
+            string negate(string value) { return "-(" ~ value ~ ")"; }
+            switch (name) {
+                case "s": name = "sdg"; break;
+                case "sdg": name = "s"; break;
+                case "t": name = "tdg"; break;
+                case "tdg": name = "t"; break;
+                case "sx": name = "sxdg"; break;
+                case "sxdg": name = "sx"; break;
+                case "u2":
+                    args = ["-pi/2", negate(args[1]), negate(args[0])];
+                    name = "U";
+                    break;
+                case "U", "u3":
+                    args = [negate(args[0]), negate(args[2]), negate(args[1])];
+                    break;
+                case "p", "u1", "rx", "ry", "rz", "cp", "cu1", "rxx", "rzz", "gphase":
+                    args = [negate(args[0])]; break;
+                case "dcx": operands = [operands[1], operands[0]]; break;
+                case "iswap":
+                    builtinGate("z", [], operands[0 .. 1], controls, false, span);
+                    builtinGate("z", [], operands[1 .. 2], controls, false, span);
+                    break;
+                default: break; // The remaining supported built-ins are involutions.
+            }
+        }
+        if (!controls.length) {
+            writeGate(name, args, operands);
+        } else if (controls.length == 1) {
+            auto control = controls[0];
+            writeGate(name, args, [control.wire] ~ operands, control.negative ? "negctrl" : "ctrl");
+        } else {
+            if (controls.length != 2 || !["x", "z", "p", "u1", "gphase"].canFind(name))
+                throw new Diagnostic(span, "unsupported multi-controlled gate " ~ name);
+            auto both = [controls[0].wire, controls[1].wire];
+            foreach (control; controls) if (control.negative) writeGate("x", [], [control.wire]);
+            if (name == "gphase") {
+                writeGate("cp", args, both);
+            } else if (name == "x" || name == "z") {
+                if (name == "z") writeGate("h", [], operands);
+                writeGate("ccx", [], both ~ operands);
+                if (name == "z") writeGate("h", [], operands);
+            } else {
+                // A controlled phase on three bits is a phase on their
+                // pairwise parities, plus a phase on the third-order parity.
+                auto angle = "(" ~ args[0] ~ ")/4";
+                auto all = both ~ operands;
+                foreach (wire; all) writeGate("p", [angle], [wire]);
+                foreach (i; 0 .. all.length)
+                    foreach (j; i + 1 .. all.length) {
+                        writeGate("cx", [], [all[i], all[j]]);
+                        writeGate("p", ["-(" ~ angle ~ ")"], [all[j]]);
+                        writeGate("cx", [], [all[i], all[j]]);
+                    }
+                foreach (wire; both) writeGate("cx", [], [wire] ~ operands);
+                writeGate("p", [angle], operands);
+                foreach_reverse (wire; both) writeGate("cx", [], [wire] ~ operands);
+            }
+            foreach_reverse (control; controls) if (control.negative) writeGate("x", [], [control.wire]);
+        }
+    }
+
+    void inlineGate(Statement stmt, Definition definition, Name[string] names,
+                    Reference[] operands, Control[] controls, bool inverse) {
         auto gate = definition.node;
-        if (gate.op != Op.gateDef || stmt.modifier.length)
-            throw new Diagnostic(stmt.span, "modifiers on user-defined gates are unsupported");
-        if (gate.formals.length != stmt.arguments.length + stmt.wires.length)
+        if (gate.op != Op.gateDef)
+            throw new Diagnostic(stmt.span, "expected a unitary gate definition");
+        if (gate.formals.length != stmt.arguments.length + operands.length)
             throw new Diagnostic(stmt.span, "incorrect gate operand or parameter count");
+        foreach (operand; stmt.wires[0 .. $ - operands.length]) {
+            auto actual = names.get(operand.name, Name.init);
+            if (operand.index is null ? actual.register :
+                operand.index.kind == ExprKind.range || operand.index.kind == ExprKind.set)
+                throw new Diagnostic(operand.span, "controls on gate definitions need scalar operands");
+        }
         auto child = definition.globals.dup;
         foreach (i, formal; gate.formals) {
             if (i < stmt.arguments.length) {
                 if (formal.type == Type.qubit) throw new Diagnostic(stmt.span, "incorrect gate parameter count");
                 child[formal.name] = Name("(" ~ expr(stmt.arguments[i], names) ~ ")", formal.type);
+                child[formal.name].constantInteger = integerConstant(stmt.arguments[i], names);
             } else {
                 if (formal.type != Type.qubit) throw new Diagnostic(stmt.span, "incorrect gate operand count");
-                auto operand = stmt.wires[i - stmt.arguments.length];
+                auto operand = operands[i - stmt.arguments.length];
                 auto actual = names.get(operand.name, Name.init);
                 if (actual.type != Type.qubit || actual.register && operand.index is null)
                     throw new Diagnostic(operand.span, "user-defined gates currently require scalar operands");
@@ -378,7 +539,13 @@ private class Expander {
         }
         enter(stmt.span, stmt.name);
         scope(exit) callStack.length -= 1;
-        block(gate.body, child, ReturnFrame.init);
+        void emit(Statement item) {
+            spend(item.span);
+            if (item.op == Op.barrier) line("barrier " ~ wires(item.wires, child).join(", ") ~ ";");
+            else emitGate(item, child, controls, inverse);
+        }
+        if (inverse) foreach_reverse (item; gate.body) emit(item);
+        else foreach (item; gate.body) emit(item);
     }
 
     bool isStable(Expr expression, Name[string] names) {

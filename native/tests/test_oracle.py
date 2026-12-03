@@ -72,6 +72,28 @@ class OracleTests(unittest.TestCase):
                     np.testing.assert_allclose(Operator(parse(result.stdout)).data, Operator(reference).data,
                                                atol=1e-12, rtol=0)
 
+    def test_gate_modifiers_preserve_unitaries_of_definitions_and_global_phase(self):
+        circuits = [
+            'inv @ own(pi/2) q[0],q[1];',
+            'pow(2) @ own(pi/4) q[1],q[0];',
+            'negctrl @ inv @ own(pi/2) q[2],q[0],q[1];',
+            'negctrl @ ctrl @ x q[2],q[1],q[0];',
+            'ctrl(2) @ gphase(pi/2) q[1],q[2];',
+            'ctrl(2) @ p(pi) q[0],q[1],q[2];',
+            'ctrl @ U(pi/2, pi, -pi/2) q[0],q[2];',
+            'ctrl @ ry(pi/2) q[2],q[1];',
+            'ctrl @ swap q[0],q[1],q[2];',
+        ]
+        header = ('OPENQASM 3.0; include "stdgates.inc"; '
+                  'gate own(a) b,c { p(a) c; h b; gphase(a/2); } qubit[3] q; ')
+        for circuit in circuits:
+            with self.subTest(circuit=circuit):
+                source = header + circuit
+                out = subprocess.run([BINARY, '--clifford-t', '--dump'], input=source, text=True,
+                                     capture_output=True, check=True).stdout
+                np.testing.assert_allclose(Operator(parse(out)).data, Operator(parse(source)).data,
+                                           atol=1e-12, rtol=0)
+
     def test_strict_qasm2_round_trip_expands_native_definitions_and_keeps_guards(self):
         from qiskit import qasm2
         source = (Path(__file__).resolve().parents[2] / 'tests/circuits/mbu-subroutines.qasm').read_text()
