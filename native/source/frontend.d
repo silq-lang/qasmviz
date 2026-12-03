@@ -261,8 +261,8 @@ private class Binding {
     Number*[] inferred;
     double numeric;
     Wire[] wireView;
-    Reference[] runtimeWireParts;
-    size_t minimumWires;
+    Reference[] runtimeAliasParts;
+    size_t minimumAliasSize;
     size_t aliasEnd;
     string runtimeWireExtent;
     BitAddress[] bitView;
@@ -278,6 +278,11 @@ private struct BitAddress {
     size_t offset;
 
     size_t key() const { return register_.readySlot + offset; }
+}
+
+private struct AliasView {
+    size_t[] wires;
+    BitAddress[] bits;
 }
 
 private struct ReadoutLane {
@@ -336,7 +341,7 @@ private class Shot {
     Flow flow;
     Number*[Binding] values;
     ArrayValue[Binding] arrays;
-    size_t[][Binding] wireAliases;
+    AliasView[Binding] aliases;
     BigInt[Binding] knownBits;
     ulong[string] counts;
     ScalarOutcomes[Binding] integerOutcomes;
@@ -351,7 +356,7 @@ private class Shot {
         result.values = values.dup;
         foreach (data; arrays) data.needsCopy = true;
         result.arrays = arrays.dup;
-        result.wireAliases = wireAliases.dup;
+        result.aliases = aliases.dup;
         result.knownBits = knownBits.dup;
         result.clock = clock.copy();
         result.counts = counts.dup;
@@ -385,7 +390,7 @@ private class Frontend {
     Options options;
     Approximation approximation;
     bool stdgates, addedGates;
-    bool opaquePulses, canTerminate, mutableExternCalls, dynamicWireAliases;
+    bool opaquePulses, canTerminate, mutableExternCalls, dynamicAliases;
     bool inferGateValues;
     ValueDomains[] branchValues;
     string calibrationLanguage;
@@ -879,7 +884,10 @@ private class Frontend {
             case ExprKind.name:
                 auto binding = shot is null ? lookup(e.text) : reads.get(e, null);
                 if (binding !is null) {
-                    if (binding.bitView.length && (shot !is null || binding.value is null))
+                    if (binding.type == Type.bit && binding.runtimeAliasParts.length && !hasBitView(binding, shot))
+                        return null;
+                    if ((binding.bitView.length || binding.type == Type.bit && binding.runtimeAliasParts.length) &&
+                        (shot !is null || binding.value is null))
                         return readBits(binding, readoutOffsets(Reference.init, binding, shot), binding.array, shot);
                     auto value = bindingValue(binding, shot);
                     if (shot !is null && binding.type == Type.bit && binding.array && !binding.immutableValue &&
@@ -904,7 +912,9 @@ private class Frontend {
                 if (slice(e.right)) return readBitSlice(e, binding, shot);
                 auto at = known(e.right, shot);
                 if (at is null || at.inPi || at.timing || at.fractional || !at.value.isInteger()) return null;
-                auto width = binding.array ? binding.size : binding.valueWidth;
+                if (binding.type == Type.bit && binding.runtimeAliasParts.length && !hasBitView(binding, shot))
+                    return null;
+                auto width = binding.array ? bitExtent(binding, shot) : binding.valueWidth;
                 if (!width || width > 4096) return null;
                 auto value = at.value.numerator;
                 if (value < 0) value += width;
@@ -1842,7 +1852,7 @@ private class Frontend {
     }
 
     Wire boundWire(Binding binding, size_t offset) {
-        if (binding.runtimeWireParts.length) throw new AnalysisUnavailable();
+        if (binding.runtimeAliasParts.length) throw new AnalysisUnavailable();
         if (binding.wireView.length) return binding.wireView[offset];
         auto text = binding.array ? format!"%s[%s]"(binding.name, offset) : binding.name;
         return Wire(binding.first + offset, text);
@@ -1880,14 +1890,29 @@ private class Frontend {
     size_t[] readoutOffsets(Reference operand, Binding binding, Shot shot) {
         if (binding is null) return [];
         if (auto offsets = operand.span.begin in bitSelections) return *offsets;
-        if (slice(operand.index)) return selectionOffsets(operand.index, binding.size, shot);
-        if (operand.index !is null) return [offsetOf(operand, binding, shot)];
-        auto offsets = new size_t[binding.size];
+        auto width = bitExtent(binding, shot);
+        if (slice(operand.index)) return selectionOffsets(operand.index, width, shot);
+        if (operand.index !is null) return [arrayIndex(operand.index, width, shot)];
+        auto offsets = new size_t[width];
         foreach (i, ref offset; offsets) offset = i;
         return offsets;
     }
 
-    static BitAddress bitAddress(Binding binding, size_t offset) {
+    static bool hasBitView(Binding binding, Shot shot) {
+        return shot !is null && shot.aliases.get(binding, AliasView.init).bits.length != 0;
+    }
+
+    static size_t bitExtent(Binding binding, Shot shot) {
+        if (!binding.runtimeAliasParts.length) return binding.size;
+        if (!hasBitView(binding, shot)) throw new AnalysisUnavailable();
+        return shot.aliases[binding].bits.length;
+    }
+
+    static BitAddress bitAddress(Binding binding, size_t offset, Shot shot = null) {
+        if (binding.runtimeAliasParts.length) {
+            if (!hasBitView(binding, shot)) throw new AnalysisUnavailable();
+            return shot.aliases[binding].bits[offset];
+        }
         return binding.bitView.length ? binding.bitView[offset] : BitAddress(binding, offset);
     }
 
@@ -1896,7 +1921,7 @@ private class Frontend {
         BigInt value = BigInt(0);
         auto specialized = shot is null && view.bitView.length && view.value !is null;
         foreach (i, offset; offsets) {
-            auto address = bitAddress(view, offset);
+            auto address = bitAddress(view, offset, shot);
             auto source = address.register_;
             auto number = specialized ? view.value : shot is null || source.immutableValue ? source.value : shot.values.get(source, null);
             if (number is null) return null;
@@ -1909,10 +1934,10 @@ private class Frontend {
     }
 
     Number* readBitSlice(Expr expression, Binding binding, Shot shot) {
-        auto width = binding.type == Type.bit ? (binding.array ? binding.size : 0) :
-                     bitAddressable(binding.type) ? binding.valueWidth : 0;
-        if (!width || width > 4096) return null;
         try {
+            auto width = binding.type == Type.bit ? (binding.array ? bitExtent(binding, shot) : 0) :
+                         bitAddressable(binding.type) ? binding.valueWidth : 0;
+            if (!width || width > 4096) return null;
             auto offsets = selectionOffsets(expression.right, width, shot);
             if (binding.type == Type.bit) return readBits(binding, offsets, true, shot);
             auto storedValue = bindingValue(binding, shot);
@@ -1960,8 +1985,8 @@ private class Frontend {
         if (binding.type != type || binding.dimensions.length)
             throw new Diagnostic(operand.span, "operand has the wrong register type");
         checkExpr(operand.index);
-        if (binding.runtimeWireParts.length) {
-            if (operand.index is null) return Bound(binding.minimumWires, binding.size);
+        if (binding.runtimeAliasParts.length) {
+            if (operand.index is null) return Bound(binding.minimumAliasSize, binding.size);
             if (!binding.array) throw new Diagnostic(operand.span, "scalar operand cannot be indexed");
             if (operand.index.kind == ExprKind.set) {
                 auto count = operand.index.arguments.length;
@@ -2029,7 +2054,7 @@ private class Frontend {
             auto size = operandWidth(operand, binding.type);
             auto underlying = requireBinding(operand);
             binding.array |= operand.index is null ? underlying.array : slice(operand.index);
-            runtime |= underlying.runtimeWireParts.length != 0 ||
+            runtime |= underlying.runtimeAliasParts.length != 0 ||
                 operand.index !is null && (slice(operand.index) ?
                     operand.span.begin !in selections && operand.span.begin !in bitSelections : known(operand.index) is null);
             lower += size.lower;
@@ -2038,13 +2063,14 @@ private class Frontend {
             sizes ~= size;
         }
         if (runtime) {
-            if (binding.type != Type.qubit) throw new Diagnostic(stmt.span, "alias requires a static selection");
-            binding.runtimeWireParts = stmt.wires;
-            binding.minimumWires = cast(size_t)lower;
+            binding.runtimeAliasParts = stmt.wires;
+            binding.minimumAliasSize = cast(size_t)lower;
             binding.size = cast(size_t)upper;
             binding.aliasEnd = stmt.span.end;
             destinations[stmt] = binding;
-            dynamicWireAliases = result.dynamic = true;
+            dynamicAliases = result.dynamic = true;
+            if (binding.type == Type.bit)
+                foreach (operand; stmt.wires) binding.immutableValue &= operands[operand.span.begin].immutableValue;
         }
         bool[size_t] already;
         if (!runtime) foreach (part, operand; stmt.wires) {
@@ -2959,7 +2985,8 @@ private class Frontend {
     private enum valueProofLimit = 8;
 
     static bool trackValue(Binding binding) {
-        if (binding.immutableValue || binding.dimensions.length || binding.bitView.length) return false;
+        if (binding.immutableValue || binding.dimensions.length || binding.bitView.length || binding.runtimeAliasParts.length)
+            return false;
         return integerType(binding.type) || binding.type == Type.bit || binding.type == Type.bool_ ||
             binding.type == Type.float_ || binding.type == Type.angle;
     }
@@ -3497,12 +3524,14 @@ private class Frontend {
                 else domain.add(data.elements[offset], timed && !source.immutableValue ? keys ~ (source.readySlot + offset) : keys);
             }
         } else if (source !is null && source.type == Type.bit && (source.array || source.bitView.length)) {
-            IndexSpan range = IndexSpan(0, 1, source.size);
+            IndexSpan range;
             size_t[] offsets;
             try {
-                if (input.right !is null && input.right.kind == ExprKind.range) range = arrayRange(input.right, source.size, shot);
+                auto width = bitExtent(source, shot);
+                range = IndexSpan(0, 1, width);
+                if (input.right !is null && input.right.kind == ExprKind.range) range = arrayRange(input.right, width, shot);
                 else if (input.right !is null && input.right.kind == ExprKind.set)
-                    offsets = selectionOffsets(input.right, source.size, shot);
+                    offsets = selectionOffsets(input.right, width, shot);
                 else if (input.right !is null) throw new Diagnostic(input.span, "for needs a bit register or slice");
             } catch (AnalysisUnavailable) { return Domain.init; }
             domain.length = offsets.length ? offsets.length : range.length;
@@ -3513,7 +3542,7 @@ private class Frontend {
             auto keys = timed ? guardBits(input.right, shot) : null;
             foreach (i; 0 .. cast(size_t)domain.length) {
                 auto offset = offsets.length ? offsets[i] : range.at(i);
-                auto address = bitAddress(source, offset);
+                auto address = bitAddress(source, offset, shot);
                 domain.add(readBits(source, [offset], false, shot),
                            timed && !address.register_.immutableValue ? keys ~ address.key : keys);
             }
@@ -4292,7 +4321,7 @@ private class Frontend {
         bool dynamicAddresses;
         foreach (operand; stmt.wires) {
             auto width = operandWidth(operand, Type.qubit);
-            dynamicAddresses |= requireBinding(operand).runtimeWireParts.length != 0;
+            dynamicAddresses |= requireBinding(operand).runtimeAliasParts.length != 0;
             if (width.lower == width.upper && width.lower > 1) {
                 if (fixedWidth != 1 && fixedWidth != width.lower)
                     throw new Diagnostic(stmt.span, "gate broadcast widths do not match");
@@ -4369,7 +4398,7 @@ private class Frontend {
 
     bool runtimeAliasVector(Reference operand) {
         auto binding = requireBinding(operand);
-        return binding.runtimeWireParts.length &&
+        return binding.runtimeAliasParts.length &&
             (operand.index is null ? binding.array : operand.index.kind == ExprKind.range);
     }
 
@@ -4429,7 +4458,7 @@ private class Frontend {
         Address[] previous;
         foreach (operand; operands_) {
             auto root = requireBinding(operand);
-            if (root.runtimeWireParts.length) return false;
+            if (root.runtimeAliasParts.length) return false;
             auto width = BigInt(root.size);
             Address address = Address(root, BigInt(0), BigInt(0));
             if (auto index = operand.index) {
@@ -5117,6 +5146,8 @@ private class Frontend {
     }
 
     static GateDomain gateDomain(Binding binding, Span span) {
+        if (binding.runtimeAliasParts.length)
+            throw new SynthesisError(span, "a runtime bit alias needs specialization of its expressions");
         auto selector = binding.name;
         if (binding.type == Type.bit && binding.array) selector = "uint(" ~ selector ~ ")";
         if (binding.type == Type.angle && binding.valueWidth) selector = format!"uint(bit[%s](%s))"(binding.valueWidth, selector);
@@ -5451,12 +5482,12 @@ private class Frontend {
     }
 
     string wireExtent(Binding binding) {
-        if (!binding.runtimeWireParts.length || binding.minimumWires == binding.size)
+        if (!binding.runtimeAliasParts.length || binding.minimumAliasSize == binding.size)
             return format!"%s"(binding.size);
         if (binding.runtimeWireExtent.length) return binding.runtimeWireExtent;
         auto setup = appender!string;
         string[] lengths;
-        foreach (part; binding.runtimeWireParts) {
+        foreach (part; binding.runtimeAliasParts) {
             if (part.index is null) lengths ~= wireExtent(operands[part.span.begin]);
             else if (!slice(part.index)) lengths ~= "1";
             else if (part.index.kind == ExprKind.set) lengths ~= format!"%s"(part.index.arguments.length);
@@ -5551,7 +5582,7 @@ private class Frontend {
         foreach (operand; stmt.wires) {
             auto offset = operand.span.begin;
             auto binding = requireBinding(operand);
-            const runtimeView = binding.runtimeWireParts.length != 0;
+            const runtimeView = binding.runtimeAliasParts.length != 0;
             if (runtimeView && (!symbolic || (operand.index is null ? binding.array : operand.index.kind == ExprKind.range)))
                 throw new SynthesisError(operand.span, "gate on a runtime qubit alias needs scalar operands or a fixed index set");
             size_t width = operand.index is null ? binding.size : 1;
@@ -5681,13 +5712,12 @@ private class Frontend {
             if (shot !is null && shot.exact is null && binding.iterator && binding.domain.known &&
                 binding.domain.complete && shot.values.get(binding, null) !is null)
                 return result; // A statically enumerated iterator has no readout dependency.
-            if (binding.bitView.length) {
-                size_t[] offsets;
-                if (expression.kind == ExprKind.name) offsets = readoutOffsets(Reference.init, binding, shot);
-                else if (slice(expression.right)) offsets = selectionOffsets(expression.right, binding.size, shot);
-                else offsets = [offsetOf(Reference(expression.span, expression.text, expression.right), binding, shot)];
+            if (binding.bitView.length || binding.type == Type.bit && binding.runtimeAliasParts.length) {
+                auto operand = expression.kind == ExprKind.name ? Reference.init :
+                    Reference(expression.span, expression.text, expression.right);
+                auto offsets = readoutOffsets(operand, binding, shot);
                 foreach (offset; offsets) {
-                    auto address = bitAddress(binding, offset);
+                    auto address = bitAddress(binding, offset, shot);
                     if (!address.register_.immutableValue) result ~= address.key;
                 }
                 return result;
@@ -5740,7 +5770,7 @@ private class Frontend {
                 try {
                     foreach (wire; runtimeWires(operand, statics)) set[wire] = true;
                 } catch (AnalysisUnavailable) {
-                    if (binding.runtimeWireParts.length) {
+                    if (binding.runtimeAliasParts.length) {
                         if (budgeted) spendSchedule(result.width);
                         foreach (wire; 0 .. result.width) set[wire] = true;
                     } else if (binding.wireView.length) {
@@ -6343,7 +6373,7 @@ private class Frontend {
             const retried = paths.canFind!(path => path.retryCosts.length != 0);
             if (retried && result.width > 1 && footprint == size_t.max) footprint = quantumFootprint();
             const serial = result.width == 1 || retried && footprint == 1;
-            const depthUnavailable = !serial && (retried || dynamicWireAliases);
+            const depthUnavailable = !serial && (retried || dynamicAliases);
             Rational sumWeight = Rational(0), sumRoot = Rational(0);
             Quadratic[string] sums;
             foreach (shot; paths) {
@@ -6427,22 +6457,7 @@ private class Frontend {
                 if (stmt.quantumCall !is null || stmt in calibratedMeasurements) throw new AnalysisUnavailable();
                 final switch (stmt.op) {
                     case Op.include, Op.nop, Op.extern_, Op.grammar, Op.defcal, Op.pragma_, Op.gateDef: break;
-                    case Op.alias_:
-                        if (auto alias_ = destinations.get(stmt, null)) {
-                            size_t[] selected;
-                            bool[size_t] used;
-                            foreach (operand; alias_.runtimeWireParts) {
-                                auto wires = runtimeWires(operand, shot);
-                                executionBudget.spend(wires.length);
-                                foreach (wire; wires) {
-                                    if (wire in used) throw new Diagnostic(operand.span, "overlapping quantum alias parts");
-                                    used[wire] = true;
-                                    selected ~= wire;
-                                }
-                            }
-                            shot.wireAliases[alias_] = selected;
-                        }
-                        break;
+                    case Op.alias_: captureRuntimeAlias(stmt, shot); break;
                     case Op.barrier:
                         if (shot.exact !is null) shot.clock.apply(Layer(affected(stmt)));
                         break;
@@ -6566,6 +6581,7 @@ private class Frontend {
         attempt.exact = shot.exact.independent();
         attempt.values = shot.values.dup;
         attempt.arrays = shot.arrays.dup;
+        attempt.aliases = shot.aliases.dup;
         attempt.knownBits = shot.knownBits.dup;
         Shot successTrial;
         foreach (trial; execute(stmt.body, [attempt])) {
@@ -6679,7 +6695,7 @@ private class Frontend {
             return;
         }
         auto value = known(stmt.value, shot);
-        if (target.bitView.length) {
+        if (target.bitView.length || target.type == Type.bit && target.runtimeAliasParts.length) {
             storeBitView(stmt, target, value, shot);
             return;
         }
@@ -6743,8 +6759,7 @@ private class Frontend {
     }
 
     void storeBitView(Statement stmt, Binding target, Number* value, Shot shot) {
-        auto offsets = slice(stmt.target.index) ? selectionOffsets(stmt.target.index, target.size, shot) :
-                                                 readoutOffsets(stmt.target, target, shot);
+        auto offsets = readoutOffsets(stmt.target, target, shot);
         if (stmt.name != "=") {
             auto previous = readBits(target, offsets, target.array, shot);
             value = previous is null || value is null ? null :
@@ -6755,11 +6770,11 @@ private class Frontend {
             value.value.numerator >= (BigInt(1) << offsets.length) ||
             value.bits && value.integerWidth != offsets.length) throw new AnalysisUnavailable();
         foreach (offset; offsets)
-            if (bitAddress(target, offset).register_.immutableValue)
+            if (bitAddress(target, offset, shot).register_.immutableValue)
                 throw new Diagnostic(stmt.target.span, "cannot write a constant bit through an alias");
         if (shot.exact !is null) {
             size_t[] keys;
-            foreach (offset; offsets) keys ~= bitAddress(target, offset).key;
+            foreach (offset; offsets) keys ~= bitAddress(target, offset, shot).key;
             shot.clock.copyBits(guardBits(stmt.value, shot) ~ guardBits(stmt.target.index, shot), keys);
         }
         foreach (i, offset; offsets) writeBit(target, offset, ((value.value.numerator >> i) & 1) != 0, shot);
@@ -6914,7 +6929,7 @@ private class Frontend {
     }
 
     void writeBit(Binding target, size_t offset, bool value, Shot shot) {
-        auto address = bitAddress(target, offset);
+        auto address = bitAddress(target, offset, shot);
         target = address.register_;
         offset = address.offset;
         if (target.immutableValue) throw new Exception("cannot write a constant bit through an alias");
@@ -6933,12 +6948,41 @@ private class Frontend {
         else if (!slice(operand.index)) spendSchedule(operand.index is null ? binding.size : 1);
     }
 
+    void captureRuntimeAlias(Statement stmt, Shot shot) {
+        auto binding = destinations.get(stmt, null);
+        if (binding is null) return;
+        AliasView view;
+        bool[size_t] used;
+        foreach (operand; binding.runtimeAliasParts) {
+            if (binding.type == Type.qubit) {
+                auto wires = runtimeWires(operand, shot);
+                executionBudget.spend(wires.length);
+                foreach (wire; wires) {
+                    if (wire in used) throw new Diagnostic(operand.span, "overlapping quantum alias parts");
+                    used[wire] = true;
+                    view.wires ~= wire;
+                }
+            } else {
+                auto source = operands[operand.span.begin];
+                auto offsets = readoutOffsets(operand, source, shot);
+                executionBudget.spend(offsets.length);
+                foreach (offset; offsets) {
+                    auto bit = bitAddress(source, offset, shot);
+                    if (bit.key in used) throw new Diagnostic(operand.span, "overlapping classical bit alias parts");
+                    used[bit.key] = true;
+                    view.bits ~= bit;
+                }
+            }
+        }
+        shot.aliases[binding] = view;
+    }
+
     size_t[] runtimeWires(Reference operand, Shot shot, bool budgeted = false) {
         auto address = operands.get(operand.span.begin, null);
         if (address is null) throw new AnalysisUnavailable();
-        if (address.runtimeWireParts.length) {
+        if (address.runtimeAliasParts.length) {
             if (shot is null) throw new AnalysisUnavailable();
-            auto captured = shot.wireAliases.get(address, []);
+            auto captured = shot.aliases.get(address, AliasView.init).wires;
             if (!captured.length) throw new AnalysisUnavailable();
             if (operand.index is null) {
                 if (budgeted) spendSchedule(captured.length);
@@ -7537,7 +7581,7 @@ private class Frontend {
                 } else {
                     ++shot.counts["measurements"];
                     auto keys = target is null || target.type != Type.bit || lanes[i].cell != size_t.max ?
-                        [] : [bitAddress(target, lanes[i].bit).key];
+                        [] : [bitAddress(target, lanes[i].bit, shot).key];
                     shot.clock.measure(wire, keys);
                 }
                 auto measured = shot.exact.measure(wire);
@@ -7620,8 +7664,6 @@ private class Frontend {
                 foreach (bit; offsets) lanes ~= ReadoutLane(bit, cell);
             }
         } else if (target.type == Type.bit) {
-            if (stmt.target.index is null && target.size != width)
-                throw new Diagnostic(stmt.span, "measurement needs a writable bit target of the same width");
             foreach (bit; readoutOffsets(stmt.target, target, shot)) lanes ~= ReadoutLane(bit);
         } else {
             if (target.valueWidth > 4096) throw new AnalysisUnavailable();

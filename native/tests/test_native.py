@@ -364,6 +364,31 @@ cx picked, target[last+1:-1:0];
                 self.assertEqual(a['basis'], b['basis'])
                 self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']))
 
+    def test_variable_length_classical_aliases_capture_reads_writes_and_measurements(self):
+        source = HEADER + """input int[64] last; output bit[4] prefix; output bit[2] suffix; qubit[2] q;
+int[64] stop = last;
+let selected = prefix[0:stop] ++ suffix;
+stop = 0;
+selected[-3] = true;
+x q[0]; measure q -> selected[-2:];
+h q[0]; p(int(selected[-3])*pi/4) q[0];
+"""
+        lowered = cli(source, '--clifford-t', '--max-loop-variants=1', '--dump').stdout
+        self.assertIn('let selected = prefix[0:stop] ++ suffix;', lowered)
+        self.assertIn('if (__qasmviz_rotation_', lowered)
+        for last, bits in ((0, '0001'), (3, '1000')):
+            run = ('--input=last=' + str(last), '--run', '--json')
+            raw = json.loads(cli(source, *run).stdout)
+            actual = json.loads(cli(lowered, *run).stdout)
+            self.assertEqual(raw['outputs'], {'prefix': bits, 'suffix': '01'})
+            self.assertEqual(actual['outputs'], raw['outputs'])
+            for a, b in zip(raw['statevector'], actual['statevector'], strict=True):
+                self.assertEqual(a['basis'], b['basis'])
+                self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']))
+        immutable = source.replace('output bit[4] prefix;', 'const bit[4] prefix = "0000";')
+        self.assertIn('cannot write a constant bit through an alias',
+                      cli(immutable, '--input=last=1', '--run', check=False).stderr)
+
     def test_continuous_controlled_euler_broadcast_preserves_lane_order(self):
         if 'Approximate synthesis: available' not in cli('', '--help').stdout:
             self.skipTest('GridSynth submodule build is disabled')
