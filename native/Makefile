@@ -14,7 +14,7 @@ GRID_LIBRARY = build/cargo/release/libqasmviz_gridsynth.a
 GRID_FLAGS = -d-version=GridSynth $(GRID_LIBRARY) -L-ldl -L-lpthread -L-lm
 endif
 ifeq ($(FEZ),1)
-FEZ_DATA = $(FEZ_DATA_DIR)/conf_fez.json
+FEZ_DATA = $(FEZ_DATA_DIR)/conf_fez.json $(FEZ_DATA_DIR)/props_fez.json
 FEZ_FLAGS = -d-version=FakeFez -J$(FEZ_DATA_DIR)
 endif
 

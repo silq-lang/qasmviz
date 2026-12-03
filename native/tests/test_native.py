@@ -108,6 +108,22 @@ unknown = durationof({ box { delay[4ns] q[0]; h q[0]; } });
         self.assertIsNone(result['outputs']['unknown'])
         self.assertEqual(result['statevector'][0]['basis'], '000')
 
+    def test_fez_durationof_reads_calibrated_gate_reset_and_measurement_lengths(self):
+        if 'FakeFez routing: available' not in cli('', '--help').stdout:
+            self.skipTest('FakeFez submodule build is disabled')
+        source = HEADER + """qubit q;
+const duration native_time = durationof({ x q; sx q; rz(pi/2) q; reset q; measure q; });
+output duration elapsed; output duration physical_x;
+elapsed = native_time;
+physical_x = durationof({ x $0; });
+"""
+        result = json.loads(cli(source, '--fez', '--run', '--cost', '--json').stdout)
+        self.assertEqual(result['run']['outputs']['elapsed'],
+                         {'unit': 'ns', 'value': {'numerator': 3192, 'denominator': 1}})
+        self.assertEqual(result['run']['outputs']['physical_x'],
+                         {'unit': 'ns', 'value': {'numerator': 24, 'denominator': 1}})
+        self.assertEqual(result['gate-count'], {'lower': 0, 'upper': 0})
+
     def test_width_budget_enables_exact_multi_control_with_clean_ancillas(self):
         source = HEADER + """qubit[5] q; bit b;
 x q[0]; x q[1]; x q[2]; b = measure q[0];

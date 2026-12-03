@@ -597,6 +597,7 @@ private class Frontend {
         destinations = null;
         operands = null;
         reads = null;
+        fixedDurations = null;
         result = Result.init;
         readySlots = 0;
         bitRegisters.length = 0;
@@ -1787,13 +1788,13 @@ private class Frontend {
         TimingUnit unit;
         bool global_ = false;
         Rational[size_t] clocks;
+        enum physicalTag = cast(size_t)1 << (size_t.sizeof * 8 - 1);
 
         void addWires(Reference operand, ref bool[size_t] set) {
             if (operand.name.isPhysical) {
                 auto raw = integerLiteral(operand.name[1 .. $], operand.span);
                 if (raw >= int.max) throw new Diagnostic(operand.span, "physical qubit address is out of range");
-                auto tag = cast(size_t)1 << (size_t.sizeof * 8 - 1);
-                set[tag | cast(size_t)raw.toLong()] = true;
+                set[physicalTag | cast(size_t)raw.toLong()] = true;
                 return;
             }
             auto binding = requireBinding(operand);
@@ -1815,6 +1816,24 @@ private class Frontend {
             }
         }
 
+        Number* calibratedDuration(Statement stmt) {
+            auto layout = options.hardware.layout;
+            if (layout is null || stmt.modifier.length || stmt.modifiers.length ||
+                stmt.op == Op.measure && (anyMeasureCalibration !is null || physicalMeasureCalibrations.length))
+                return null;
+            auto name = stmt.op == Op.measure ? "measure" : stmt.op == Op.reset ? "reset" : canonicalName(stmt.name);
+            if (name in calibrated) return null;
+            size_t[] operands;
+            foreach (operand; stmt.wires) {
+                bool[size_t] selected;
+                addWires(operand, selected);
+                if (selected.length != 1) return null;
+                foreach (wire, _; selected) operands ~= wire & ~physicalTag;
+            }
+            auto nanos = layout.durationNs(name, operands);
+            return nanos < 0 ? null : duration(Rational(nanos), TimingUnit.ns);
+        }
+
         void footprint(Statement stmt, ref bool[size_t] set, ref bool global) {
             budget.spend(1);
             if ([Op.alias_, Op.declare, Op.expression_, Op.for_, Op.while_, Op.if_, Op.switch_, Op.cal].canFind(stmt.op))
@@ -1834,7 +1853,7 @@ private class Frontend {
                     continue;
                 }
                 if (stmt.op == Op.nop || stmt.op == Op.pragma_) continue;
-                if (stmt.op != Op.barrier && ![Op.delay, Op.gate, Op.box].canFind(stmt.op))
+                if (stmt.op != Op.barrier && ![Op.delay, Op.gate, Op.box, Op.measure, Op.reset].canFind(stmt.op))
                     throw new AnalysisUnavailable();
                 auto amount = Rational(0);
                 TimingUnit localUnit;
@@ -1849,7 +1868,7 @@ private class Frontend {
                 } else {
                     if (stmt.op != Op.barrier) {
                         checkTiming(stmt.size);
-                        auto knownTime = known(stmt.size);
+                        auto knownTime = stmt.size is null ? calibratedDuration(stmt) : known(stmt.size);
                         if (knownTime is null) throw new AnalysisUnavailable();
                         amount = knownTime.value;
                         localUnit = knownTime.timing;

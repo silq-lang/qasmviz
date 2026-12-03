@@ -7,6 +7,7 @@ import std.format : format;
 version (FakeFez) {
     enum hasFakeFez = true;
     private enum configuration = import("conf_fez.json");
+    private enum properties = import("props_fez.json");
 } else {
     enum hasFakeFez = false;
 }
@@ -19,6 +20,8 @@ final class FezLayout {
     private size_t[][][size_t] paths;
     private Wire[] wires;
     private bool[ulong] couplings;
+    private long[ulong][string] durations;
+    private bool timingsLoaded;
 
     static ulong edge(size_t a, size_t b) { return (cast(ulong) a << 32) | b; }
 
@@ -49,6 +52,32 @@ final class FezLayout {
     void nameWire(size_t physical, string name) { wires[physical].text = name; }
     Wire wire(size_t physical) const { return wires[physical]; }
     bool adjacent(size_t a, size_t b) const { return (edge(a, b) in couplings) !is null; }
+
+    long durationNs(string instruction, size_t[] operands) {
+        if (!operands.length || operands.length > 2) return -1;
+        version (FakeFez) {
+            if (!timingsLoaded) {
+                auto backend = parseJSON(properties);
+                foreach (gate; backend["gates"].array) {
+                    auto qubits = gate["qubits"].array;
+                    if (!qubits.length || qubits.length > 2) continue;
+                    auto first = cast(size_t)qubits[0].integer;
+                    auto second = qubits.length == 2 ? cast(size_t)qubits[1].integer : uint.max;
+                    foreach (parameter; gate["parameters"].array)
+                        if (parameter["name"].str == "gate_length" && parameter["unit"].str == "ns")
+                            durations[gate["gate"].str][edge(first, second)] = parameter["value"].integer;
+                }
+                foreach (i, qubit; backend["qubits"].array)
+                    foreach (parameter; qubit.array)
+                        if (parameter["name"].str == "readout_length" && parameter["unit"].str == "ns")
+                            durations["measure"][edge(i, uint.max)] = parameter["value"].integer;
+                timingsLoaded = true;
+            }
+        }
+        auto lengths = durations.get(instruction, null);
+        auto second = operands.length == 2 ? operands[1] : uint.max;
+        return lengths.get(edge(operands[0], second), -1L);
+    }
 
     size_t[] path(size_t from, size_t to) {
         if (auto cached = from in paths) return (*cached)[to];
