@@ -1526,7 +1526,7 @@ private class Frontend {
     static bool trackValue(Binding binding) {
         if (binding.immutableValue || binding.dimensions.length || binding.bitView.length) return false;
         return integerType(binding.type) || binding.type == Type.bit || binding.type == Type.bool_ ||
-            binding.type == Type.angle && binding.valueWidth != 0;
+            binding.type == Type.float_ || binding.type == Type.angle;
     }
 
     void setInferred(Binding binding, Number*[] values) {
@@ -1543,16 +1543,41 @@ private class Frontend {
     }
 
     static BigInt gateValue(Binding binding, Number* value) {
+        if (floatingGateValue(binding)) {
+            // Flip the sign ordering of an IEEE representation to compare finite values.
+            union DoubleBits {
+                double number;
+                ulong bits;
+            }
+            DoubleBits key;
+            key.number = asDouble(value);
+            if (key.number == 0) key.bits = 0;
+            enum sign = 1UL << 63;
+            return BigInt(key.bits & sign ? ~key.bits : key.bits | sign);
+        }
         return binding.type == Type.angle ? angleBits(value) : value.value.numerator;
     }
 
-    static Number*[] joinValues(Binding binding, Number*[] left, Number*[] right) {
+    static bool floatingGateValue(Binding binding) {
+        return binding.type == Type.float_ || binding.type == Type.angle && !binding.valueWidth;
+    }
+
+    static bool sameClassicalValue(Number* a, Number* b) {
+        return a.inPi == b.inPi && a.value == b.value;
+    }
+
+    static string gateLiteral(Binding binding, Number* number, BigInt ordered) {
+        if (!floatingGateValue(binding)) return format!"%s"(ordered);
+        if (number.inPi) return number.value.piText();
+        return format!"%.17g"(asDouble(number));
+    }
+
+    static Number*[] joinValues(Number*[] left, Number*[] right) {
         if (!left.length || !right.length) return null;
         if (left is right) return left;
         auto joined = left;
         foreach (value; right) {
-            auto key = gateValue(binding, value);
-            if (joined.canFind!(item => gateValue(binding, item) == key)) continue;
+            if (joined.canFind!(item => sameClassicalValue(item, value))) continue;
             if (joined.length == valueProofLimit) return null;
             joined ~= value;
         }
@@ -1560,9 +1585,9 @@ private class Frontend {
     }
 
     static ValueDomains joinDomains(ValueDomains left, ValueDomains right) {
-        foreach (binding, ref values; left) values = joinValues(binding, values, right.get(binding, binding.inferred));
+        foreach (binding, ref values; left) values = joinValues(values, right.get(binding, binding.inferred));
         foreach (binding, values; right)
-            if (binding !in left) left[binding] = joinValues(binding, binding.inferred, values);
+            if (binding !in left) left[binding] = joinValues(binding.inferred, values);
         return left;
     }
 
@@ -1627,8 +1652,7 @@ private class Frontend {
                     if (compound) number = binary(stmt.span, stmt.name[0 .. $-1], target.value, number);
                     auto stored = iteratorValue(target, number, stmt.span);
                     if (stored is null) throw new AnalysisUnavailable();
-                    auto key = gateValue(target, stored);
-                    if (!values.canFind!(value => gateValue(target, value) == key)) values ~= stored;
+                    if (!values.canFind!(value => sameClassicalValue(value, stored))) values ~= stored;
                     return;
                 }
                 auto domain = domains[level];
@@ -2596,26 +2620,30 @@ private class Frontend {
                 return format!"if (%s) {\n%s} else {\n%s}\n"(binding.name, on, off);
             }
 
-            struct Variant { BigInt value; string source; }
+            struct Variant { BigInt order; string cutoff; string source; }
             Variant[] cases;
-            bool[BigInt] seen;
+            Number*[BigInt] seen;
             foreach (i; 0 .. domain.length) {
                 auto number = gateNumber(domain, i, stmt.span);
                 auto value = gateValue(binding, number);
-                if (value in seen) continue;
-                seen[value] = true;
+                if (auto prior = value in seen) {
+                    if (!sameClassicalValue(*prior, number))
+                        throw new SynthesisError(stmt.span, "gate specialization cannot distinguish two rounded values");
+                    continue;
+                }
+                seen[value] = number;
                 binding.value = number;
                 Bound[string] current;
                 auto text = compile(level + 1, current);
                 combined = cases.length == 0 ? current : join(combined, current);
-                cases ~= Variant(value, text);
+                cases ~= Variant(value, gateLiteral(binding, number, value), text);
             }
-            cases.sort!((a, b) => a.value < b.value);
+            cases.sort!((a, b) => a.order < b.order);
             string dispatch(Variant[] choices) {
                 if (choices.length == 1) return choices[0].source;
                 auto middle = choices.length / 2;
                 return format!"if (%s <= %s) {\n%s} else {\n%s}\n"(
-                    domain.selector, choices[middle - 1].value,
+                    domain.selector, choices[middle - 1].cutoff,
                     dispatch(choices[0 .. middle]), dispatch(choices[middle .. $]));
             }
             return dispatch(cases);
@@ -2625,15 +2653,16 @@ private class Frontend {
     }
 
     static GateDomain gateDomain(Binding binding, Span span) {
-        if (binding.iterator && integerType(binding.type) && binding.domain.known && binding.domain.complete)
-            return GateDomain(binding, binding.domain.length, binding.name, true);
         auto selector = binding.name;
         if (binding.type == Type.bit && binding.array) selector = "uint(" ~ selector ~ ")";
-        if (binding.type == Type.angle) selector = format!"uint(bit[%s](%s))"(binding.valueWidth, selector);
+        if (binding.type == Type.angle && binding.valueWidth) selector = format!"uint(bit[%s](%s))"(binding.valueWidth, selector);
+        if (binding.iterator && (integerType(binding.type) || binding.type == Type.float_ || binding.type == Type.angle) &&
+            binding.domain.known && binding.domain.complete)
+            return GateDomain(binding, binding.domain.length, selector, true);
+        if (!binding.array && (binding.type == Type.bit || binding.type == Type.bool_) && binding.inferred.length != 1)
+            return GateDomain(binding, 2, binding.name, false, true);
         if (binding.inferred.length)
             return GateDomain(binding, binding.inferred.length, selector, false, false, binding.inferred);
-        if (!binding.array && (binding.type == Type.bit || binding.type == Type.bool_))
-            return GateDomain(binding, 2, binding.name, false, true);
         auto width = binding.type == Type.bit ? binding.size : binding.valueWidth;
         if (binding.dimensions.length || !width || width > 20 ||
             ![Type.int_, Type.uint_, Type.bit, Type.angle].canFind(binding.type))

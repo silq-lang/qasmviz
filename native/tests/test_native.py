@@ -830,6 +830,22 @@ pair(view[0:2], view[3:5]);
                 invalid = source.replace('pair(view[0:2], view[3:5]);', bad)
                 self.assertIn('overlapping subroutine arguments', cli(invalid, '--dump', check=False).stderr)
 
+    def test_transpilation_specializes_floating_point_feedback_and_iterators(self):
+        source = HEADER + """qubit[2] q; x q[1]; h q[0]; bit m = measure q[0];
+float[64] phi = (3*int(m)-1)*pi/4;
+p(phi) q[1];"""
+        report = json.loads(cli(source, '--clifford-t', '--cost', '--run', '--dump', '--json').stdout)
+        self.assertIn('phi <=', report['qasm3'])
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
+        state = report['run']['statevector'][0]
+        self.assertAlmostEqual(state['im'], 1 if report['run']['clbits'] == '1' else -2 ** -0.5)
+
+        angles = HEADER + """const array[float[64], 3] angles = {0, pi/4, pi/2};
+qubit q; x q; for float[64] theta in angles { p(theta) q; }"""
+        report = json.loads(cli(angles, '--clifford-t', '--cost', '--run', '--json').stdout)
+        self.assertAlmostEqual(report['run']['statevector'][0]['re'], -2 ** -0.5)
+        self.assertAlmostEqual(report['run']['statevector'][0]['im'], 2 ** -0.5)
+
     def test_two_spellings_of_the_same_physical_qubit_overlap(self):
         source = HEADER + 'def mark(qubit a, qubit b) { x a; x b; } mark($2, $02);'
         self.assertIn('overlapping subroutine arguments', cli(source, '--dump', check=False).stderr)
