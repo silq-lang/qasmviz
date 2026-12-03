@@ -1,6 +1,7 @@
 module main;
 
 import approximation : hasGridSynth;
+import basis : parseBasis;
 import frontend : Bound, Options, Result, analyze;
 import syntax : Diagnostic, parse;
 import std.array : appender;
@@ -46,7 +47,12 @@ int main(string[] args) {
                         writeln("--eps sets the error budget per approximated Rz rotation (default 1e-10).");
                         writeln("Approximate synthesis: ", hasGridSynth ? "available" : "build with GRIDSYNTH=1");
                         return 0;
-                    case "--clifford-t": options.cliffordT = true; break;
+                    case "--clifford-t":
+                    case "--clifford-t-ext":
+                        if (options.cliffordT) throw new Exception("at most one target may be specified");
+                        options.cliffordT = true;
+                        if (flag == "--clifford-t-ext") options.basis = parseBasis(split < 0 ? "all" : value());
+                        break;
                     case "--opt":
                         auto level = to!uint(value());
                         if (level > 3) throw new Exception("--opt requires a level from 0 to 3");

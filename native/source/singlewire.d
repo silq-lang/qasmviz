@@ -7,6 +7,15 @@ class AnalysisUnavailable : Exception {
 }
 
 State apply(State state, string gate) {
+    switch (gate) {
+        case "id": return state;
+        case "x": return apply(apply(apply(apply(state, "h"), "s"), "s"), "h");
+        case "z": return apply(apply(state, "s"), "s");
+        case "y": return apply(apply(apply(state, "sdg"), "x"), "s");
+        case "sx": return apply(apply(apply(state, "h"), "s"), "h");
+        case "sxdg": return apply(apply(apply(state, "h"), "sdg"), "h");
+        default: break;
+    }
     final switch (state) {
         case State.zero:
             if (gate == "h") return State.plus;

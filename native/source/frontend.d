@@ -1,6 +1,7 @@
 module frontend;
 
 import approximation : Approximation;
+import basis : CliffordBasis, cliffordDefinitions, cliffordNames, nonstandardCliffords;
 import exact : ArithmeticLimit, Rational;
 import inlining : expandDefinitions;
 import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, signature;
@@ -125,6 +126,7 @@ private struct Edit {
 
 struct Options {
     bool cliffordT;
+    CliffordBasis basis;
     size_t maxLoopVariants = 256;
     size_t maxInlineStatements = 10_000;
     size_t maxWidth;
@@ -142,6 +144,9 @@ private class Frontend {
     Options options;
     Approximation approximation;
     bool stdgates, addedGates;
+    size_t includeEnd;
+    bool[string] definitionsNeeded;
+    CliffordBasis canonical;
     size_t emitted, variants, loopDepth, executed;
     bool cliffordT() const { return options.cliffordT; }
     Binding[string][] scopes;
@@ -171,6 +176,13 @@ private class Frontend {
             cursor = program.headerEnd;
             buffer.put(program.source[0 .. cursor]);
             buffer.put("\ninclude \"stdgates.inc\";\n");
+            buffer.put(cliffordDefinitions(definitionsNeeded.keys));
+        }
+        if (includeEnd && definitionsNeeded.length) {
+            buffer.put(program.source[cursor .. includeEnd]);
+            buffer.put("\n");
+            buffer.put(cliffordDefinitions(definitionsNeeded.keys));
+            cursor = includeEnd;
         }
         foreach (edit; edits) {
             buffer.put(program.source[cursor .. edit.span.begin]);
@@ -396,6 +408,7 @@ private class Frontend {
                     if (scopes.length != 1 || stmt.name != "\"stdgates.inc\"" || stdgates)
                         throw new Diagnostic(stmt.span, "expected a single global stdgates.inc include");
                     stdgates = true;
+                    includeEnd = stmt.span.end;
                     break;
                 case Op.declare: declare(stmt, counts); break;
                 case Op.assign:
@@ -792,7 +805,21 @@ private class Frontend {
             Wire[] wires;
             foreach (operand; stmt.wires) wires ~= wireAt(operand, i);
             auto synthesis = Synthesis([], stmt.span, approximation);
-            synthesis.lower(stmt.name, stmt.modifier, angles, wires);
+            auto name = stmt.name == "CX" ? "cx" : stmt.name;
+            const fixedClifford = !stmt.modifier.length && cliffordNames.canFind(name);
+            if (fixedClifford && options.basis !is null) {
+                synthesis.operations = options.basis.translate(Primitive(name, wires));
+            } else if (fixedClifford && nonstandardCliffords.canFind(name)) {
+                if (canonical is null) canonical = new CliffordBasis(["h", "s", "sdg", "cx"]);
+                synthesis.operations = canonical.translate(Primitive(name, wires));
+            } else {
+                synthesis.lower(name, stmt.modifier, angles, wires);
+                if (options.basis !is null) {
+                    Primitive[] translated;
+                    foreach (primitive; synthesis.operations) translated ~= options.basis.translate(primitive);
+                    synthesis.operations = translated;
+                }
+            }
             if (trace !is null && copies == 1 && result.width == 1) *trace = synthesis.operations;
             if (!synthesis.operations.length) return "";
             if (!cliffordT) {
@@ -812,6 +839,7 @@ private class Frontend {
                     if (primitive.name == "t" || primitive.name == "tdg") add(counts, "t-count", 1);
                     addGate(counts, primitive.name, primitive.wires.length, 1);
                     addedGates = true;
+                    if (nonstandardCliffords.canFind(primitive.name)) definitionsNeeded[primitive.name] = true;
                 }
             }
         }

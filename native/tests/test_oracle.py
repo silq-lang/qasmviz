@@ -20,6 +20,7 @@ class OracleTests(unittest.TestCase):
         names = {
             'logical-output-wires', 'negative-controlled-phase', 'conditional-execution-bounds',
             'classical-integer-dataflow', 'logical-integer-feedback', 'inlined-measurements-in-loop',
+            'custom-clifford-basis', 'incomplete-clifford-basis',
         }
         self.assertTrue(names <= {case['name'] for case in MANIFEST['cases']})
         for case in MANIFEST['cases']:
@@ -53,6 +54,21 @@ class OracleTests(unittest.TestCase):
         output = subprocess.run([BINARY, '--clifford-t', '--dump'], input=source,
                                 text=True, capture_output=True, check=True).stdout
         np.testing.assert_allclose(Operator(parse(output)).data, Operator(parse(source)).data, atol=1e-12)
+
+    def test_named_clifford_exports_have_portable_exact_definitions(self):
+        from qiskit import QuantumCircuit
+        for name in ('sxdg', 'iswap', 'ecr', 'dcx'):
+            with self.subTest(name=name):
+                width = 1 if name == 'sxdg' else 2
+                operands = 'q[0]' if width == 1 else 'q[1],q[0]'
+                source = f'include "stdgates.inc"; qubit[{width}] q; {name} {operands};'
+                for target in ('--clifford-t-ext', '--clifford-t-ext=[s,sx,ecr]'):
+                    result = subprocess.run([BINARY, target, '--dump'], input=source, text=True,
+                                            capture_output=True, check=True)
+                    reference = QuantumCircuit(width)
+                    getattr(reference, name)(*reversed(range(width)))
+                    np.testing.assert_allclose(Operator(parse(result.stdout)).data, Operator(reference).data,
+                                               atol=1e-12, rtol=0)
 
     def test_exact_unitaries_including_global_phase(self):
         gates = ['h q[0]', 'x q[0]', 'y q[0]', 'z q[0]', 'sx q[0]', 'cy q[0],q[1]',

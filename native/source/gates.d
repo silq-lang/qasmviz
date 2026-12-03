@@ -13,12 +13,12 @@ struct Signature {
 bool signature(string name, out Signature result) {
     switch (name) {
         case "gphase": result = Signature(0, 1); return true;
-        case "id", "h", "s", "sdg", "t", "tdg", "x", "y", "z", "sx":
+        case "id", "h", "s", "sdg", "t", "tdg", "x", "y", "z", "sx", "sxdg":
             result = Signature(1, 0); return true;
         case "p", "u1", "rx", "ry", "rz": result = Signature(1, 1); return true;
         case "U", "u3": result = Signature(1, 3); return true;
         case "u2": result = Signature(1, 2); return true;
-        case "cx", "CX", "cy", "cz", "swap": result = Signature(2, 0); return true;
+        case "cx", "CX", "cy", "cz", "swap", "iswap", "ecr", "dcx": result = Signature(2, 0); return true;
         case "cp": result = Signature(2, 1); return true;
         case "ccx": result = Signature(3, 0); return true;
         default: return false;

@@ -156,6 +156,11 @@ if (r) { s q; }"""
         self.assertEqual(reply.returncode, 2)
         self.assertIn('recursive', reply.stderr)
 
+    def test_local_cliffords_and_swap_cannot_generate_cx(self):
+        reply = cli(HEADER + 'qubit q; h q;', '--clifford-t-ext=[h,s,swap]', '--dump', check=False)
+        self.assertEqual(reply.returncode, 2)
+        self.assertIn('cannot synthesize CX', reply.stderr)
+
     def test_unsupported_synthesis_and_malformed_inputs_have_locations(self):
         for body, message in [
             ('qubit q; float a; rz(a) q;', 'finite loop domain or one scalar bit'),

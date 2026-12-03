@@ -1,0 +1,137 @@
+module unitary;
+
+import std.complex : Complex;
+import std.math : SQRT2, cos, sin;
+
+alias Complex64 = Complex!double;
+private enum imaginary = Complex64(0, 1);
+
+Complex64 cis(double angle) {
+    return Complex64(cos(angle), sin(angle));
+}
+
+/// Constant-size unitary, with the first circuit operand as the low bit.
+struct Matrix {
+    size_t size;
+    Complex64[16] data;
+
+    this(size_t size) {
+        this.size = size;
+        data[] = Complex64(0, 0);
+    }
+
+    ref Complex64 at(size_t row, size_t col) { return data[row * size + col]; }
+    Complex64 at(size_t row, size_t col) const { return data[row * size + col]; }
+
+    static Matrix identity(size_t size) {
+        auto result = Matrix(size);
+        foreach (i; 0 .. size) result.at(i, i) = Complex64(1, 0);
+        return result;
+    }
+
+    Matrix opBinary(string op : "*")(Matrix other) const {
+        assert(size == other.size);
+        auto result = Matrix(size);
+        foreach (row; 0 .. size)
+            foreach (col; 0 .. size)
+                foreach (k; 0 .. size)
+                    result.at(row, col) += at(row, k) * other.at(k, col);
+        return result;
+    }
+
+    Matrix placed(size_t width, size_t[] wires) const {
+        if (width == wires.length && wires[0] == 0) return this;
+        auto result = Matrix(1UL << width);
+        auto mask = (1UL << wires[0]) | (wires.length == 2 ? 1UL << wires[1] : 0);
+        size_t local(size_t word) {
+            size_t value;
+            foreach (i, wire; wires) value |= ((word >> wire) & 1) << i;
+            return value;
+        }
+        foreach (row; 0 .. result.size)
+            foreach (col; 0 .. result.size)
+                if ((row & ~mask) == (col & ~mask)) result.at(row, col) = at(local(row), local(col));
+        return result;
+    }
+
+    Matrix conjugateTranspose() const {
+        auto result = Matrix(size);
+        foreach (i; 0 .. size)
+            foreach (j; 0 .. size) {
+                auto z = at(j, i);
+                result.at(i, j) = Complex64(z.re, -z.im);
+            }
+        return result;
+    }
+}
+
+Matrix unitary(string name, const(double)[] args = null) {
+    import std.math : PI;
+    auto m = Matrix.identity(2);
+    switch (name) {
+        case "id": return m;
+        case "x": m.data[0 .. 4] = [Complex64(0, 0), Complex64(1, 0), Complex64(1, 0), Complex64(0, 0)]; return m;
+        case "y": m.data[0 .. 4] = [Complex64(0, 0), -imaginary, imaginary, Complex64(0, 0)]; return m;
+        case "z": m.at(1, 1) = Complex64(-1, 0); return m;
+        case "h":
+            auto h = Complex64(1 / SQRT2, 0);
+            m.data[0 .. 4] = [h, h, h, -h];
+            return m;
+        case "s": m.at(1, 1) = imaginary; return m;
+        case "sdg": m.at(1, 1) = -imaginary; return m;
+        case "t": m.at(1, 1) = cis(PI / 4); return m;
+        case "tdg": m.at(1, 1) = cis(-PI / 4); return m;
+        case "sx", "sxdg":
+            auto d = Complex64(0.5, name == "sx" ? 0.5 : -0.5);
+            auto o = Complex64(d.re, -d.im);
+            m.data[0 .. 4] = [d, o, o, d];
+            return m;
+        case "p", "u1": m.at(1, 1) = cis(args[0]); return m;
+        case "rx", "ry", "rz":
+            auto half = args[0] / 2;
+            auto c = Complex64(cos(half), 0);
+            auto s = Complex64(sin(half), 0);
+            if (name == "rx") m.data[0 .. 4] = [c, -imaginary * s, -imaginary * s, c];
+            else if (name == "ry") m.data[0 .. 4] = [c, -s, s, c];
+            else m.data[0 .. 4] = [cis(-half), Complex64(0, 0), Complex64(0, 0), cis(half)];
+            return m;
+        case "U", "u3", "u2":
+            double theta = name == "u2" ? PI / 2 : args[0];
+            auto phi = args[$-2], lambda = args[$-1];
+            auto c = Complex64(cos(theta / 2), 0), s = Complex64(sin(theta / 2), 0);
+            m.data[0 .. 4] = [c, -cis(lambda) * s, cis(phi) * s, cis(phi + lambda) * c];
+            return m;
+        case "cx", "CX": return controlled(unitary("x"));
+        case "cy": return controlled(unitary("y"));
+        case "cz": return controlled(unitary("z"));
+        case "cp": return controlled(unitary("p", args));
+        case "swap", "iswap":
+            auto swap = Matrix.identity(4);
+            swap.at(1, 1) = swap.at(2, 2) = Complex64(0, 0);
+            swap.at(1, 2) = swap.at(2, 1) = name == "swap" ? Complex64(1, 0) : imaginary;
+            return swap;
+        case "dcx":
+            auto controlledX = unitary("cx");
+            return controlledX.placed(2, [1, 0]) * controlledX;
+        case "ecr":
+            auto ecr = Matrix(4);
+            auto h = Complex64(1 / SQRT2, 0);
+            auto i = imaginary * h;
+            ecr.at(0, 1) = ecr.at(1, 0) = ecr.at(2, 3) = ecr.at(3, 2) = h;
+            ecr.at(0, 3) = ecr.at(2, 1) = i;
+            ecr.at(1, 2) = ecr.at(3, 0) = -i;
+            return ecr;
+        default:
+            throw new Exception("no unitary for " ~ name);
+    }
+}
+
+Matrix controlled(Matrix base, bool open = false) {
+    assert(base.size == 2);
+    auto m = Matrix.identity(4);
+    auto bit = cast(size_t) !open;
+    foreach (row; 0 .. 2)
+        foreach (col; 0 .. 2)
+            m.at(2 * row + bit, 2 * col + bit) = base.at(row, col);
+    return m;
+}
