@@ -176,6 +176,22 @@ if (c == 1) { cx q[{1, 5}], q[{2, 3}]; }"""
             with self.subTest(statements=statements):
                 self.assertIn(message, cli(HEADER + 'qubit[4] q; ' + statements, check=False).stderr)
 
+    def test_bit_slices_preserve_measurement_and_assignment_order(self):
+        prepare = HEADER + """qubit[3] q; bit[4] m;
+x q[0];
+m[{3,1}] = measure q[{0,1}];"""
+        source = prepare + """
+uint[8] packed = 15;
+packed[4:7] = "1010";
+if (m[{1,3}] == "10" && packed == 175) { x q[2]; }
+m[0:2:2] = "11";"""
+        result = json.loads(cli(source, '--clifford-t', '--run', '--cost', '--json').stdout)
+        self.assertEqual(result['run']['clbits'], '1101')
+        self.assertEqual([row['basis'] for row in result['run']['statevector']], ['101'])
+        qasm2 = cli(prepare, '--dump2').stdout
+        self.assertIn('measure q[0] -> c[3];', qasm2)
+        self.assertIn('measure q[1] -> c[1];', qasm2)
+
     def test_sized_bit_arithmetic_in_measurement_feedback(self):
         program = HEADER + """qubit[2] q; bit m;
 const bit[4] mask = "01_00";
