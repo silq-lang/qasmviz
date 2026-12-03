@@ -3911,7 +3911,8 @@ private class Frontend {
             ulong total = 1;
             auto allowed = min(options.maxLoopVariants, 1_000_000);
             foreach (binding; inputs) {
-                const canUseResidues = cliffordT && runtime.length == 1 && parameters.length == 1 && binding is parameters[0];
+                const canUseResidues = !options.hardware.flag.length && runtime.length == 1 &&
+                    parameters.length == 1 && binding is parameters[0];
                 GateDomain domain;
                 try { domain = gateDomain(binding, stmt.span); }
                 catch (SynthesisError exc) {
@@ -4129,14 +4130,23 @@ private class Frontend {
         if (!period) return GateDomain.init;
         auto coefficient = phaseCoefficient(stmt.arguments[0], binding);
         if (coefficient is null) return GateDomain.init;
+        auto cycle = (*coefficient / Rational(period)).denominator;
+        if (cycle > 1_000_000) return GateDomain.init;
+        auto length = cycle.getDigit!ulong(0);
         auto width = binding.valueWidth ? binding.valueWidth : 64;
-        foreach (bits; 1 .. min(width, 21)) {
-            auto length = 1UL << bits;
-            if (!(*coefficient * Rational(cast(long)length) / Rational(period)).isInteger()) continue;
-            auto selector = format!"uint[%s](%s)"(bits, binding.name);
-            return GateDomain(binding, length, selector, false, false, null, true);
+        if (width <= 21 && length - 1 >= (1UL << (width - 1))) return GateDomain.init;
+        string selector;
+        if (length == 1) selector = "0";
+        else if ((length & (length - 1)) == 0) {
+            size_t bits;
+            for (auto remaining = length - 1; remaining; remaining >>= 1) ++bits;
+            selector = format!"uint[%s](%s)"(bits, binding.name);
+        } else {
+            // Reduce before widening the residue so even a source integer
+            // larger than 64 bits keeps its full value during the remainder.
+            selector = format!"((int[64](%s %% %s)+%s) %% %s)"(binding.name, length, length, length);
         }
-        return GateDomain.init;
+        return GateDomain(binding, length, selector, false, false, null, true);
     }
 
     static GateDomain gateDomain(Binding binding, Span span) {

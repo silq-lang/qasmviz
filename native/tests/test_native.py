@@ -59,6 +59,7 @@ rz(pi/2+cycles*pi/4) q[0];
         self.assertIn('uint[3](cycles)', report['qasm3'])
         self.assertIn('uint[4](cycles)', report['qasm3'])
         self.assertEqual(report['t-count'], {'lower': 0, 'upper': 2})
+        self.assertEqual(json.loads(cli(source, '--json').stdout)['t-count'], report['t-count'])
         for cycles in (-25, -8, -1, 0, 1, 8, 25):
             flags = ('--input=cycles=' + str(cycles), '--run', '--json')
             raw = json.loads(cli(source, *flags).stdout)['statevector']
@@ -68,6 +69,22 @@ rz(pi/2+cycles*pi/4) q[0];
                 self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']))
         invalid = source.replace('cycles*pi/4)', 'cycles*cycles*pi/4)')
         self.assertIn('finite classical domain', cli(invalid, '--clifford-t', '--dump', check=False).stderr)
+
+    def test_nonbinary_angle_period_specializes_negative_and_positive_residues(self):
+        if 'Approximate synthesis: available' not in cli('', '--help').stdout:
+            self.skipTest('GridSynth submodule build is disabled')
+        source = HEADER + 'input int[64] cycles; qubit q; h q; p(cycles*pi*2/3) q;'
+        report = json.loads(cli(source, '--clifford-t', '--max-loop-variants=3', '--eps=1e-7',
+                                '--dump', '--cost', '--json').stdout)
+        self.assertIn('cycles % 3', report['qasm3'])
+        self.assertIsNotNone(report['t-count']['upper'])
+        for cycles in (-11, -10, -9, 9, 10, 11):
+            flags = ('--input=cycles=' + str(cycles), '--run', '--json')
+            raw = json.loads(cli(source, *flags).stdout)['statevector']
+            lowered = json.loads(cli(report['qasm3'], *flags).stdout)['statevector']
+            for a, b in zip(raw, lowered, strict=True):
+                self.assertEqual(a['basis'], b['basis'])
+                self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), delta=2e-7)
 
     def test_hardware_single_qubit_rotations_can_keep_runtime_parameters(self):
         source = HEADER + """input float[64] theta; qubit[5] q;
