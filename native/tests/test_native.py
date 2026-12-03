@@ -15,6 +15,32 @@ def cli(source, *args, check=True):
 
 
 class NativeTests(unittest.TestCase):
+    def test_inputs_specialize_rotations_and_simulation_returns_typed_outputs(self):
+        source = HEADER + """input float[64] theta; input bool flip;
+output int[16] score; output bit[2] readout; output bool marked;
+qubit[2] q;
+rx(theta) q[0];
+if (flip) { x q[1]; }
+readout = measure q; score = 10 + int[2](readout); marked = flip;
+"""
+        reply = cli(source, '--run', check=False)
+        self.assertIn('--input theta=VALUE', reply.stderr)
+        reply = cli(source, '--clifford-t', '--input=theta=pi', '--input', 'flip=true',
+                    '--run', '--dump', '--json')
+        output = json.loads(reply.stdout)
+        self.assertIn('const float[64] theta = pi;', output['qasm3'])
+        self.assertIn('output int[16] score;', output['qasm3'])
+        self.assertEqual(output['run']['outputs'], {'score': 9, 'readout': '11', 'marked': True})
+        self.assertEqual(json.loads(cli(output['qasm3'], '--run', '--json').stdout), output['run'])
+
+    def test_inputs_can_remain_symbolic_for_bounds(self):
+        source = HEADER + 'input bool decision; qubit q; if (decision) t q;'
+        report = json.loads(cli(source, '--clifford-t', '--json').stdout)
+        self.assertEqual(report['t-count'], {'lower': 0, 'upper': 1})
+        bound = json.loads(cli(source, '--input=decision=false', '--clifford-t', '--json').stdout)
+        self.assertEqual(bound['t-count'], {'lower': 0, 'upper': 0})
+        self.assertIn('undeclared input', cli(source, '--input=other=1', check=False).stderr)
+
     def test_nested_relative_includes_produce_self_contained_qasm(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

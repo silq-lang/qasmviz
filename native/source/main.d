@@ -50,6 +50,7 @@ int main(string[] args) {
                         writeln("Read OpenQASM 3 from FILE or stdin and report execution-count bounds.");
                         writeln("--clifford-t lowers supported operations to Clifford+T.");
                         writeln("--eps sets the error budget per approximated Rz rotation (default 1e-10).");
+                        writeln("--input NAME=VALUE binds an OpenQASM input for simulation or specialization.");
                         writeln("Approximate synthesis: ", hasGridSynth ? "available" : "build with GRIDSYNTH=1");
                         writeln("FakeFez routing: ", hasFakeFez ? "available" : "build with FEZ=1");
                         return 0;
@@ -75,6 +76,15 @@ int main(string[] args) {
                         break;
                     case "--width": options.maxWidth = positive(); break;
                     case "--max-inline-statements": options.maxInlineStatements = positive(); break;
+                    case "--input":
+                        auto assignment = value();
+                        auto equals = assignment.indexOf('=');
+                        if (equals <= 0 || equals == assignment.length - 1)
+                            throw new Exception("--input requires NAME=VALUE");
+                        auto name = assignment[0 .. equals];
+                        if (name in options.inputs) throw new Exception("multiple bindings for input " ~ name);
+                        options.inputs[name] = assignment[equals+1 .. $];
+                        break;
                     case "--eps":
                         auto epsilon = to!double(value());
                         if (!isFinite(epsilon) || epsilon < 0 || epsilon > 1)
@@ -154,6 +164,7 @@ int main(string[] args) {
                 foreach (entry; result.run["statevector"].array)
                     writeln(format!"%.12g %+.12gi |%s⟩"(entry["re"].floating,
                                                            entry["im"].floating, entry["basis"].str));
+                if (auto outputs = "outputs" in result.run) writeln(outputs.toPrettyString());
             }
         }
         if (json) writeln((paths.length == 1 ? results[0] : JSONValue(results)).toPrettyString());

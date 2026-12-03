@@ -119,6 +119,7 @@ private struct Lexer {
 }
 
 enum Type { bit, bool_, int_, uint_, float_, angle, qubit }
+enum Direction { local, input, output }
 enum ExprKind { name, integer, decimal, boolean, unary, binary, cast_, index, call, bits, range, set }
 class Expr {
     ExprKind kind;
@@ -172,6 +173,7 @@ class Statement {
     Span span;
     string name;
     Type type;
+    Direction direction;
     Expr size, value, first, step, last;
     Expr[] loopValues;
     bool constant, needsBraces;
@@ -468,9 +470,14 @@ private struct Parser {
             result.name = identifier().text;
             result.size = width();
             if (result.size is null) throw new Diagnostic(span, "register declaration requires a width");
-        } else if (next.text == "const" || readType(next.text, type)) {
+        } else if (next.text == "const" || next.text == "input" || next.text == "output" ||
+                   readType(next.text, type)) {
             result = new Statement(Op.declare, span);
             result.constant = accept("const");
+            if (!result.constant) {
+                if (accept("input")) result.direction = Direction.input;
+                else if (accept("output")) result.direction = Direction.output;
+            }
             auto keyword = identifier();
             if (!readType(keyword.text, result.type))
                 throw new Diagnostic(keyword.span, "expected a scalar or register type");
@@ -478,6 +485,8 @@ private struct Parser {
             auto name = identifier();
             result.name = name.text;
             if (accept("=")) {
+                if (result.direction != Direction.local)
+                    throw new Diagnostic(span, "input and output declarations cannot have an initializer");
                 if (accept("measure")) result.wires = [reference()];
                 else result.value = expression();
             }

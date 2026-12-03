@@ -7,7 +7,7 @@ import basis : CliffordBasis, cliffordDefinitions, cliffordNames, nonstandardCli
 import classical : bitPattern, digits, integerLiteral, integerPower, popcount, signedPattern;
 import drawing : Drawing, DrawingUnavailable;
 import exact : ArithmeticLimit, Rational;
-import inlining : expandDefinitions;
+import inlining : expandDefinitions, typeName;
 import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, canonicalName, signature;
 import syntax;
 import target : NativeTarget, namedTargetGates, targetDefinitions;
@@ -145,6 +145,7 @@ struct Options {
     size_t maxWidth;
     uint optimization = 3;
     double epsilon = 1e-10;
+    string[string] inputs;
 }
 
 Result analyze(Program program, Options options) {
@@ -175,6 +176,8 @@ private class Frontend {
     Binding[size_t] operands;
     Wire[][size_t] selections;
     Binding[] bitRegisters;
+    Binding[] outputRegisters;
+    bool[string] declaredInputs;
     size_t[][Statement] effectSets;
     size_t[BigInt][Statement] switchLabels;
     bool[string] localNames;
@@ -190,6 +193,8 @@ private class Frontend {
     Result run(bool optimizedSource = false) {
         if (options.hardware.isFez) prepareFez();
         block(program.statements, result.counts);
+        foreach (name; options.inputs.keys)
+            if (name !in declaredInputs) throw new Exception("--input refers to undeclared input " ~ name);
         if (options.maxWidth && result.width > options.maxWidth)
             throw new Exception(format!"circuit uses %s qubits, exceeding --width %s"(result.width, options.maxWidth));
         if (!options.noCancelSwaps) {
@@ -630,9 +635,14 @@ private class Frontend {
         const shift = operation == "<<" || operation == ">>";
         auto width = shift ? a.integerWidth : max(a.integerWidth, b.integerWidth);
         if (!width) return null;
-        if (width > 4096) return null;
         const signed = shift || !b.integerWidth ? !a.unsignedInt :
                        !a.integerWidth ? !b.unsignedInt : !a.unsignedInt && !b.unsignedInt;
+        if (width > 4096) return null;
+        if (!shift && (!a.integerWidth || !b.integerWidth)) {
+            auto literal = !a.integerWidth ? x : y;
+            auto bound = BigInt(1) << (width - signed);
+            if (literal >= bound || literal < (signed ? -bound : BigInt(0))) width = max(width, 64);
+        }
         BigInt value;
         switch (operation) {
             case "+": value = x + y; break;
@@ -1080,11 +1090,18 @@ private class Frontend {
     void declare(Statement stmt, ref Bound[string] counts) {
         if (stmt.name in scopes[$-1] || ((stdgates || targeted) && recognizedGate(stmt.name)))
             throw new Diagnostic(stmt.span, "duplicate declaration of " ~ stmt.name);
+        if (stmt.direction != Direction.local && (scopes.length != 1 || stmt.type == Type.qubit))
+            throw new Diagnostic(stmt.span, "input and output require global classical declarations");
+        if (stmt.direction == Direction.input) {
+            declaredInputs[stmt.name] = true;
+            if (auto literal = stmt.name in options.inputs) bindInput(stmt, *literal);
+            else if (options.simulate) throw new Diagnostic(stmt.span, "--run requires --input " ~ stmt.name ~ "=VALUE");
+        }
         auto binding = new Binding;
         binding.type = stmt.type;
         binding.name = stmt.name;
         binding.array = stmt.size !is null && (stmt.type == Type.qubit || stmt.type == Type.bit);
-        binding.immutableValue = stmt.constant;
+        binding.immutableValue = stmt.constant || stmt.direction == Direction.input;
         if (stmt.size !is null) {
             checkExpr(stmt.size);
             auto size = integer(stmt.size, "size must be a positive constant integer");
@@ -1103,13 +1120,14 @@ private class Frontend {
         } else {
             binding.readySlot = readySlots;
             readySlots += binding.type == Type.bit ? binding.size : 1;
-            if (stmt.type == Type.bit && !stmt.constant) {
+            if (stmt.type == Type.bit && !binding.immutableValue) {
                 binding.first = result.clbits;
                 result.clbits += binding.size;
                 if (options.simulate && result.clbits > 4096) throw new Diagnostic(stmt.span, "simulation classical width exceeds 4096 bits");
                 binding.exportIndex = bitRegisters.length;
                 bitRegisters ~= binding;
             }
+            if (stmt.direction == Direction.output) outputRegisters ~= binding;
             checkExpr(stmt.value);
             if (stmt.constant) {
                 if (stmt.value is null) throw new Diagnostic(stmt.span, "const declaration requires an initializer");
@@ -1149,6 +1167,9 @@ private class Frontend {
                     binding.value = new Number(value.value, false, false, true, binding.size, double.nan, binding.array);
                 }
             }
+            if (stmt.direction == Direction.input && stmt.constant &&
+                binding.value is null && !isFinite(binding.numeric))
+                throw new Diagnostic(stmt.span, "--input value is incompatible with " ~ stmt.name);
         }
         scopes[$-1][stmt.name] = binding;
         if (scopes.length > 1) localNames[stmt.name] = true;
@@ -1157,6 +1178,17 @@ private class Frontend {
             checkMeasurement(stmt.wires[0], Reference(stmt.span, stmt.name), true);
             add(counts, "measurements", operandSize(stmt.wires[0], Type.qubit));
         }
+    }
+
+    void bindInput(Statement stmt, string literal) {
+        auto source = parse("const int qv_input_value = " ~ literal ~ ";");
+        if (source.statements.length != 1 || source.statements[0].value is null)
+            throw new Diagnostic(stmt.span, "--input requires one constant expression");
+        stmt.value = source.statements[0].value;
+        stmt.constant = true;
+        auto width = stmt.size is null ? "" : "[" ~ program.source[stmt.size.span.begin .. stmt.size.span.end] ~ "]";
+        auto value = source.source[stmt.value.span.begin .. stmt.value.span.end];
+        edits ~= Edit(stmt.span, "const " ~ typeName(stmt.type) ~ width ~ " " ~ stmt.name ~ " = " ~ value ~ ";");
     }
 
     bool recognizedGate(string name) {
@@ -2100,13 +2132,36 @@ private class Frontend {
             throw new Exception("--run reached an unsupported classical expression or exceeded its execution budget");
         }
         auto bits = appender!string();
-        foreach_reverse (binding; bitRegisters) {
-            auto value = shot.values.get(binding, null);
-            auto raw = value is null ? BigInt(0) : value.value.numerator;
-            foreach_reverse (i; 0 .. binding.size) bits.put(((raw >> i) & 1) == 1 ? '1' : '0');
+        foreach_reverse (binding; bitRegisters) bits.put(bitText(binding, shot));
+        auto report = JSONValue(["clbits": bits.data.length ? JSONValue(bits.data) : JSONValue(null),
+                                 "statevector": shot.simulation.json(result.width)]);
+        if (outputRegisters.length) {
+            JSONValue[string] outputs;
+            foreach (binding; outputRegisters) outputs[binding.name] = outputValue(binding, shot);
+            report["outputs"] = JSONValue(outputs);
         }
-        return JSONValue(["clbits": bits.data.length ? JSONValue(bits.data) : JSONValue(null),
-                          "statevector": shot.simulation.json(result.width)]);
+        return report;
+    }
+
+    static string bitText(Binding binding, Shot shot) {
+        auto value = shot.values.get(binding, null);
+        auto raw = value is null ? BigInt(0) : value.value.numerator;
+        auto text = new char[binding.size];
+        foreach (i; 0 .. binding.size)
+            text[binding.size - i - 1] = ((raw >> i) & 1) == 1 ? '1' : '0';
+        return text.idup;
+    }
+
+    static JSONValue outputValue(Binding binding, Shot shot) {
+        auto value = shot.values.get(binding, null);
+        if (value is null) return JSONValue(null);
+        if (binding.type == Type.bool_) return JSONValue(!value.value.isZero());
+        if (binding.type == Type.bit && binding.array) return JSONValue(bitText(binding, shot));
+        if (isFinite(value.floating)) return JSONValue(value.floating);
+        auto raw = value.value.numerator;
+        enum maxJsonInteger = 9007199254740991L;
+        return raw < -maxJsonInteger || raw > maxJsonInteger ? JSONValue(format!"%s"(raw))
+                                                            : JSONValue(raw.toLong());
     }
 
     string draw() {
@@ -2336,6 +2391,8 @@ private class Frontend {
                     break;
                 case Op.declare:
                     if (stmt.type == Type.qubit || stmt.constant) break;
+                    if (stmt.direction == Direction.input)
+                        throw new Qasm2ExportError("OpenQASM 2 cannot represent an unbound input");
                     if (stmt.type != Type.bit)
                         throw new Qasm2ExportError("OpenQASM 2 cannot represent classical scalar storage");
                     if (!stmt.wires.length) {

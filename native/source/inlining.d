@@ -170,12 +170,15 @@ private class Expander {
                         throw new Diagnostic(stmt.span, "duplicate declaration of " ~ stmt.name);
                     locals[stmt.name] = true;
                     auto binding = top ? stmt.name : fresh();
-                    auto declaration = (stmt.constant ? "const " : "") ~
+                    auto qualifier = stmt.direction == Direction.input ? "input " :
+                                     stmt.direction == Direction.output ? "output " : stmt.constant ? "const " : "";
+                    auto declaration = qualifier ~
                         typeText(stmt.type, stmt.size, names) ~ " " ~ binding;
                     if (stmt.value !is null) declaration ~= " = " ~ value(stmt.value, names);
                     if (stmt.wires.length) declaration ~= " = measure " ~ refText(stmt.wires[0], names);
                     line(declaration ~ ";");
-                    names[stmt.name] = Name(binding, stmt.type, stmt.size !is null, false, stmt.constant);
+                    names[stmt.name] = Name(binding, stmt.type, stmt.size !is null, false,
+                                            stmt.constant || stmt.direction == Direction.input);
                     if (stmt.constant && (stmt.type == Type.int_ || stmt.type == Type.uint_))
                         names[stmt.name].constantInteger = integerConstant(stmt.value, names);
                     break;
