@@ -1988,6 +1988,25 @@ pow(exponent) @ cu(0,pi/3,pi/5,pi/4) q[0],q[1];
                 self.assertEqual(a['basis'], b['basis'])
                 self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), delta=2e-5)
 
+    def test_continuous_powers_of_fixed_two_qubit_gates_replay_in_clifford_t(self):
+        if 'Approximate synthesis: available' not in cli('', '--help').stdout:
+            self.skipTest('GridSynth submodule build is disabled')
+        source = HEADER + """input float[64] exponent; qubit[2] q;
+gate twist a,b { h b; rx(0.37) a; cx a,b; t b; }
+x q[0]; h q[1];
+pow(exponent) @ dcx q[0],q[1];
+pow(exponent) @ twist q[0],q[1];
+"""
+        lowered = cli(source, '--clifford-t', '--eps=1e-5', '--max-loop-variants=1', '--dump').stdout
+        self.assertNotIn('pow(', lowered)
+        for exponent in ('0.41', '-1.25', '1e250'):
+            run = ('--input=exponent=' + exponent, '--run', '--json')
+            raw = json.loads(cli(source, *run).stdout)['statevector']
+            actual = json.loads(cli(lowered, *run).stdout)['statevector']
+            for a, b in zip(raw, actual, strict=True):
+                self.assertEqual(a['basis'], b['basis'])
+                self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), delta=2e-5)
+
     def test_fractional_euler_powers_specialize_a_classical_exponent(self):
         source = HEADER + """qubit[2] q; x q[0]; bit m = measure q[0];
 float[64] k = 0.25; if (m) { k = 0.5; }

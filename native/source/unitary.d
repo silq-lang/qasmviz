@@ -341,7 +341,7 @@ private Matrix hermitianEigenvectors(ref Matrix h) {
     return vectors;
 }
 
-private Matrix transformDenseEigenphases(Matrix matrix, scope double delegate(double) transform) {
+Matrix denseEigenbasis(Matrix matrix, out double[] phases) {
     import std.algorithm : max;
     import std.math : PI;
 
@@ -372,13 +372,21 @@ private Matrix transformDenseEigenphases(Matrix matrix, scope double delegate(do
         if (residual <= matrix.size * double.epsilon) break;
     }
     if (residual > 1e-12) throw new EigenphaseError();
-    auto powered = Matrix(matrix.size);
+    phases.length = matrix.size;
     foreach (i; 0 .. matrix.size) {
         auto phase = arg(diagonal.at(i, i));
         if (phase < -cast(double)PI + 8 * double.epsilon) phase = cast(double)PI;
-        powered.at(i, i) = cis(transform(phase));
+        phases[i] = phase;
     }
-    return bestBasis * powered * bestBasis.conjugateTranspose();
+    return bestBasis;
+}
+
+private Matrix transformDenseEigenphases(Matrix matrix, scope double delegate(double) transform) {
+    double[] phases;
+    auto basis = denseEigenbasis(matrix, phases);
+    auto powered = Matrix(matrix.size);
+    foreach (i, phase; phases) powered.at(i, i) = cis(transform(phase));
+    return basis * powered * basis.conjugateTranspose();
 }
 
 class EigenphaseError : Exception {

@@ -23,7 +23,7 @@ import probability : AnalysisUnavailable, ExactVector, ProofBudget, Quadratic;
 import routing : FezLayout;
 import static_costs : staticCosts;
 import timing_constraints : Constraint, minimize;
-import unitary : Complex64, EigenphaseError, Matrix, cis, controlled, euler, eulerGate, fitsUnitary, qubitEigenbasis,
+import unitary : Complex64, EigenphaseError, Matrix, cis, controlled, denseEigenbasis, euler, eulerGate, fitsUnitary, qubitEigenbasis,
                  piLiteral, poweredMatrixGate, transformEigenphases, unitary, withPhase;
 import std.complex : arg;
 import std.algorithm : canFind, max, min, sort;
@@ -4950,31 +4950,42 @@ private class Frontend {
         auto arguments = gateAngles(stmt);
         Matrix base;
         if (auto custom = stmt.name in poweredDefinitions) {
-            if (custom.wires.length != 1) return false;
+            if (custom.wires.length > 2) return false;
             try { base = gateMatrix(*custom, arguments, new ProofBudget(options.maxInlineStatements)); }
             catch (AnalysisUnavailable) { return false; }
         } else {
-            if (!eulerGate(name) && name != "cu") return false;
+            if (!eulerGate(name) && name != "cu" && !poweredMatrixGate(name)) return false;
             double[] radians;
             foreach (argument; arguments) radians ~= argument.numeric();
             base = name == "cu" ? withPhase(unitary("u3", radians[0 .. 3]), radians[3]) : unitary(name, radians);
         }
-        auto phases = diagonalPhases(stmt, arguments, stmt.name in poweredDefinitions ? base : Matrix.init);
+        const controlled = stmt.modifier.length != 0;
+        const targets = base.size == 2 ? 1 : 2;
+        if (targets == 2 && controlled) return false;
+        Angle[] phases;
         Matrix basis;
-        if (!phases.length) {
-            double[2] spectrum;
-            basis = qubitEigenbasis(base, spectrum);
-            phases = [Angle(spectrum[0]), Angle(spectrum[1])];
+        if (targets == 1) {
+            phases = diagonalPhases(stmt, arguments, stmt.name in poweredDefinitions ? base : Matrix.init);
+            if (!phases.length) {
+                double[2] spectrum;
+                basis = qubitEigenbasis(base, spectrum);
+                foreach (phase; spectrum) phases ~= Angle(phase);
+            }
+        } else {
+            double[] spectrum;
+            try { basis = denseEigenbasis(base, spectrum); }
+            catch (EigenphaseError exc) { throw new SynthesisError(stmt.span, exc.msg); }
+            foreach (phase; spectrum) phases ~= Angle(phase);
         }
         auto replacement = appender!string;
         openRotationBlock(replacement, stmt);
         auto sample = rotationTemporary() ~ "power";
         replacement.put(format!"float[64] %s = float[64](%s);\n"(
             sample, program.source[exponent.span.begin .. exponent.span.end]));
-        const epsilon = options.epsilon / 4;
+        const epsilon = options.epsilon / (2 * phases.length);
         auto precision = rotationPrecision(epsilon);
         if (precision > 1000) throw new SynthesisError(stmt.span, "--eps is too small for runtime angle reduction");
-        string[2] selectors;
+        auto selectors = new string[phases.length];
         foreach (i, phase; phases) {
             auto principal = principalAngle(phase);
             if (principal.exact ? principal.turnsOfPi.isZero() : principal.radians == 0) continue;
@@ -4985,31 +4996,46 @@ private class Frontend {
         size_t[] temporary;
         scope(exit) foreach (offset; temporary) selections.remove(offset);
         auto operands = planGateOperands(stmt, true, temporary);
-        const controlled = stmt.modifier.length != 0;
         replacement.put(operands.loop);
         foreach (lane; 0 .. operands.copies) {
             auto wires = operands.lane;
             if (!wires.length) foreach (operand; stmt.wires) wires ~= wireAt(operand, lane);
-            auto target = wires[$-1 .. $];
-            void fixedGate(string gate, Angle[] args, Wire[] operands) {
-                auto synthesis = Synthesis([], stmt.span, rotationApproximation(options.epsilon / 16));
-                synthesis.lower(gate, "", args, operands);
+            auto target = wires[$-targets .. $];
+            void fixedGate(string gate, Angle[] args, Wire[] operands, string modifier = "", Approximation approx = null) {
+                auto synthesis = Synthesis([], stmt.span, approx);
+                synthesis.lower(gate, modifier, args, operands);
                 writeRotationPrimitives(replacement, stmt.span, synthesis.operations);
             }
             void changeBasis(Matrix matrix) {
-                auto angles = euler(matrix);
-                fixedGate("u3", [angleFromRadians(angles.theta), angleFromRadians(angles.phi),
-                                 angleFromRadians(angles.lambda)], target);
-                fixedGate("gphase", [angleFromRadians(angles.phase)], []);
+                if (matrix.size == 2) {
+                    auto angles = euler(matrix);
+                    fixedGate("u3", [angleFromRadians(angles.theta), angleFromRadians(angles.phi),
+                                     angleFromRadians(angles.lambda)], target, "",
+                              rotationApproximation(options.epsilon / 16));
+                    fixedGate("gphase", [angleFromRadians(angles.phase)], []);
+                    return;
+                }
+                struct Call { string name, modifier; Angle[] angles; Wire[] wires; }
+                Call[] operations;
+                lowerMatrix(matrix, "", target, options.maxInlineStatements, stmt.span,
+                    (gate, modifier, angles, selected) { operations ~= Call(gate, modifier, angles, selected); });
+                // A controlled Euler step can require up to six Rz rotations.
+                auto approx = rotationApproximation(options.epsilon / (32 * max(1, operations.length)));
+                foreach (operation; operations)
+                    fixedGate(operation.name, operation.angles, operation.wires, operation.modifier, approx);
             }
             if (stmt.modifier == "negctrl") fixedGate("x", [], wires[0 .. 1]);
             if (basis.size) changeBasis(basis.conjugateTranspose());
             foreach (i, selector; selectors) {
                 if (!selector.length) continue;
-                if (controlled && i == 0) fixedGate("x", [], target);
-                writeSelectedRotation(replacement, stmt.span, controlled ? "cp" : "gphase",
-                    controlled ? "" : i == 0 ? "negctrl" : "ctrl", wires, 2, epsilon, selector, precision);
-                if (controlled && i == 0) fixedGate("x", [], target);
+                if (wires.length == 2)
+                    foreach (j; 0 .. targets)
+                        if (!(i & (1UL << j))) fixedGate("x", [], target[j .. j+1]);
+                writeSelectedRotation(replacement, stmt.span, wires.length == 2 ? "cp" : "gphase",
+                    wires.length == 2 ? "" : i == 0 ? "negctrl" : "ctrl", wires, 2, epsilon, selector, precision);
+                if (wires.length == 2)
+                    foreach_reverse (j; 0 .. targets)
+                        if (!(i & (1UL << j))) fixedGate("x", [], target[j .. j+1]);
             }
             if (basis.size) changeBasis(basis);
             if (stmt.modifier == "negctrl") fixedGate("x", [], wires[0 .. 1]);
