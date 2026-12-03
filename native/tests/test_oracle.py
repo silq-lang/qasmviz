@@ -102,6 +102,23 @@ class OracleTests(unittest.TestCase):
         ]
         self.check_bases(bases, circuits)
 
+    def test_ion_neutral_atom_and_xy_bases_preserve_unitaries(self):
+        bases = {
+            'tk2': {'u3', 'tk2'},
+            'xxphase-rx': {'rz', 'rx', 'xxphase'},
+            'aqt': {'r', 'rxx'}, 'iqm': {'prx', 'cz'},
+            'quantinuum-h': {'rz', 'phasedx', 'zzphase'},
+            'sqrtiswap-phxz': {'phxz', 'sqrt_iswap', 'sqrt_iswap_inv'},
+            'google-sqrtiswap': {'phxz', 'sqrt_iswap', 'sqrt_iswap_inv'},
+            'google-sycamore': {'phxz', 'syc'}, 'quera-gemini': {'phxz', 'cz'},
+            'ionq-aria': {'gpi', 'gpi2', 'ms'}, 'ionq-forte': {'gpi', 'gpi2', 'zz'},
+        }
+        self.check_bases(bases, [
+            'ry(pi/7) q[2]; U(0.57,pi/3,-0.147) q[0]; cp(0.33) q[0],q[1];',
+            'ccx q[2],q[1],q[0]; cx q[2],q[0]; swap q[0],q[2];',
+            'negctrl @ rx(0.33) q[2],q[1]; negctrl @ gphase(pi/7) q[1];',
+        ])
+
     def check_bases(self, bases, circuits):
         from qiskit import qasm2
         for circuit in circuits:

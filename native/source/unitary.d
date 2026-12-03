@@ -101,20 +101,50 @@ Matrix unitary(string name, const(double)[] args = null) {
             auto c = Complex64(cos(theta / 2), 0), s = Complex64(sin(theta / 2), 0);
             m.data[0 .. 4] = [c, -cis(lambda) * s, cis(phi) * s, cis(phi + lambda) * c];
             return m;
+        case "phasedx", "prx", "r":
+            return unitary("rz", [args[1] * PI]) * unitary("rx", [args[0] * PI]) *
+                   unitary("rz", [-args[1] * PI]);
+        case "phxz":
+            return unitary("rz", [(args[0] + args[2]) * PI]) * unitary("rx", [args[1] * PI]) *
+                   unitary("rz", [-args[0] * PI]);
+        case "gpi", "gpi2":
+            auto phase = 2 * PI * args[0];
+            auto pulse = name == "gpi" ? unitary("x") : unitary("rx", [PI/2]);
+            return unitary("rz", [phase]) * pulse * unitary("rz", [-phase]);
         case "cx", "CX": return controlled(unitary("x"));
         case "cy": return controlled(unitary("y"));
         case "cz": return controlled(unitary("z"));
         case "cp", "cu1": return controlled(unitary("p", args));
-        case "rzz", "rxx":
+        case "xxphase": return unitary("rxx", [args[0] * PI]);
+        case "zzphase": return unitary("rzz", [args[0] * PI]);
+        case "zz": return unitary("rzz", [args[0] * 2 * PI]);
+        case "tk2":
+            return unitary("rzz", args[2 .. 3]) * unitary("ryy", args[1 .. 2]) * unitary("rxx", args[0 .. 1]);
+        case "ms":
+            auto first = unitary("rz", [2 * PI * args[0]]).placed(2, [0]);
+            auto second = unitary("rz", [2 * PI * args[1]]).placed(2, [1]);
+            auto both = first * second;
+            return both * unitary("rxx", [PI / 2]) * both.conjugateTranspose();
+        case "rzz", "rxx", "ryy":
             auto word = Matrix.identity(4);
             foreach (i; 0 .. 4) {
                 if (name == "rzz") word.at(i, i) = cis((i == 0 || i == 3 ? -1 : 1) * args[0] / 2);
                 else {
                     word.at(i, i) = Complex64(cos(args[0] / 2), 0);
-                    word.at(i, i ^ 3) = Complex64(0, -sin(args[0] / 2));
+                    auto sign = name == "ryy" && (i == 0 || i == 3) ? 1 : -1;
+                    word.at(i, i ^ 3) = Complex64(0, sign * sin(args[0] / 2));
                 }
             }
             return word;
+        case "sqrt_iswap", "sqrt_iswap_inv", "syc":
+            auto entangler = Matrix.identity(4);
+            bool sqrtSwap = name != "syc";
+            auto diagonal = sqrtSwap ? 1 / SQRT2 : 0;
+            auto offDiagonal = (name == "sqrt_iswap" ? 1 : -1) * (sqrtSwap ? 1 / SQRT2 : 1);
+            entangler.at(1, 1) = entangler.at(2, 2) = Complex64(diagonal, 0);
+            entangler.at(1, 2) = entangler.at(2, 1) = Complex64(0, offDiagonal);
+            if (!sqrtSwap) entangler.at(3, 3) = cis(-PI / 6);
+            return entangler;
         case "swap", "iswap":
             auto swap = Matrix.identity(4);
             swap.at(1, 1) = swap.at(2, 2) = Complex64(0, 0);

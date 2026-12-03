@@ -2,6 +2,7 @@ module qasm2;
 
 import basis : CliffordBasis, nonstandardCliffords;
 import gates : Primitive, Wire;
+import target : namedTargetGates, targetDefinitions;
 import std.algorithm : canFind;
 import std.array : appender, join;
 import std.format : format;
@@ -16,12 +17,12 @@ final class Qasm2Writer {
     size_t width;
     private typeof(appender!string()) buffer;
     private CliffordBasis canonical;
+    private bool[string] definitions;
     private size_t statements, work;
 
     this(size_t width, size_t[] bitWidths) {
         this.width = width;
         buffer = appender!string();
-        buffer.put("OPENQASM 2.0;\ninclude \"qelib1.inc\";\n");
         if (width) buffer.put(format!"qreg q[%s];\n"(width));
         foreach (i, size; bitWidths) buffer.put(format!"creg %s[%s];\n"(classical(i), size));
     }
@@ -44,7 +45,10 @@ final class Qasm2Writer {
         buffer.put(guard ~ statement ~ ";\n");
     }
 
-    string finish() { return buffer.data; }
+    string finish() {
+        return "OPENQASM 2.0;\ninclude \"qelib1.inc\";\n"
+            ~ targetDefinitions(definitions.keys, true) ~ buffer.data;
+    }
 
     string qubit(size_t wire) { return format!"q[%s]"(wire); }
 
@@ -84,13 +88,6 @@ final class Qasm2Writer {
             case "U": name = "u3"; break;
             case "p": name = "u1"; break;
             case "cp": name = "cu1"; break;
-            case "rxx", "rzz":
-                if (name == "rxx") foreach (wire; wires) gate("h", [wire], [], guard);
-                gate("cx", wires, [], guard);
-                gate("rz", wires[1 .. 2], angles, guard);
-                gate("cx", wires, [], guard);
-                if (name == "rxx") foreach (wire; wires) gate("h", [wire], [], guard);
-                return;
             case "swap":
                 gate("cx", wires, [], guard);
                 gate("cx", [wires[1], wires[0]], [], guard);
@@ -114,7 +111,8 @@ final class Qasm2Writer {
             }
             return;
         }
-        if (!["u3", "u2", "u1", "cx", "id", "x", "y", "z", "h", "s", "sdg", "t", "tdg",
+        if (namedTargetGates.canFind(name)) definitions[name] = true;
+        else if (!["u3", "u2", "u1", "cx", "id", "x", "y", "z", "h", "s", "sdg", "t", "tdg",
               "rx", "ry", "rz", "cz", "cy", "ch", "ccx", "crz", "cu1", "cu3"].canFind(name))
             throw new Qasm2ExportError("unsupported qelib1 gate " ~ name);
         string[] arguments, operands;

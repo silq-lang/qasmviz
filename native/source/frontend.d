@@ -9,7 +9,7 @@ import exact : ArithmeticLimit, Rational;
 import inlining : expandDefinitions;
 import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, signature;
 import syntax;
-import target : NativeTarget, targetDefinitions;
+import target : NativeTarget, namedTargetGates, targetDefinitions;
 import simulation : Statevector;
 import schedule : Clock, Layer, LayerKind, Metric, ScheduleNode;
 import qasm2 : Qasm2Writer, Qasm2ExportError;
@@ -227,9 +227,22 @@ private class Frontend {
     static long primitiveT(Primitive primitive) {
         if (primitive.name == "t" || primitive.name == "tdg") return 1;
         if (primitive.name == "gphase" || cliffordNames.canFind(primitive.name)) return 0;
-        if (!["rx", "ry", "rz", "p", "U", "u3", "u2", "rxx", "rzz"].canFind(primitive.name)) return -1;
+        double[] angles;
+        auto p = primitive.parameters;
+        switch (primitive.name) {
+            case "rx", "ry", "rz", "p", "U", "u3", "u2", "rxx", "ryy", "rzz", "tk2":
+                angles = p; break;
+            case "xxphase", "zzphase": angles = [p[0]*PI]; break;
+            case "zz": angles = [p[0]*2*PI]; break;
+            case "phasedx", "prx", "r": angles = [p[0]*PI, p[1]*PI, -p[1]*PI]; break;
+            case "phxz": angles = [p[1]*PI, -p[0]*PI, (p[0]+p[2])*PI]; break;
+            case "gpi", "gpi2": angles = [p[0]*2*PI, -p[0]*2*PI]; break;
+            case "ms": angles = [p[0]*2*PI, -p[0]*2*PI, p[1]*2*PI, -p[1]*2*PI]; break;
+            case "sqrt_iswap", "sqrt_iswap_inv": return 2;
+            default: return -1;
+        }
         long total;
-        foreach (angle; primitive.parameters) {
+        foreach (angle; angles) {
             double step = cast(double) PI / 4;
             auto turns = angle / step;
             if (!isFinite(turns) || abs(turns) > 1_000_000) return -1;
@@ -982,7 +995,7 @@ private class Frontend {
                     else if (weight) add(counts, "t-count", cast(ulong) weight);
                     addGate(counts, primitive.name, primitive.wires.length, 1);
                     addedGates = true;
-                    if (nonstandardCliffords.canFind(primitive.name) || primitive.name == "rxx" || primitive.name == "rzz")
+                    if (nonstandardCliffords.canFind(primitive.name) || namedTargetGates.canFind(primitive.name))
                         definitionsNeeded[primitive.name] = true;
                 }
             }

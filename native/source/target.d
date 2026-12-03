@@ -5,11 +5,12 @@ import syntax : Span;
 import unitary : Matrix, unitary;
 import std.complex : abs, arg;
 import std.format : format;
-import std.math : PI, atan2, remainder;
+import std.math : PI, abs, atan2, fmod, remainder;
 import std.algorithm : canFind;
+private enum double pi = PI;
 
-private enum Single { u, rzRx, rzSx }
-private enum Pair { cx, cz, ecr, iswap, rxx, rzz }
+private enum Single { u, u3, rzRx, rzSx, phxz, phasedX, prx, r, ion }
+private enum Pair { cx, cz, ecr, iswap, rxx, rzz, tk2, zzphase, xxphase, sqrtIswap, syc, ms, zz }
 
 struct NativeTarget {
     string flag;
@@ -31,6 +32,7 @@ NativeTarget parseTarget(string flag) {
     target.flag = flag;
     switch (flag) {
         case "--cx-u": target.single = Single.u; target.pair = Pair.cx; break;
+        case "--tk2": target.single = Single.u3; target.pair = Pair.tk2; break;
         case "--cx-sx": target.single = Single.rzSx; target.pair = Pair.cx; break;
         case "--cz-sx": target.single = Single.rzSx; target.pair = Pair.cz; break;
         case "--ecr-sx": target.single = Single.rzSx; target.pair = Pair.ecr; break;
@@ -42,6 +44,16 @@ NativeTarget parseTarget(string flag) {
         case "--rzz-rx": target.single = Single.rzRx; target.pair = Pair.rzz; break;
         case "--cx-rx": target.single = Single.rzRx; target.pair = Pair.cx; break;
         case "--cz-rx": target.single = Single.rzRx; target.pair = Pair.cz; break;
+        case "--xxphase-rx": target.single = Single.rzRx; target.pair = Pair.xxphase; break;
+        case "--aqt": target.single = Single.r; target.pair = Pair.rxx; break;
+        case "--iqm": target.single = Single.prx; target.pair = Pair.cz; break;
+        case "--quantinuum-h": target.single = Single.phasedX; target.pair = Pair.zzphase; break;
+        case "--sqrtiswap-phxz", "--google-sqrtiswap":
+            target.single = Single.phxz; target.pair = Pair.sqrtIswap; break;
+        case "--google-sycamore": target.single = Single.phxz; target.pair = Pair.syc; break;
+        case "--quera-gemini": target.single = Single.phxz; target.pair = Pair.cz; break;
+        case "--ionq-aria": target.single = Single.ion; target.pair = Pair.ms; break;
+        case "--ionq-forte": target.single = Single.ion; target.pair = Pair.zz; break;
         default: throw new Exception("unknown native target " ~ flag);
     }
     return target;
@@ -69,52 +81,100 @@ private struct Rebase {
     }
 
     void phase(double value) {
-        value = remainder(value, 2 * cast(double) PI);
+        value = remainder(value, 2 * cast(double) pi);
         if (value) operations ~= Primitive("gphase", [], format!"%.17g"(value), [value]);
+    }
+
+    void equatorial(double angle, double axis, Wire q) {
+        string name = target.single == Single.r ? "r" : target.single == Single.prx ? "prx" : "phasedx";
+        emit(name, [q], [angle / pi, axis / pi]);
+    }
+
+    void ionPulse(string name, double turns, Wire q) {
+        turns = fmod(turns, 1);
+        emit(name, [q], [turns < 0 ? turns + 1 : turns]);
     }
 
     void rz(double angle, Wire q) {
         if (angle == 0) return;
-        if (target.single == Single.u) {
-            emit("U", [q], [0, 0, angle]);
-            phase(-angle / 2);
-        } else emit("rz", [q], [angle]);
+        switch (target.single) {
+            case Single.u, Single.u3:
+                emit(target.single == Single.u ? "U" : "u3", [q], [0, 0, angle]);
+                phase(-angle / 2);
+                break;
+            case Single.phxz: emit("phxz", [q], [0, 0, angle / pi]); break;
+            case Single.r, Single.prx:
+                equatorial(pi, 0, q);
+                equatorial(pi, angle / 2, q);
+                phase(pi);
+                break;
+            case Single.ion:
+                ionPulse("gpi", 0, q);
+                ionPulse("gpi", angle / (4 * pi), q);
+                break;
+            default: emit("rz", [q], [angle]); break;
+        }
     }
 
     void rx(double angle, Wire q) {
         if (angle == 0) return;
-        if (target.single == Single.u) {
-            emit("U", [q], [angle, -PI/2, PI/2]);
-        } else if (target.single == Single.rzRx) {
-            emit("rx", [q], [angle]);
-        } else if (angle == PI / 2) {
-            emit("sx", [q]);
-            phase(-PI / 4);
-        } else if (target.physicalX && angle == PI) {
-            emit("x", [q]);
-            phase(-PI / 2);
-        } else {
-            rz(PI / 2, q);
-            emit("sx", [q]);
-            rz(angle - PI, q);
-            emit("sx", [q]);
-            rz(PI / 2, q);
-            phase(-PI / 2);
+        final switch (target.single) {
+            case Single.u, Single.u3:
+                emit(target.single == Single.u ? "U" : "u3", [q], [angle, -pi/2, pi/2]);
+                break;
+            case Single.rzRx: emit("rx", [q], [angle]); break;
+            case Single.phxz: emit("phxz", [q], [0, angle / pi, 0]); break;
+            case Single.r, Single.prx, Single.phasedX: equatorial(angle, 0, q); break;
+            case Single.ion:
+                if (angle == pi / 2 || angle == -pi / 2) {
+                    ionPulse("gpi2", angle > 0 ? 0 : 0.5, q);
+                } else if (abs(angle) == cast(double) pi) {
+                    ionPulse("gpi", 0, q);
+                    phase(angle > 0 ? -pi / 2 : pi / 2);
+                } else {
+                    ionPulse("gpi2", 0.75, q);
+                    rz(angle, q);
+                    ionPulse("gpi2", 0.25, q);
+                }
+                break;
+            case Single.rzSx:
+                if (angle == pi / 2) {
+                    emit("sx", [q]);
+                    phase(-pi / 4);
+                } else if (target.physicalX && angle == pi) {
+                    emit("x", [q]);
+                    phase(-pi / 2);
+                } else {
+                    rz(pi / 2, q);
+                    emit("sx", [q]);
+                    rz(angle - pi, q);
+                    emit("sx", [q]);
+                    rz(pi / 2, q);
+                    phase(-pi / 2);
+                }
+                break;
         }
     }
 
     void one(Euler operation, Wire q) {
-        if (target.single == Single.u) {
-            emit("U", [q], [operation.theta, operation.phi, operation.lambda]);
+        if (target.single == Single.u || target.single == Single.u3) {
+            emit(target.single == Single.u ? "U" : "u3", [q],
+                 [operation.theta, operation.phi, operation.lambda]);
             phase(operation.phase);
             return;
         }
-        if (operation.theta != 0) {
-            rz(operation.lambda - PI / 2, q);
+        auto z = operation.phi + operation.lambda;
+        if (target.single == Single.phxz) {
+            emit("phxz", [q], [0.5 - operation.lambda / pi, operation.theta / pi, z / pi]);
+        } else if (target.single == Single.prx || target.single == Single.r || target.single == Single.phasedX) {
+            if (operation.theta != 0) equatorial(operation.theta, pi / 2 - operation.lambda, q);
+            rz(z, q);
+        } else if (operation.theta != 0) {
+            rz(operation.lambda - pi / 2, q);
             rx(operation.theta, q);
-            rz(operation.phi + PI / 2, q);
-        } else rz(operation.phi + operation.lambda, q);
-        phase(operation.phase + (operation.phi + operation.lambda) / 2);
+            rz(operation.phi + pi / 2, q);
+        } else rz(z, q);
+        phase(operation.phase + z / 2);
     }
 
     void single(string name, double[] args, Wire q) {
@@ -123,7 +183,7 @@ private struct Rebase {
             case "rx": rx(args[0], q); return;
             case "ry": one(Euler(args[0], 0, 0, 0), q); return;
             case "U", "u3": one(Euler(args[0], args[1], args[2], 0), q); return;
-            case "u2": one(Euler(PI/2, args[0], args[1], 0), q); return;
+            case "u2": one(Euler(pi/2, args[0], args[1], 0), q); return;
             case "p", "u1": rz(args[0], q); phase(args[0] / 2); return;
             case "id":
                 if (target.physicalX) emit(name, [q]);
@@ -149,16 +209,24 @@ private struct Rebase {
 
     void cz(Wire a, Wire b) {
         if (target.pair == Pair.cz) { emit("cz", [a,b]); return; }
+        if (target.pair == Pair.syc) {
+            // SYC is iSWAP inverse times CP(-pi/6). Its sixth power is
+            // CZ times a Z on each wire.
+            foreach (i; 0 .. 6) emit("syc", [a,b]);
+            single("z", [], a);
+            single("z", [], b);
+            return;
+        }
         if (target.pair == Pair.cx || target.pair == Pair.ecr) {
             single("h", [], b);
             cx(a, b);
             single("h", [], b);
             return;
         }
-        rzz(-PI / 2, a, b);
-        rz(PI / 2, a);
-        rz(PI / 2, b);
-        phase(PI / 4);
+        rzz(-pi / 2, a, b);
+        rz(pi / 2, a);
+        rz(pi / 2, b);
+        phase(pi / 4);
     }
 
     void cx(Wire a, Wire b) {
@@ -168,7 +236,7 @@ private struct Rebase {
             single("sxdg", [], b);
             emit("ecr", [a,b]);
             single("x", [], a);
-            phase(PI / 4);
+            phase(pi / 4);
             return;
         }
         single("h", [], b);
@@ -177,28 +245,79 @@ private struct Rebase {
     }
 
     void rzz(double angle, Wire a, Wire b) {
+        if (angle == 0) return;
+        switch (target.pair) {
+            case Pair.tk2: emit("tk2", [a,b], [0, 0, angle]); return;
+            case Pair.zzphase: emit("zzphase", [a,b], [angle / pi]); return;
+            case Pair.zz:
+                auto reduced = remainder(angle, 4 * cast(double) pi);
+                if (reduced < 0) single("x", [], a);
+                auto remaining = abs(reduced) / (2 * pi);
+                while (remaining > 0.25) {
+                    emit("zz", [a,b], [0.25]);
+                    remaining -= 0.25;
+                }
+                if (remaining > 0) emit("zz", [a,b], [remaining]);
+                if (reduced < 0) single("x", [], a);
+                return;
+            case Pair.ms:
+                if (abs(angle) == pi / 2) {
+                    single("h", [], a);
+                    single("h", [], b);
+                    emit("ms", [a,b], [angle > 0 ? 0 : 0.5, 0]);
+                    single("h", [], a);
+                    single("h", [], b);
+                    return;
+                }
+                break;
+            default: break;
+        }
         if (target.pair == Pair.rzz || target.flag == "--ibm-heron-frac") {
-            if (target.flag != "--ibm-heron-frac" || (angle >= 0 && angle <= PI/2)) {
+            if (target.flag != "--ibm-heron-frac" || (angle >= 0 && angle <= pi/2)) {
                 emit("rzz", [a,b], [angle]);
                 return;
             }
         }
-        if (target.pair == Pair.rxx) {
+        if (target.pair == Pair.rxx || target.pair == Pair.xxphase) {
             single("h", [], a);
             single("h", [], b);
-            emit("rxx", [a,b], [angle]);
+            if (target.pair == Pair.rxx) emit("rxx", [a,b], [angle]);
+            else emit("xxphase", [a,b], [angle / pi]);
             single("h", [], a);
             single("h", [], b);
             return;
         }
-        if (target.pair == Pair.iswap) {
-            rx(-PI / 2, b);
-            emit("iswap", [a,b]);
-            single("z", [], a);
-            single("z", [], b);
+        if (target.pair == Pair.sqrtIswap && abs(angle) == pi / 2) {
+            // An X echo cancels the YY term in sqrt-iSWAP. Conjugating by H
+            // on both wires turns the remaining XX rotation into ZZ.
+            auto gate = angle < 0 ? "sqrt_iswap" : "sqrt_iswap_inv";
+            single("h", [], a);
+            single("h", [], b);
+            emit(gate, [a,b]);
+            single("x", [], a);
+            emit(gate, [a,b]);
+            single("x", [], a);
+            single("h", [], a);
+            single("h", [], b);
+            return;
+        }
+        if (target.pair == Pair.iswap || target.pair == Pair.sqrtIswap) {
+            rx(-pi / 2, b);
+            if (target.pair == Pair.iswap) {
+                emit("iswap", [a,b]);
+                single("z", [], a);
+                single("z", [], b);
+            } else {
+                emit("sqrt_iswap_inv", [a,b]);
+                emit("sqrt_iswap_inv", [a,b]);
+            }
             rx(angle, a);
-            emit("iswap", [a,b]);
-            rx(PI / 2, b);
+            if (target.pair == Pair.iswap) emit("iswap", [a,b]);
+            else {
+                emit("sqrt_iswap", [a,b]);
+                emit("sqrt_iswap", [a,b]);
+            }
+            rx(pi / 2, b);
             return;
         }
         cx(a, b);
@@ -260,6 +379,10 @@ private struct Rebase {
                 break;
             case "iswap":
                 if (target.pair == Pair.iswap) emit("iswap", wires);
+                else if (target.pair == Pair.sqrtIswap) {
+                    emit("sqrt_iswap", wires);
+                    emit("sqrt_iswap", wires);
+                }
                 else {
                     single("s", [], wires[0]);
                     single("s", [], wires[1]);
@@ -274,12 +397,14 @@ private struct Rebase {
                     single("sx", [], wires[1]);
                     cx(wires[0], wires[1]);
                     single("x", [], wires[0]);
-                    phase(-PI / 4);
+                    phase(-pi / 4);
                 }
                 break;
             case "rzz": rzz(args[0], wires[0], wires[1]); break;
             case "rxx":
                 if (target.pair == Pair.rxx) emit(name, wires, args);
+                else if (target.pair == Pair.xxphase) emit("xxphase", wires, [args[0] / pi]);
+                else if (target.pair == Pair.tk2) emit("tk2", wires, [args[0], 0, 0]);
                 else {
                     single("h", [], wires[0]);
                     single("h", [], wires[1]);
@@ -298,11 +423,43 @@ private struct Rebase {
     }
 }
 
-string targetDefinitions(string[] names) {
+string targetDefinitions(string[] names, bool qasm2 = false) {
+    auto has = (string name) => names.canFind(name);
+    auto iswapFamily = has("sqrt_iswap") || has("sqrt_iswap_inv") || has("syc");
+    auto yy = iswapFamily || has("ryy") || has("tk2");
+    auto xx = yy || has("rxx") || has("xxphase") || has("ms");
     string output;
-    if (names.canFind("rzz") || names.canFind("rxx"))
+    if (has("rzz") || has("zzphase") || has("zz") || has("tk2"))
         output ~= "gate rzz(theta) a, b { cx a, b; rz(theta) b; cx a, b; }\n";
-    if (names.canFind("rxx"))
-        output ~= "gate rxx(theta) a, b { h a; h b; rzz(theta) a, b; h a; h b; }\n";
+    if (xx) output ~= "gate rxx(theta) a, b { cx a, b; rx(theta) a; cx a, b; }\n";
+    if (yy)
+        output ~= "gate ryy(theta) a, b { sdg a; sdg b; rxx(theta) a, b; s a; s b; }\n";
+    if (has("tk2"))
+        output ~= "gate tk2(x, y, z) a, b { rxx(x) a, b; ryy(y) a, b; rzz(z) a, b; }\n";
+    foreach (name; ["phasedx", "prx", "r"])
+        if (has(name))
+            output ~= "gate " ~ name ~ "(alpha, beta) q { rz(-beta*pi) q; rx(alpha*pi) q; rz(beta*pi) q; }\n";
+    if (has("phxz"))
+        output ~= "gate phxz(a, x, z) q { rz(-a*pi) q; rx(x*pi) q; rz((a+z)*pi) q; }\n";
+    if (has("xxphase")) output ~= "gate xxphase(t) a, b { rxx(t*pi) a, b; }\n";
+    if (has("zzphase")) output ~= "gate zzphase(t) a, b { rzz(t*pi) a, b; }\n";
+    if (has("zz")) output ~= "gate zz(t) a, b { rzz(2*t*pi) a, b; }\n";
+    if (has("sqrt_iswap"))
+        output ~= "gate sqrt_iswap a, b { rxx(-pi/4) a, b; ryy(-pi/4) a, b; }\n";
+    if (has("sqrt_iswap_inv") || has("syc"))
+        output ~= "gate sqrt_iswap_inv a, b { rxx(pi/4) a, b; ryy(pi/4) a, b; }\n";
+    if (has("syc"))
+        output ~= "gate syc a, b { sqrt_iswap_inv a, b; sqrt_iswap_inv a, b; "
+            ~ (qasm2 ? "cu1" : "cp") ~ "(-pi/6) a, b; }\n";
+    if (has("gpi"))
+        output ~= "gate gpi(p) q { rz(-2*p*pi) q; x q; rz(2*p*pi) q; }\n";
+    if (has("gpi2"))
+        output ~= "gate gpi2(p) q { rz(-2*p*pi) q; rx(pi/2) q; rz(2*p*pi) q; }\n";
+    if (has("ms"))
+        output ~= "gate ms(x, y) a, b { rz(-2*x*pi) a; rz(-2*y*pi) b; rxx(pi/2) a, b; "
+            ~ "rz(2*x*pi) a; rz(2*y*pi) b; }\n";
     return output;
 }
+
+enum namedTargetGates = ["rxx", "ryy", "rzz", "tk2", "phasedx", "phxz", "prx", "r",
+    "xxphase", "zzphase", "zz", "sqrt_iswap", "sqrt_iswap_inv", "syc", "gpi", "gpi2", "ms"];

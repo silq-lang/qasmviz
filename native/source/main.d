@@ -56,9 +56,11 @@ int main(string[] args) {
                         options.cliffordT = true;
                         if (flag == "--clifford-t-ext") options.basis = parseBasis(split < 0 ? "all" : value());
                         break;
-                    case "--cx-u", "--cx-sx", "--cz-sx", "--ecr-sx", "--iswap-rx", "--rzz-rx",
+                    case "--cx-u", "--tk2", "--cx-sx", "--cz-sx", "--ecr-sx", "--iswap-rx", "--rzz-rx",
                          "--rxx-rx", "--cx-rx", "--cz-rx", "--ibm-eagle", "--ibm-heron",
-                         "--ibm-heron-frac", "--rigetti":
+                         "--ibm-heron-frac", "--rigetti", "--xxphase-rx", "--aqt", "--iqm",
+                         "--quantinuum-h", "--sqrtiswap-phxz", "--google-sqrtiswap",
+                         "--google-sycamore", "--quera-gemini", "--ionq-aria", "--ionq-forte":
                         if (options.cliffordT || options.hardware.flag.length)
                             throw new Exception("at most one target may be specified");
                         options.hardware = parseTarget(flag);
