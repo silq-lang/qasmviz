@@ -175,6 +175,7 @@ class Expr {
     Expr left, right;
     Type castType;
     Expr castWidth;
+    Expr[] castDimensions;
     Expr[] arguments;
     Statement[] timingBody;
     uint height;
@@ -349,6 +350,15 @@ private struct Parser {
         } else size = expression();
         require("]");
         return size;
+    }
+
+    Expr[] dimensions() {
+        require(",");
+        Expr[] result;
+        do result ~= expression();
+        while (accept(",") && next.text != "]");
+        require("]");
+        return result;
     }
 
     Formal formalType(bool external) {
@@ -694,13 +704,12 @@ private struct Parser {
             if (!readType(keyword.text, result.type))
                 throw new Diagnostic(keyword.span, "expected a scalar or register type");
             result.size = width(result.type);
-            if (!array && !result.constant && result.direction == Direction.local && next.text == "(")
-                return expressionStatement(span, expressionTail(castExpression(keyword, result.type, result.size), 1));
-            if (array) {
-                require(",");
-                do result.dimensions ~= expression();
-                while (accept(",") && next.text != "]");
-                require("]");
+            if (array) result.dimensions = dimensions();
+            if (!result.constant && result.direction == Direction.local && next.text == "(") {
+                auto cast_ = castExpression(keyword, result.type, result.size);
+                cast_.castDimensions = result.dimensions;
+                cast_.span.begin = span.begin;
+                return expressionStatement(span, expressionTail(cast_, 1));
             }
             auto name = identifier();
             result.name = name.text;
@@ -869,6 +878,14 @@ private struct Parser {
             else if (accept("im")) left = new Expr(ExprKind.imaginary, token.span, token.text, left);
         } else if (token.text == "true" || token.text == "false") {
             left = new Expr(ExprKind.boolean, token.span, token.text);
+        } else if (token.text == "array") {
+            require("[");
+            auto element = identifier();
+            if (!readType(element.text, type)) throw new Diagnostic(element.span, "expected an array element type");
+            auto size = width(type);
+            auto shape = dimensions();
+            left = castExpression(element, type, size);
+            left.castDimensions = shape;
         } else if (token.kind == Kind.word && readType(token.text, type)) {
             left = castExpression(token, type, width(type));
         } else if (token.text == "durationof") {

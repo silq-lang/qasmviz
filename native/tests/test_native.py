@@ -730,6 +730,25 @@ a = buf[1,1]; b = buf[1,3]; c = buf[1,4]; d = buf[1,5];
         invalid = source.replace('buf[1,1:2:5]', 'buf[1,2:4]')
         self.assertIn('overlapping mutable', cli(invalid, '--dump', check=False).stderr)
 
+    def test_array_casts_preserve_shape_truncate_elements_and_keep_copies(self):
+        source = HEADER + """def lower(int value) -> int { return value + 1; }
+array[float[64], 2, 2] input_data = {{1.75, -2.25}, {3.5, 4.5}};
+output array[int[8], 2, 2] converted;
+converted = array[int[8], 2, 2](input_data);
+input_data[0,0] = 99.0;
+output float selected;
+selected = array[float[32], 2](converted[0,:])[1];
+output int sum;
+sum = lower(0);
+for int i in array[int,2](input_data[1,:]) { sum += i; }
+array[int[8], 2, 2](input_data);
+"""
+        result = json.loads(cli(source, '--run', '--dump', '--json').stdout)
+        self.assertEqual(result['run']['outputs'], {'converted': [[1, -2], [3, 4]], 'selected': -2, 'sum': 8})
+        self.assertEqual(json.loads(cli(result['qasm3'], '--run', '--json').stdout), result['run'])
+        invalid = HEADER + 'array[int, 3] a={1,2,3}; array[float,2](a);'
+        self.assertIn('same shape and element type', cli(invalid, check=False).stderr)
+
     def test_borrowed_array_rows_capture_runtime_indices_before_other_arguments(self):
         source = HEADER + """def update(mutable array[int, 3] row, int by) { row[0] += by; }
 def change(mutable array[int, 1] index) -> int { index[0] = 0; return 10; }

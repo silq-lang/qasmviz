@@ -257,7 +257,12 @@ private class Expander {
                 auto right = operand(expression.right);
                 return format!"(%s %s %s)"(left, expression.text, right);
             case ExprKind.cast_:
-                return typeText(expression.castType, expression.castWidth, names) ~ "(" ~ operand(expression.left) ~ ")";
+                auto type = typeText(expression.castType, expression.castWidth, names);
+                if (expression.castDimensions.length) {
+                    auto shape = expressionList(expression.castDimensions, names, false);
+                    type = "array[" ~ type ~ ", " ~ shape.join(", ") ~ "]";
+                }
+                return type ~ "(" ~ operand(expression.left) ~ ")";
             case ExprKind.set, ExprKind.aggregate, ExprKind.subscripts:
                 auto list = expressionList(expression.arguments, names, runtime, snapshot).join(", ");
                 return expression.kind == ExprKind.subscripts ? list : "{" ~ list ~ "}";
@@ -702,7 +707,7 @@ private class Expander {
         bool integerType(Type type) { return type == Type.int_ || type == Type.uint_; }
         switch (expression.kind) {
             case ExprKind.integer: return true;
-            case ExprKind.cast_: return integerType(expression.castType);
+            case ExprKind.cast_: return !expression.castDimensions.length && integerType(expression.castType);
             case ExprKind.name:
                 return integerType(names.get(expression.text, Name.init).type);
             case ExprKind.index:
