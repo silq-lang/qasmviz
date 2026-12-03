@@ -442,6 +442,44 @@ if (read(q[0]) == true && read(q[1]) == true) { t q[0]; }
         self.assertEqual(result['expected-counts']['measurements'], {'numerator': 3, 'denominator': 2})
         self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
 
+    def test_end_exits_nested_loops_and_preserves_the_final_wire_order(self):
+        source = HEADER + """qubit[2] q;
+for int i in [0:4] {
+  for int j in [0:3] { x q[0]; end; }
+  t q[0];
+}
+swap q[0],q[1];
+"""
+        result = json.loads(cli(source, '--dump2', '--dump', '--run', '--cost', '--json').stdout)
+        self.assertEqual(result['run']['statevector'][0]['basis'], '10')
+        self.assertEqual(result['gate-count'], {'lower': 1, 'upper': 1})
+        self.assertEqual(result['depth'], 1)
+        self.assertEqual(result['t-count'], {'lower': 0, 'upper': 0})
+        self.assertIn('end;', result['qasm3'])
+        self.assertIn('x q[0];', result['qasm2'])
+        self.assertNotIn('swap', result['qasm2'])
+        declaration = json.loads(cli(HEADER + 'end; qubit[2] q; t q[0];', '--json').stdout)
+        self.assertEqual(declaration['width'], 2)
+        self.assertEqual(declaration['t-count'], {'lower': 0, 'upper': 0})
+
+    def test_end_inside_a_function_terminates_only_the_selected_path(self):
+        source = HEADER + """def stop(qubit p) -> bool { x p; end; }
+qubit[2] q; output bit readout;
+h q[0]; readout = measure q[0];
+if (readout) { if (stop(q[1])) { h q[1]; } }
+t q[1];
+"""
+        result = json.loads(cli(source, '--clifford-t', '--json').stdout)
+        self.assertEqual(result['t-count'], {'lower': 0, 'upper': 1})
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
+        shot = json.loads(cli(source, '--clifford-t', '--run', '--json').stdout)
+        self.assertEqual(shot['statevector'][0]['basis'], '11' if shot['outputs']['readout'] else '00')
+
+        guard_only = HEADER + 'qubit[2] q; h q[0]; bit b=measure q[0]; if(b) end; t q[1];'
+        report = json.loads(cli(guard_only, '--json').stdout)
+        self.assertEqual(report['expected-depths']['depth'], {'numerator': 5, 'denominator': 2})
+        self.assertIn('conditional program termination', cli(guard_only, '--dump2', check=False).stderr)
+
     def test_an_early_return_exits_nested_loops_and_keeps_lexical_bindings(self):
         source = HEADER + """qubit q; const int initial = 1;
 def f(qubit p, int n) -> bit {

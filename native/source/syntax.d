@@ -190,7 +190,7 @@ struct Formal {
     string name;
 }
 
-enum Op { include, declare, assign, measure, reset, barrier, gate, if_, block, for_, while_, break_, continue_, gateDef, subroutine, call, return_, alias_, switch_, delay, box, nop, extern_, cal, defcal, grammar }
+enum Op { include, declare, assign, measure, reset, barrier, gate, if_, block, for_, while_, break_, continue_, end_, gateDef, subroutine, call, return_, alias_, switch_, delay, box, nop, extern_, cal, defcal, grammar }
 struct SwitchArm {
     Expr[] labels;
     Statement[] body;
@@ -568,6 +568,8 @@ private struct Parser {
             result = new Statement(Op.break_, span);
         } else if (accept("continue")) {
             result = new Statement(Op.continue_, span);
+        } else if (accept("end")) {
+            result = new Statement(Op.end_, span);
         } else if (next.text == "{") {
             result = new Statement(Op.block, span);
             result.body = block();

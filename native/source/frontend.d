@@ -109,7 +109,7 @@ private struct Domain {
     }
 }
 
-private enum Flow { normal, break_, continue_ }
+private enum Flow { normal = 1, break_ = 2, continue_ = 4, end_ = 8 }
 
 private class Binding {
     Type type;
@@ -200,7 +200,7 @@ private class Frontend {
     Options options;
     Approximation approximation;
     bool stdgates, addedGates;
-    bool opaquePulses;
+    bool opaquePulses, canTerminate;
     string calibrationLanguage;
     size_t includeEnd;
     bool[string] definitionsNeeded;
@@ -226,6 +226,7 @@ private class Frontend {
     Binding[] outputRegisters;
     bool[string] declaredInputs;
     size_t[][Statement] effectSets;
+    bool[Statement] terminationPoints;
     size_t[BigInt][Statement] switchLabels;
     Induction[Statement] inductions;
     Statement[string] externs;
@@ -271,7 +272,7 @@ private class Frontend {
             if (name !in declaredInputs) throw new Exception("--input refers to undeclared input " ~ name);
         if (options.maxWidth && result.width > options.maxWidth)
             throw new Exception(format!"circuit uses %s qubits, exceeding --width %s"(result.width, options.maxWidth));
-        if (!options.noCancelSwaps && !physicalWidth) {
+        if (!options.noCancelSwaps && !physicalWidth && !canTerminate) {
             auto optimized = cancelSwaps();
             if (optimized.length) {
                 auto next = options;
@@ -292,7 +293,7 @@ private class Frontend {
         }
         logicalWidth = result.width;
         if (options.hardware.layout !is null) result.width = options.hardware.layout.width;
-        if (result.width == 1) singleWireBounds();
+        if (result.width == 1 || canTerminate) countBasedDepthBounds();
         if (result.width <= 65_536) analyzeDepth();
         if (result.dynamic && result.width <= 8 && !options.hardware.flag.length && !opaquePulses) analyzeExpectations();
         if (options.simulate) result.run = simulate();
@@ -1332,7 +1333,7 @@ private class Frontend {
         return arm == stmt.cases.length ? stmt.alternative : stmt.cases[arm].body;
     }
 
-    void switchBounds(Statement stmt, ref Bound[string] counts) {
+    uint switchBounds(Statement stmt, ref Bound[string] counts) {
         result.dynamic = true;
         checkExpr(stmt.value);
         if (!integerExpression(stmt.value)) throw new Diagnostic(stmt.value.span, "switch selector must be an integer");
@@ -1353,146 +1354,176 @@ private class Frontend {
         auto selector = known(stmt.value);
         auto chosen = selector is null ? stmt.cases.length : labels.get(selector.value.numerator, stmt.cases.length);
         bool first = stmt.hasDefault;
+        uint exits;
         foreach (i, arm; stmt.cases) {
             Bound[string] current;
-            nested(arm.body, current);
-            if (selector is null) selected = first ? current : join(selected, current);
-            else if (i == chosen) selected = current;
+            auto flow = nested(arm.body, current);
+            if (selector is null) {
+                selected = first ? current : join(selected, current);
+                exits |= flow;
+            } else if (i == chosen) {
+                selected = current;
+                exits = flow;
+            }
             first = false;
         }
         Bound[string] fallback;
-        nested(stmt.alternative, fallback);
-        if (selector is null) selected = join(selected, fallback);
-        else if (chosen == stmt.cases.length) selected = fallback;
-        append(counts, selected);
-    }
-
-    void block(Statement[] statements, ref Bound[string] counts) {
-        foreach (stmt; statements) {
-            final switch (stmt.op) {
-                case Op.include:
-                    if (scopes.length != 1 || stmt.name != "\"stdgates.inc\"" || stdgates)
-                        throw new Diagnostic(stmt.span, "expected a single global stdgates.inc include");
-                    stdgates = true;
-                    includeEnd = stmt.span.end;
-                    break;
-                case Op.grammar:
-                    if (scopes.length != 1 || calibrationLanguage.length)
-                        throw new Diagnostic(stmt.span, "defcalgrammar requires one global declaration");
-                    calibrationLanguage = stmt.name;
-                    break;
-                case Op.defcal:
-                    if (scopes.length != 1) throw new Diagnostic(stmt.span, "calibration definitions require global scope");
-                    calibrated[stmt.name] = true;
-                    break;
-                case Op.cal:
-                    if (targeted || options.simulate)
-                        throw new Diagnostic(stmt.span, "executing or lowering a calibration block requires a pulse backend");
-                    opaquePulses = true;
-                    add(counts, "t-count", 0);
-                    counts["t-count"].unknownUpper = true;
-                    break;
-                case Op.extern_:
-                    if (scopes.length != 1 || stmt.name in externs || lookup(stmt.name) !is null || recognizedGate(stmt.name))
-                        throw new Diagnostic(stmt.span, "extern requires a unique global name");
-                    foreach (argument; stmt.formals) checkExpr(argument.width);
-                    checkExpr(stmt.size);
-                    externs[stmt.name] = stmt;
-                    break;
-                case Op.call:
-                    auto foreign = externs.get(stmt.name, null);
-                    if (foreign is null || foreign.formals.length != stmt.arguments.length)
-                        throw new Diagnostic(stmt.span, "unresolved call or invalid extern arguments");
-                    foreach (argument; stmt.arguments) checkExpr(argument);
-                    result.dynamic = true;
-                    break;
-                case Op.declare: declare(stmt, counts); break;
-                case Op.alias_: aliasDeclaration(stmt); break;
-                case Op.assign:
-                    auto target = requireBinding(stmt.target);
-                    destinations[stmt] = target;
-                    if (target.type == Type.qubit || target.immutableValue)
-                        throw new Diagnostic(stmt.span, "assignment requires a mutable classical variable");
-                    ++target.writes;
-                    checkExpr(stmt.target.index);
-                    checkExpr(stmt.value);
-                    if (target.bitView.length && !slice(stmt.target.index))
-                        validateBitTargets(stmt.target, target);
-                    if (target.dimensions.length) {
-                        if (stmt.target.index is null) {
-                            if (stmt.name != "=") throw new Diagnostic(stmt.span, "whole-array assignment requires '='");
-                            validateArrayValue(stmt.value, target);
-                        } else validateArrayAddress(stmt.target, target);
-                    } else if (slice(stmt.target.index)) {
-                        auto width = target.type == Type.bit ? (target.array ? target.size : 0) :
-                                     bitAddressable(target.type) ? target.valueWidth : 0;
-                        try {
-                            auto offsets = selectionOffsets(stmt.target.index, width, null);
-                            if (target.bitView.length)
-                                foreach (offset; offsets)
-                                    if (bitAddress(target, offset).register_.immutableValue)
-                                        throw new Diagnostic(stmt.target.span, "cannot write a constant bit through an alias");
-                        }
-                        catch (AnalysisUnavailable) {}
-                    } else if (stmt.target.index !is null && known(stmt.target.index) !is null) {
-                        if (bitAddressable(target.type) && target.valueWidth)
-                            staticOffset(stmt.target.index, target.valueWidth);
-                        else index(stmt.target, target);
-                    }
-                    result.dynamic = true;
-                    break;
-                case Op.measure:
-                    checkMeasurement(stmt.wires[0], stmt.target, stmt.target.name.length != 0);
-                    if (stmt.target.name.length) destinations[stmt] = requireBinding(stmt.target);
-                    add(counts, "measurements", operandSize(stmt.wires[0], Type.qubit));
-                    break;
-                case Op.reset, Op.barrier:
-                    foreach (operand; stmt.wires) {
-                        auto size = operandSize(operand, Type.qubit);
-                        if (stmt.op == Op.reset) add(counts, "resets", size);
-                    }
-                    break;
-                case Op.delay, Op.nop:
-                    foreach (operand; stmt.wires) operandSize(operand, Type.qubit);
-                    if (stmt.op == Op.delay) {
-                        checkTiming(stmt.size);
-                        add(counts, "delays", 1);
-                    }
-                    break;
-                case Op.box:
-                    checkTiming(stmt.size);
-                    nested(stmt.body, counts);
-                    break;
-                case Op.gate: gate(stmt, counts); break;
-                case Op.if_:
-                    result.dynamic = true;
-                    checkExpr(stmt.value);
-                    Bound[string] yes, no;
-                    nested(stmt.body, yes);
-                    nested(stmt.alternative, no);
-                    auto guard = known(stmt.value);
-                    append(counts, guard is null ? join(yes, no) : (guard.value.isZero() ? no : yes));
-                    break;
-                case Op.switch_: switchBounds(stmt, counts); break;
-                case Op.block:
-                    nested(stmt.body, counts);
-                    break;
-                case Op.for_, Op.while_:
-                    loop(stmt, counts);
-                    break;
-                case Op.gateDef, Op.subroutine, Op.return_:
-                    throw new Diagnostic(stmt.span, "unresolved user-defined operation");
-                case Op.break_, Op.continue_:
-                    if (!loopDepth) throw new Diagnostic(stmt.span, "loop control requires an enclosing loop");
-                    break;
-            }
+        auto fallbackFlow = nested(stmt.alternative, fallback);
+        if (selector is null) {
+            selected = join(selected, fallback);
+            exits |= fallbackFlow;
+        } else if (chosen == stmt.cases.length) {
+            selected = fallback;
+            exits = fallbackFlow;
         }
+        append(counts, selected);
+        return exits;
     }
 
-    void nested(Statement[] body, ref Bound[string] counts) {
+    uint block(Statement[] statements, ref Bound[string] counts) {
+        uint exits = Flow.normal;
+        foreach (stmt; statements) {
+            uint next;
+            if (exits == Flow.normal) next = compileStatement(stmt, counts);
+            else {
+                Bound[string] optional;
+                next = compileStatement(stmt, optional);
+                if (exits & Flow.normal) {
+                    foreach (ref bound; optional) bound.lower = 0;
+                    append(counts, optional);
+                }
+            }
+            if (next & Flow.end_) terminationPoints[stmt] = true;
+            if (exits & Flow.normal) exits = (exits & ~Flow.normal) | next;
+        }
+        return exits;
+    }
+
+    uint compileStatement(Statement stmt, ref Bound[string] counts) {
+        final switch (stmt.op) {
+            case Op.include:
+                if (scopes.length != 1 || stmt.name != "\"stdgates.inc\"" || stdgates)
+                    throw new Diagnostic(stmt.span, "expected a single global stdgates.inc include");
+                stdgates = true;
+                includeEnd = stmt.span.end;
+                break;
+            case Op.grammar:
+                if (scopes.length != 1 || calibrationLanguage.length)
+                    throw new Diagnostic(stmt.span, "defcalgrammar requires one global declaration");
+                calibrationLanguage = stmt.name;
+                break;
+            case Op.defcal:
+                if (scopes.length != 1) throw new Diagnostic(stmt.span, "calibration definitions require global scope");
+                calibrated[stmt.name] = true;
+                break;
+            case Op.cal:
+                if (targeted || options.simulate)
+                    throw new Diagnostic(stmt.span, "executing or lowering a calibration block requires a pulse backend");
+                opaquePulses = true;
+                add(counts, "t-count", 0);
+                counts["t-count"].unknownUpper = true;
+                break;
+            case Op.extern_:
+                if (scopes.length != 1 || stmt.name in externs || lookup(stmt.name) !is null || recognizedGate(stmt.name))
+                    throw new Diagnostic(stmt.span, "extern requires a unique global name");
+                foreach (argument; stmt.formals) checkExpr(argument.width);
+                checkExpr(stmt.size);
+                externs[stmt.name] = stmt;
+                break;
+            case Op.call:
+                auto foreign = externs.get(stmt.name, null);
+                if (foreign is null || foreign.formals.length != stmt.arguments.length)
+                    throw new Diagnostic(stmt.span, "unresolved call or invalid extern arguments");
+                foreach (argument; stmt.arguments) checkExpr(argument);
+                result.dynamic = true;
+                break;
+            case Op.declare: declare(stmt, counts); break;
+            case Op.alias_: aliasDeclaration(stmt); break;
+            case Op.assign:
+                auto target = requireBinding(stmt.target);
+                destinations[stmt] = target;
+                if (target.type == Type.qubit || target.immutableValue)
+                    throw new Diagnostic(stmt.span, "assignment requires a mutable classical variable");
+                ++target.writes;
+                checkExpr(stmt.target.index);
+                checkExpr(stmt.value);
+                if (target.bitView.length && !slice(stmt.target.index))
+                    validateBitTargets(stmt.target, target);
+                if (target.dimensions.length) {
+                    if (stmt.target.index is null) {
+                        if (stmt.name != "=") throw new Diagnostic(stmt.span, "whole-array assignment requires '='");
+                        validateArrayValue(stmt.value, target);
+                    } else validateArrayAddress(stmt.target, target);
+                } else if (slice(stmt.target.index)) {
+                    auto width = target.type == Type.bit ? (target.array ? target.size : 0) :
+                                 bitAddressable(target.type) ? target.valueWidth : 0;
+                    try {
+                        auto offsets = selectionOffsets(stmt.target.index, width, null);
+                        if (target.bitView.length)
+                            foreach (offset; offsets)
+                                if (bitAddress(target, offset).register_.immutableValue)
+                                    throw new Diagnostic(stmt.target.span, "cannot write a constant bit through an alias");
+                    }
+                    catch (AnalysisUnavailable) {}
+                } else if (stmt.target.index !is null && known(stmt.target.index) !is null) {
+                    if (bitAddressable(target.type) && target.valueWidth)
+                        staticOffset(stmt.target.index, target.valueWidth);
+                    else index(stmt.target, target);
+                }
+                result.dynamic = true;
+                break;
+            case Op.measure:
+                checkMeasurement(stmt.wires[0], stmt.target, stmt.target.name.length != 0);
+                if (stmt.target.name.length) destinations[stmt] = requireBinding(stmt.target);
+                add(counts, "measurements", operandSize(stmt.wires[0], Type.qubit));
+                break;
+            case Op.reset, Op.barrier:
+                foreach (operand; stmt.wires) {
+                    auto size = operandSize(operand, Type.qubit);
+                    if (stmt.op == Op.reset) add(counts, "resets", size);
+                }
+                break;
+            case Op.delay, Op.nop:
+                foreach (operand; stmt.wires) operandSize(operand, Type.qubit);
+                if (stmt.op == Op.delay) {
+                    checkTiming(stmt.size);
+                    add(counts, "delays", 1);
+                }
+                break;
+            case Op.box:
+                checkTiming(stmt.size);
+                return nested(stmt.body, counts);
+            case Op.gate: gate(stmt, counts); break;
+            case Op.if_:
+                result.dynamic = true;
+                checkExpr(stmt.value);
+                Bound[string] yes, no;
+                auto yesFlow = nested(stmt.body, yes);
+                auto noFlow = nested(stmt.alternative, no);
+                auto guard = known(stmt.value);
+                append(counts, guard is null ? join(yes, no) : (guard.value.isZero() ? no : yes));
+                return guard is null ? yesFlow | noFlow : (guard.value.isZero() ? noFlow : yesFlow);
+            case Op.switch_: return switchBounds(stmt, counts);
+            case Op.block:
+                return nested(stmt.body, counts);
+            case Op.for_, Op.while_:
+                return loop(stmt, counts);
+            case Op.gateDef, Op.subroutine, Op.return_:
+                throw new Diagnostic(stmt.span, "unresolved user-defined operation");
+            case Op.break_, Op.continue_:
+                if (!loopDepth) throw new Diagnostic(stmt.span, "loop control requires an enclosing loop");
+                return stmt.op == Op.break_ ? Flow.break_ : Flow.continue_;
+            case Op.end_:
+                canTerminate = result.dynamic = true;
+                return Flow.end_;
+        }
+        return Flow.normal;
+    }
+
+    uint nested(Statement[] body, ref Bound[string] counts) {
         scopes.length += 1;
         scope(exit) scopes.length -= 1;
-        block(body, counts);
+        return block(body, counts);
     }
 
     Domain domain(Statement stmt, Shot shot = null) {
@@ -1524,7 +1555,7 @@ private class Frontend {
         return result;
     }
 
-    void loop(Statement stmt, ref Bound[string] counts) {
+    uint loop(Statement stmt, ref Bound[string] counts) {
         result.dynamic = true;
         ++loopDepth;
         scopes.length += 1;
@@ -1533,6 +1564,9 @@ private class Frontend {
             scopes.length -= 1;
         }
         Bound[string] body;
+        uint flow;
+        bool certainEntry, finite;
+        ulong visits;
         if (stmt.op == Op.while_) {
             checkExpr(stmt.value);
             auto guard = known(stmt.value);
@@ -1548,15 +1582,16 @@ private class Frontend {
                 counter.domain = affine.iterations;
                 if (!affine.iterations.length && targeted) {
                     edits ~= Edit(stmt.span, stmt.needsBraces ? "{}" : "");
-                    return;
+                    return Flow.normal;
                 }
-                block(stmt.body, body);
-                if (!affine.iterations.length) return;
-                multiplyCounts(body, affine.iterations.length, false, false);
+                flow = block(stmt.body, body);
+                visits = affine.iterations.length;
+                if (!visits) return Flow.normal;
+                certainEntry = finite = true;
             } else {
-                block(stmt.body, body);
-                if (guard !is null && guard.value.isZero()) return;
-                multiplyCounts(body, 0, true, true);
+                flow = block(stmt.body, body);
+                if (guard !is null && guard.value.isZero()) return Flow.normal;
+                certainEntry = guard !is null;
             }
         } else {
             checkExpr(stmt.first);
@@ -1586,15 +1621,29 @@ private class Frontend {
             // iteration is unnecessary because no gate can execute.
             if (iterator.domain.known && iterator.domain.length == 0 && targeted) {
                 edits ~= Edit(stmt.span, stmt.needsBraces ? "{}" : "");
-                return;
+                return Flow.normal;
             }
             scopes[$-1][stmt.name] = iterator;
             destinations[stmt] = iterator;
-            block(stmt.body, body);
-            if (iterator.domain.known && iterator.domain.length == 0) return;
-            multiplyCounts(body, iterator.domain.length, !iterator.domain.known, mayExit(stmt.body));
+            flow = block(stmt.body, body);
+            finite = iterator.domain.known;
+            visits = iterator.domain.length;
+            if (finite && !visits) return Flow.normal;
+            certainEntry = finite;
         }
+        const repeats = (flow & (Flow.normal | Flow.continue_)) != 0;
+        if (!repeats) {
+            finite = true;
+            visits = 1;
+        }
+        auto exitsEarly = (flow & (Flow.break_ | Flow.end_)) != 0;
+        auto first = certainEntry && (!finite || exitsEarly) ? body.dup : null;
+        multiplyCounts(body, visits, !finite, !certainEntry || exitsEarly);
+        foreach (key, interval; first) body[key].lower = max(body[key].lower, interval.lower);
         append(counts, body);
+        uint exits = flow & Flow.end_;
+        if (!certainEntry || flow & Flow.break_ || finite && repeats) exits |= Flow.normal;
+        return exits;
     }
 
     static bool writesName(Statement[] statements, string name) {
@@ -1700,12 +1749,11 @@ private class Frontend {
             throw new Diagnostic(span, "loop value is outside the declared integer width");
     }
 
-    static bool mayExit(Statement[] body) {
+    static bool mayExit(Statement[] body, bool includeEnd = true) {
         foreach (stmt; body) {
-            if (stmt.op == Op.break_ || stmt.op == Op.continue_) return true;
-            if ((stmt.op == Op.if_ || stmt.op == Op.block || stmt.op == Op.switch_ || stmt.op == Op.box) &&
-                (mayExit(stmt.body) || mayExit(stmt.alternative))) return true;
-            foreach (arm; stmt.cases) if (mayExit(arm.body)) return true;
+            if (stmt.op == Op.break_ || stmt.op == Op.continue_ || (includeEnd && stmt.op == Op.end_)) return true;
+            if (mayExit(stmt.body, includeEnd) || mayExit(stmt.alternative, includeEnd)) return true;
+            foreach (arm; stmt.cases) if (mayExit(arm.body, includeEnd)) return true;
         }
         return false;
     }
@@ -2176,7 +2224,7 @@ private class Frontend {
                           "denominator": JSONValue(value.rational.denominator.toLong())]);
     }
 
-    void singleWireBounds() {
+    void countBasedDepthBounds() {
         auto total = Bound.init;
         foreach (name; ["gate-count", "measurements", "resets", "delays"]) {
             auto bound = result.counts.get(name, Bound.init);
@@ -2184,8 +2232,10 @@ private class Frontend {
             total.unknownUpper |= bound.unknownUpper || bound.upper > ulong.max - total.upper;
             total.upper = saturatedAdd(total.upper, bound.upper);
         }
-        result.depthBounds = ["depth": total, "t-depth": result.counts.get("t-count", Bound.init),
-                              "2q-depth": Bound.init];
+        auto t = result.counts.get("t-count", Bound.init);
+        auto two = result.counts.get("2q-count", Bound.init);
+        if (result.width != 1) total.lower = t.lower = two.lower = 0;
+        result.depthBounds = ["depth": total, "t-depth": t, "2q-depth": two];
     }
 
     static immutable depthNames = ["depth", "t-depth", "2q-depth"];
@@ -2261,6 +2311,17 @@ private class Frontend {
         }
         add(stmt);
         return effectSets[stmt] = set.keys;
+    }
+
+    void syncGuard(Statement stmt, Shot shot) {
+        if (shot.exact is null) return;
+        auto wires = affected(stmt);
+        if (stmt in terminationPoints) {
+            // A guard that can end the program also controls later gates outside its scope.
+            wires = new size_t[result.width];
+            foreach (i, ref wire; wires) wire = i;
+        }
+        shot.clock.sync(wires, guardBits(stmt.value, shot));
     }
 
     Layer[] gateLayers(size_t[] actual, Primitive[] lowered, bool tUnknown = false) {
@@ -2364,10 +2425,15 @@ private class Frontend {
     ScheduleNode[] schedule(Statement[] statements, Shot statics, bool arm = false) {
         ScheduleNode[] output;
         foreach (stmt; statements) {
+            if (statics.flow == Flow.end_) break;
             spendSchedule();
             ScheduleNode node;
             switch (stmt.op) {
                 case Op.include, Op.alias_, Op.nop, Op.extern_, Op.grammar, Op.defcal: break;
+                case Op.end_:
+                    if (arm) throw new AnalysisUnavailable();
+                    statics.flow = Flow.end_;
+                    break;
                 case Op.declare:
                     if (!stmt.wires.length) {
                         if (!stmt.constant && (stmt.type == Type.bit || stmt.type == Type.bool_))
@@ -2523,13 +2589,14 @@ private class Frontend {
                     break;
                 case Op.for_:
                     auto space = domain(stmt, statics);
-                    if (!space.known || space.length > 64 || mayExit(stmt.body))
+                    if (!space.known || space.length > 64 || mayExit(stmt.body, false))
                         throw new AnalysisUnavailable();
                     auto iterator = destinations.get(stmt, null);
                     if (iterator is null && space.length) throw new AnalysisUnavailable();
                     foreach (i; 0 .. space.length) {
                         statics.values[iterator] = new Number(Rational(space.at(i), BigInt(1)));
                         output ~= schedule(stmt.body, statics, arm);
+                        if (statics.flow == Flow.end_) break;
                     }
                     break;
                 case Op.while_:
@@ -2694,11 +2761,11 @@ private class Frontend {
         foreach (stmt; statements) {
             Shot[] next;
             foreach (shot; paths) {
-                if (++executed > 65536) throw new AnalysisUnavailable();
                 if (shot.flow != Flow.normal) {
                     next ~= shot;
                     continue;
                 }
+                if (++executed > 65536) throw new AnalysisUnavailable();
                 final switch (stmt.op) {
                     case Op.include, Op.alias_, Op.nop, Op.extern_, Op.grammar, Op.defcal: break;
                     case Op.barrier:
@@ -2752,14 +2819,14 @@ private class Frontend {
                         break;
                     case Op.if_:
                         auto test = known(stmt.value, shot);
-                        if (shot.exact !is null) shot.clock.sync(affected(stmt), guardBits(stmt.value, shot));
+                        syncGuard(stmt, shot);
                         if (test is null) throw new AnalysisUnavailable();
                         next ~= execute(test.value.isZero() ? stmt.alternative : stmt.body, [shot]);
                         continue;
                     case Op.switch_:
                         auto selector = known(stmt.value, shot);
                         if (selector is null) throw new AnalysisUnavailable();
-                        if (shot.exact !is null) shot.clock.sync(affected(stmt), guardBits(stmt.value, shot));
+                        syncGuard(stmt, shot);
                         next ~= execute(selectArm(stmt, selector.value.numerator), [shot]);
                         continue;
                     case Op.for_, Op.while_:
@@ -2776,6 +2843,9 @@ private class Frontend {
                         break;
                     case Op.continue_:
                         shot.flow = Flow.continue_;
+                        break;
+                    case Op.end_:
+                        shot.flow = Flow.end_;
                         break;
                     case Op.block:
                         next ~= execute(stmt.body, [shot]);
@@ -2854,7 +2924,7 @@ private class Frontend {
                     shot.values[iterator] = new Number(Rational(value, BigInt(1)));
                 } else {
                     auto guard = known(stmt.value, shot);
-                    if (shot.exact !is null) shot.clock.sync(affected(stmt), guardBits(stmt.value, shot));
+                    syncGuard(stmt, shot);
                     if (guard is null) throw new AnalysisUnavailable();
                     if (guard.value.isZero()) {
                         done ~= shot;
@@ -2865,9 +2935,12 @@ private class Frontend {
             }
             current = [];
             foreach (shot; execute(stmt.body, enter)) {
-                if (shot.flow == Flow.break_) done ~= shot;
-                else current ~= shot;
-                shot.flow = Flow.normal;
+                if (shot.flow == Flow.end_) done ~= shot;
+                else {
+                    if (shot.flow == Flow.break_) done ~= shot;
+                    else current ~= shot;
+                    shot.flow = Flow.normal;
+                }
             }
             if (!current.length) break;
         }
@@ -3336,7 +3409,7 @@ private class Frontend {
                         block(stmt.body);
                         diagram.note("End box", wires);
                         break;
-                    case Op.assign, Op.break_, Op.continue_:
+                    case Op.assign, Op.break_, Op.continue_, Op.end_:
                         diagram.note(text(stmt.span));
                         break;
                     default: break;
@@ -3467,10 +3540,15 @@ private class Frontend {
 
     void exportBlock(Statement[] statements, Shot statics, Qasm2Writer writer, string guard = "") {
         foreach (stmt; statements) {
+            if (statics.flow == Flow.end_) return;
             writer.step();
             final switch (stmt.op) {
                 case Op.include, Op.alias_, Op.nop:
                     break;
+                case Op.end_:
+                    if (guard.length) throw new Qasm2ExportError("OpenQASM 2 cannot express conditional program termination");
+                    statics.flow = Flow.end_;
+                    return;
                 case Op.extern_, Op.call:
                     throw new Qasm2ExportError("OpenQASM 2 cannot represent extern declarations or calls");
                 case Op.grammar, Op.cal, Op.defcal:
@@ -3534,7 +3612,7 @@ private class Frontend {
                     break;
                 case Op.for_:
                     auto space = domain(stmt, statics);
-                    if (!space.known || space.length > 65_536 || mayExit(stmt.body))
+                    if (!space.known || space.length > 65_536 || mayExit(stmt.body, false))
                         throw new Qasm2ExportError("a for loop must have a bounded domain and no break or continue");
                     auto iterator = destinations.get(stmt, null);
                     foreach (i; 0 .. space.length) {
@@ -3542,6 +3620,7 @@ private class Frontend {
                         if (iterator is null) throw new Qasm2ExportError("unresolved for loop iterator");
                         statics.values[iterator] = new Number(Rational(space.at(i), BigInt(1)));
                         exportBlock(stmt.body, statics, writer, guard);
+                        if (statics.flow == Flow.end_) break;
                     }
                     break;
                 case Op.if_:

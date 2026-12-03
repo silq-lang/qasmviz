@@ -397,8 +397,9 @@ private class Expander {
                     line("}");
                     if (frame.finished.length && containsReturn(stmt.body)) line("if (" ~ frame.finished ~ ") { break; }");
                     break;
-                case Op.break_, Op.continue_:
-                    line(stmt.op == Op.break_ ? "break;" : "continue;");
+                case Op.break_: line("break;"); break;
+                case Op.continue_: line("continue;"); break;
+                case Op.end_: line("end;");
                     break;
             }
         }
@@ -432,7 +433,7 @@ private class Expander {
 
     static bool alwaysReturns(Statement[] statements) {
         foreach (stmt; statements) {
-            if (stmt.op == Op.return_) return true;
+            if (stmt.op == Op.return_ || stmt.op == Op.end_) return true;
             if (stmt.op == Op.block && alwaysReturns(stmt.body)) return true;
             if (stmt.op == Op.if_ && alwaysReturns(stmt.body) && alwaysReturns(stmt.alternative)) return true;
             if (stmt.op == Op.switch_ && stmt.hasDefault && alwaysReturns(stmt.alternative)) {
