@@ -151,6 +151,12 @@ private struct TimedBlock {
     bool[size_t] wires;
 }
 
+private struct IntegerComparison {
+    Binding variable;
+    Number* limit;
+    string relation;
+}
+
 private class Binding {
     Type type;
     size_t size = 1, first, valueWidth, readySlot, exportIndex;
@@ -1885,11 +1891,43 @@ private class Frontend {
         return left;
     }
 
-    ValueDomains branch(Statement[] body, ref Bound[string] counts, out uint exits) {
+    ValueDomains branch(Statement[] body, ref Bound[string] counts, out uint exits,
+                        Expr condition = null, bool positive = true) {
         if (!inferGateValues) {
             exits = nested(body, counts);
             return null;
         }
+        struct PreviousDomain { Binding iterator; Domain domain; }
+        PreviousDomain[] narrowed;
+        scope(exit) foreach_reverse (change; narrowed) change.iterator.domain = change.domain;
+
+        void assume(Expr test, bool whenTrue) {
+            if (test is null) return;
+            if (test.kind == ExprKind.unary && test.text == "!") {
+                assume(test.left, !whenTrue);
+                return;
+            }
+            if (test.kind == ExprKind.binary && (whenTrue && test.text == "&&" || !whenTrue && test.text == "||")) {
+                assume(test.left, whenTrue);
+                assume(test.right, whenTrue);
+                return;
+            }
+            IntegerComparison relation;
+            try { relation = integerComparison(test); }
+            catch (Diagnostic) { return; }
+            catch (ArithmeticLimit) { return; }
+            auto iterator = relation.variable;
+            if (iterator is null || !iterator.iterator) return;
+            auto original = iterator.domain;
+            if (!original.known || !original.complete || !original.length || original.values.length) return;
+            auto reduced = restrictDomain(original, relation, whenTrue);
+            if (reduced.length != original.length) {
+                narrowed ~= PreviousDomain(iterator, original);
+                iterator.domain = reduced;
+            }
+        }
+        assume(condition, positive);
+
         // Snapshot only bindings written by this arm.
         branchValues ~= cast(ValueDomains)null;
         exits = nested(body, counts);
@@ -2176,8 +2214,8 @@ private class Frontend {
                 checkExpr(stmt.value);
                 Bound[string] yes, no;
                 uint yesFlow, noFlow;
-                auto yesValues = branch(stmt.body, yes, yesFlow);
-                auto noValues = branch(stmt.alternative, no, noFlow);
+                auto yesValues = branch(stmt.body, yes, yesFlow, stmt.value);
+                auto noValues = branch(stmt.alternative, no, noFlow, stmt.value, false);
                 auto guard = known(stmt.value);
                 auto inferred = guard is null ? joinDomains(yesValues, noValues) : (guard.zero ? noValues : yesValues);
                 foreach (binding, values; inferred) setInferred(binding, values);
@@ -2452,11 +2490,10 @@ private class Frontend {
         return number !is null && !number.inPi && !number.timing && !number.fractional && number.value.isInteger();
     }
 
-    Induction induction(Statement stmt) {
-        auto guard = stmt.value;
-        if (!stmt.body.length || guard.kind != ExprKind.binary || mayExit(stmt.body)) return Induction.init;
+    IntegerComparison integerComparison(Expr guard) {
+        if (guard.kind != ExprKind.binary) return IntegerComparison.init;
         auto relation = guard.text;
-        if (!["==", "!=", "<", "<=", ">", ">="].canFind(relation)) return Induction.init;
+        if (!["==", "!=", "<", "<=", ">", ">="].canFind(relation)) return IntegerComparison.init;
         auto variable = guard.left;
         auto limit = known(guard.right);
         if (limit is null) {
@@ -2470,8 +2507,65 @@ private class Frontend {
                 default: break;
             }
         }
-        if (variable.kind != ExprKind.name || !exactInteger(limit)) return Induction.init;
+        if (variable.kind != ExprKind.name || !exactInteger(limit)) return IntegerComparison.init;
         auto counter = reads.get(variable, null);
+        return counter !is null && integerType(counter.type) ?
+            IntegerComparison(counter, limit, relation) : IntegerComparison.init;
+    }
+
+    static Domain restrictDomain(Domain original, IntegerComparison comparison, bool positive) {
+        auto last = original.first + original.step * (original.length - 1);
+        auto base = min(original.first, last);
+        auto lower = base, upper = max(original.first, last);
+        auto bound = comparison.limit.value.numerator;
+        if (comparison.limit.unsignedInt && lower < 0 || comparison.variable.type == Type.uint_ && bound < 0)
+            return original;
+        switch (comparison.relation) {
+            case "<":
+                if (positive) upper = min(upper, bound - 1);
+                else lower = max(lower, bound);
+                break;
+            case "<=":
+                if (positive) upper = min(upper, bound);
+                else lower = max(lower, bound + 1);
+                break;
+            case ">":
+                if (positive) lower = max(lower, bound + 1);
+                else upper = min(upper, bound);
+                break;
+            case ">=":
+                if (positive) lower = max(lower, bound);
+                else upper = min(upper, bound - 1);
+                break;
+            case "==", "!=":
+                if ((comparison.relation == "==") == positive) {
+                    lower = max(lower, bound);
+                    upper = min(upper, bound);
+                } else if (bound == lower) ++lower;
+                else if (bound == upper) --upper;
+                break;
+            default: assert(0);
+        }
+        if (upper < lower) {
+            original.length = 0;
+            return original;
+        }
+        auto stride = original.step > 0 ? original.step : -original.step;
+        auto from = (lower - base + stride - 1) / stride;
+        auto until = (upper - base) / stride;
+        if (until < from) original.length = 0;
+        else {
+            auto count = until - from + 1;
+            original.length = count.getDigit!ulong(0);
+            original.first = base + stride * (original.step > 0 ? from : until);
+        }
+        return original;
+    }
+
+    Induction induction(Statement stmt) {
+        if (!stmt.body.length || mayExit(stmt.body)) return Induction.init;
+        auto comparison = integerComparison(stmt.value);
+        auto counter = comparison.variable;
         if (counter is null || counter.writes || counter.declarationLoop + 1 != loopDepth ||
             !exactInteger(counter.initializer)) return Induction.init;
         auto update = stmt.body[$-1];
@@ -2495,18 +2589,18 @@ private class Frontend {
         auto constant = known(stepExpression);
         if (!exactInteger(constant) || constant.value.isZero()) return Induction.init;
         auto step = operation == "+=" ? constant.value.numerator : -constant.value.numerator;
-        auto first = counter.initializer.value.numerator, stop = limit.value.numerator;
+        auto first = counter.initializer.value.numerator, stop = comparison.limit.value.numerator;
         BigInt count = BigInt(0);
-        switch (relation) {
+        switch (comparison.relation) {
             case "<", "<=":
-                if (relation == "<=") ++stop;
+                if (comparison.relation == "<=") ++stop;
                 if (first < stop) {
                     if (step < 0) return Induction.init;
                     count = (stop - first + step - 1) / step;
                 }
                 break;
             case ">", ">=":
-                if (relation == ">=") --stop;
+                if (comparison.relation == ">=") --stop;
                 if (first > stop) {
                     if (step > 0) return Induction.init;
                     count = (first - stop - step - 1) / -step;

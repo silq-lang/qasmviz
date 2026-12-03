@@ -508,6 +508,26 @@ for int i in [1:128] { if (m) { t q[i]; } }
         failure = cli(bad, '--clifford-t', '--dump', check=False)
         self.assertRegex(failure.stderr, r'index (?:is )?out of range')
 
+    def test_loop_guards_limit_indices_in_their_respective_arms(self):
+        source = HEADER + """qubit[3] q;
+for int i in [5:-1:-5] {
+    if (i>=2) { if (i==3) { x q[i-3]; } }
+    else { if (-2<=i) { x q[i]; } }
+}"""
+        report = json.loads(cli(source, '--clifford-t', '--max-loop-variants=1',
+                                '--dump', '--run', '--json').stdout)
+        self.assertIn('h q[i];', report['qasm3'])
+        self.assertEqual([entry['basis'] for entry in report['run']['statevector']], ['001'])
+
+    def test_loop_guard_limits_the_angle_specialization_budget(self):
+        source = HEADER + """qubit q; x q;
+for int i in [1:10] { if (i<=2) { p(i*pi/4) q; } }
+"""
+        result = json.loads(cli(source, '--clifford-t', '--max-loop-variants=2', '--run', '--json').stdout)
+        state, = result['statevector']
+        self.assertAlmostEqual(state['re'], -2 ** -0.5)
+        self.assertAlmostEqual(state['im'], 2 ** -0.5)
+
     def test_while_and_break_execute_their_guards_on_each_iteration(self):
         source = HEADER + """qubit q; bit m;
 x q; m = measure q;
