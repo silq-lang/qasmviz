@@ -184,6 +184,11 @@ struct Reference {
 
 bool isPhysical(string name) { return name.length && name[0] == '$'; }
 
+Expr[] axes(Expr subscript) {
+    if (subscript is null) return [];
+    return subscript.kind == ExprKind.subscripts ? subscript.arguments : [subscript];
+}
+
 enum ArrayAccess { none, readonly_, mutable_ }
 struct Formal {
     Type type;

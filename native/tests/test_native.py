@@ -597,6 +597,34 @@ result = 1000*b[0] + 100*b[1] + 10*b[2] + b[3];
         invalid = source.replace('array[int, 4] b', 'array[int, 3] b')
         self.assertIn('same shape and element type', cli(invalid, '--dump', check=False).stderr)
 
+    def test_array_subroutines_borrow_strided_sections_without_copying(self):
+        source = HEADER + """def add(mutable array[int, #dim=1] data) {
+  for int i in [0:sizeof(data)-1] { data[i] += 10; }
+}
+def forward(mutable array[int, 3] data) { add(data[2:-1:1]); }
+def separate(mutable array[int, 3] even, mutable array[int, 3] odd) {
+  even[-1] += 100;
+  odd[1] += 1000;
+}
+array[int, 2, 6] buf = {{0,0,0,0,0,0},{1,2,3,4,5,6}};
+forward(buf[1,5:-2:1]);
+separate(buf[1,0:2:4], buf[1,1:2:5]);
+output int a; output int b; output int c; output int d;
+a = buf[1,1]; b = buf[1,3]; c = buf[1,4]; d = buf[1,5];
+"""
+        result = json.loads(cli(source, '--run', '--dump', '--json').stdout)
+        self.assertEqual(result['run']['outputs'], {'a': 12, 'b': 1014, 'c': 105, 'd': 6})
+        self.assertEqual(json.loads(cli(result['qasm3'], '--run', '--json').stdout), result['run'])
+        invalid = source.replace('buf[1,1:2:5]', 'buf[1,2:4]')
+        self.assertIn('overlapping mutable', cli(invalid, '--dump', check=False).stderr)
+
+    def test_array_view_cannot_index_other_elements_of_the_root_array(self):
+        source = HEADER + """def update(mutable array[int, 2] data, int at) { data[at] = 10; }
+array[int, 5] a = {0,0,0,0,0}; update(a[1:2], 2);"""
+        reply = cli(source, '--run', check=False)
+        self.assertEqual(reply.returncode, 2)
+        self.assertIn('array index out of range', reply.stderr)
+
     def test_local_cliffords_and_swap_cannot_generate_cx(self):
         reply = cli(HEADER + 'qubit q; h q;', '--clifford-t-ext=[h,s,swap]', '--dump', check=False)
         self.assertEqual(reply.returncode, 2)

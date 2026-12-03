@@ -1058,11 +1058,6 @@ private class Frontend {
         return expr !is null && (expr.kind == ExprKind.set || expr.kind == ExprKind.range);
     }
 
-    static Expr[] axes(Expr subscript) {
-        if (subscript is null) return [];
-        return subscript.kind == ExprKind.subscripts ? subscript.arguments : [subscript];
-    }
-
     size_t arrayIndex(Expr expression, size_t width, Shot shot) {
         auto value = known(expression, shot);
         if (value is null) throw new AnalysisUnavailable();

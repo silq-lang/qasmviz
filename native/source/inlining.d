@@ -1,6 +1,7 @@
 module inlining;
 
 import syntax;
+import array_views : ArrayAxis, ArraySection, IndexSpan;
 import classical : integerLiteral, integerPower;
 import gates : Signature, canonicalName, signature;
 import std.algorithm : canFind;
@@ -47,6 +48,7 @@ private struct Name {
     size_t extent;
     bool constantDeclaration;
     size_t[] arrayShape;
+    ArrayAxis[] arrayView;
     size_t elementWidth;
     bool readonlyArray;
 }
@@ -163,14 +165,16 @@ private class Expander {
             case ExprKind.integer, ExprKind.decimal, ExprKind.boolean:
                 return expression.text;
             case ExprKind.name:
-                return visibleName(expression.text, expression.span, names).text;
+                return selected(expression.text, null, expression.span, names, runtime);
             case ExprKind.index:
                 auto access = selected(expression.text, expression.right, expression.span, names, runtime, snapshot);
                 auto array = names.get(expression.text, Name.init);
-                if (snapshot && array.arrayShape.length && !array.constantDeclaration) {
+                auto indices = axes(expression.right);
+                if (snapshot && array.arrayShape.length && indices.length >= array.arrayShape.length &&
+                    !indices.canFind!(index => index.kind == ExprKind.range || index.kind == ExprKind.set) &&
+                    !array.constantDeclaration) {
                     auto newName = fresh();
-                    auto subscripts = expression.right.kind == ExprKind.subscripts ? expression.right.arguments.length : 1;
-                    auto type = subscripts > array.arrayShape.length ? "bit" : arrayElementType(array);
+                    auto type = indices.length > array.arrayShape.length ? "bit" : arrayElementType(array);
                     line(type ~ " " ~ newName ~ " = " ~ access ~ ";");
                     return newName;
                 }
@@ -218,7 +222,7 @@ private class Expander {
                         return expandSubroutine(expression.span, *definition, expression.arguments, names);
                     }
                 }
-                auto args = expressionList(expression.arguments, names, runtime, snapshot);
+                auto args = expressionList(expression.arguments, names, runtime, snapshot && expression.text != "sizeof");
                 return expression.text ~ "(" ~ args.join(", ") ~ ")";
         }
     }
@@ -236,6 +240,7 @@ private class Expander {
 
     string selected(string name, Expr index, Span span, Name[string] names, bool runtime = false, bool snapshot = false) {
         auto actual = visibleName(name, span, names);
+        if (actual.arrayView.length) return renderArrayView(actual, index, span, names, runtime, snapshot);
         if (index is null) return actual.text;
         if (actual.boundElement)
             throw new Diagnostic(span, "cannot index a scalar qubit parameter");
@@ -520,6 +525,13 @@ private class Expander {
         switch (value.kind) {
             case ExprKind.integer: return new BigInt(integerLiteral(value.text, value.span));
             case ExprKind.name: return names.get(value.text, Name.init).constantInteger;
+            case ExprKind.call:
+                if (value.text != "sizeof" || !value.arguments.length || value.arguments.length > 2 ||
+                    value.arguments[0].kind != ExprKind.name) return null;
+                auto actual = names.get(value.arguments[0].text, Name.init);
+                auto axis = value.arguments.length == 1 ? new BigInt(0) : integerConstant(value.arguments[1], names);
+                if (axis is null || *axis < 0 || *axis >= actual.arrayShape.length) return null;
+                return new BigInt(actual.arrayShape[cast(size_t)axis.toLong()]);
             case ExprKind.unary:
                 if (value.text != "-") return null;
                 auto operand = integerConstant(value.left, names);
@@ -575,6 +587,112 @@ private class Expander {
 
     static string arrayElementType(Name array) {
         return typeName(array.type) ~ (array.elementWidth ? format!"[%s]"(array.elementWidth) : "");
+    }
+
+    static ArrayAxis[] rootAxes(Name array) {
+        if (array.arrayView.length) return array.arrayView;
+        auto result = new ArrayAxis[array.arrayShape.length];
+        foreach (i, extent; array.arrayShape) result[i] = ArrayAxis(extent, IndexSpan(0, 1, extent), true);
+        return result;
+    }
+
+    static size_t normalizedIndex(BigInt value, size_t width, Span span) {
+        if (value < 0) value += width;
+        if (value < 0 || value >= width) throw new Diagnostic(span, "array view index out of range");
+        return cast(size_t)value.toLong();
+    }
+
+    IndexSpan staticArraySpan(Expr item, size_t extent, Name[string] names) {
+        if (item.kind == ExprKind.set) throw new Diagnostic(item.span, "classical arrays use integer indices or ranges");
+        long endpoint(Expr value) {
+            auto index = integerConstant(value, names);
+            if (index is null) throw new Diagnostic(value.span, "array view bounds must be static integers");
+            return cast(long)normalizedIndex(*index, extent, value.span);
+        }
+        if (item.kind != ExprKind.range) return IndexSpan(endpoint(item), 1, 1);
+        auto parts = item.arguments;
+        auto stride = parts[1] is null ? new BigInt(1) : integerConstant(parts[1], names);
+        if (stride is null || *stride == 0 || *stride < long.min || *stride > long.max)
+            throw new Diagnostic(item.span, "array view step must be a nonzero static integer");
+        if (!extent && parts[0] is null && parts[2] is null) return IndexSpan.init;
+        auto last = cast(long)extent - 1;
+        auto firstIndex = parts[0] is null ? (*stride > 0 ? 0 : last) : endpoint(parts[0]);
+        auto lastIndex = parts[2] is null ? (*stride > 0 ? last : 0) : endpoint(parts[2]);
+        return IndexSpan.inclusive(firstIndex, stride.toLong(), lastIndex);
+    }
+
+    Name borrowArray(Expr argument, Name[string] names) {
+        if (argument.kind != ExprKind.name && argument.kind != ExprKind.index)
+            throw new Diagnostic(argument.span, "array parameter requires an array reference");
+        auto array = visibleName(argument.text, argument.span, names);
+        if (argument.kind == ExprKind.name || !array.arrayShape.length) return array;
+        auto indices = axes(argument.right);
+        if (indices.length > array.arrayShape.length)
+            throw new Diagnostic(argument.span, "array parameter requires an array reference");
+        ArraySection section;
+        size_t nextAxis;
+        foreach (axis; rootAxes(array)) {
+            if (axis.retained && nextAxis < indices.length) {
+                auto index = indices[nextAxis++];
+                axis.indices = axis.indices.within(staticArraySpan(index, axis.indices.length, names));
+                axis.retained = index.kind == ExprKind.range;
+            }
+            section.append(axis);
+        }
+        array.arrayShape = section.shape;
+        array.arrayView = section.axes;
+        return array;
+    }
+
+    static bool overlappingArrays(Name a, Name b) {
+        auto right = rootAxes(b);
+        foreach (i, axis; rootAxes(a))
+            if (!axis.indices.overlaps(right[i].indices)) return false;
+        return true;
+    }
+
+    static string rangeText(ArrayAxis axis) {
+        auto range = axis.indices;
+        if (range.first == 0 && range.step == 1 && range.length == axis.extent) return ":";
+        if (!range.length) return "1:0";
+        if (range.step == 1) return format!"%s:%s"(range.first, range.at(range.length - 1));
+        return format!"%s:%s:%s"(range.first, range.step, range.at(range.length - 1));
+    }
+
+    string renderArrayView(Name view, Expr index, Span span, Name[string] names, bool runtime, bool snapshot) {
+        auto subscripts = axes(index);
+        if (subscripts.length > view.arrayShape.length + 1)
+            throw new Diagnostic(span, "array view has too many indices");
+        string[] selected;
+        size_t i;
+        foreach (axis; view.arrayView) {
+            if (!axis.retained) selected ~= format!"%s"(axis.indices.first);
+            else if (i == subscripts.length) selected ~= rangeText(axis);
+            else {
+                auto item = subscripts[i++];
+                auto range = axis.indices;
+                if (item.kind == ExprKind.range || item.kind == ExprKind.set) {
+                    axis.indices = range.within(staticArraySpan(item, range.length, names));
+                    selected ~= rangeText(axis);
+                } else if (auto constant = integerConstant(item, names)) {
+                    selected ~= format!"%s"(range.at(normalizedIndex(*constant, range.length, item.span)));
+                } else {
+                    auto raw = expr(item, names, runtime, snapshot);
+                    if (range.first == 0 && range.step == 1 && range.length == axis.extent) selected ~= raw;
+                    else if (!range.length) selected ~= format!"%s"(axis.extent);
+                    else {
+                        // Move a runtime index outside the root array when it is outside the view.
+                        auto address = "int(" ~ raw ~ ")";
+                        auto normalized = format!"(%s + %s*int(%s < 0))"(address, range.length, address);
+                        selected ~= format!"(%s + %s*(%s %% %s) + %s*int(%s < -%s || %s >= %s))"(
+                            range.first, range.step, normalized, range.length, 2*axis.extent,
+                            address, range.length, address, range.length);
+                    }
+                }
+            }
+        }
+        if (i != subscripts.length) selected ~= expr(subscripts[i], names, runtime, snapshot);
+        return view.text ~ "[" ~ selected.join(", ") ~ "]";
     }
 
     size_t selectedExtent(Reference operand, Name[string] names) {
@@ -944,16 +1062,14 @@ private class Expander {
             throw new Diagnostic(span, "incorrect subroutine argument count");
         auto child = definition.globals.dup;
         bool[string] actualWires;
-        bool[string] mutableArrays;
+        Name[][string] mutableArrays;
         auto destination = sub.returnsValue ? fresh() : "";
         if (destination.length) line(typeText(sub.type, sub.size, child) ~ " " ~ destination ~ ";");
         line("{");
         foreach (i, formal; sub.formals) {
             auto argument = arguments[i];
             if (formal.access != ArrayAccess.none) {
-                if (argument.kind != ExprKind.name)
-                    throw new Diagnostic(argument.span, "array parameter requires a whole array reference");
-                auto array = visibleName(argument.text, argument.span, names);
+                auto array = borrowArray(argument, names);
                 if (!array.arrayShape.length || array.type != formal.type || array.elementWidth == size_t.max ||
                     array.elementWidth != elementWidth(formal.width, child))
                     throw new Diagnostic(argument.span, "array argument element type does not match its parameter");
@@ -965,8 +1081,9 @@ private class Expander {
                     throw new Diagnostic(argument.span, "array argument shape does not match its parameter");
                 if (formal.access == ArrayAccess.mutable_) {
                     if (array.readonlyArray) throw new Diagnostic(argument.span, "mutable parameter requires a writable array");
-                    if (array.text in mutableArrays) throw new Diagnostic(argument.span, "overlapping mutable array arguments");
-                    mutableArrays[array.text] = true;
+                    foreach (earlier; mutableArrays.get(array.text, []))
+                        if (overlappingArrays(earlier, array)) throw new Diagnostic(argument.span, "overlapping mutable array arguments");
+                    mutableArrays[array.text] ~= array;
                 } else array.readonlyArray = true;
                 child[formal.name] = array;
             } else if (formal.type == Type.qubit) {
