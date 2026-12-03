@@ -1248,6 +1248,18 @@ if (first != other) { t q[10]; }"""
         result = json.loads(cli(source, '--cost', '--json').stdout)
         self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
 
+    def test_sparse_exact_fallback_can_complete_a_partial_streamed_proof(self):
+        source = HEADER + """qubit[10000] q;
+h q[0]; h q[1]; cz q[0],q[1]; h q[0];
+bit[2] m = measure q[0:1];
+if (m[0] != m[1]) { t q[9999]; }
+"""
+        result = json.loads(cli(source, '--cost', '--json').stdout)
+        self.assertEqual(result['width'], 10000)
+        self.assertEqual(result['t-count'], {'lower': 0, 'upper': 1})
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 0, 'denominator': 1})
+        self.assertEqual(result['expected-depths']['t-depth'], {'numerator': 0, 'denominator': 1})
+
     def test_real_powers_of_user_defined_phase_gates_follow_feedback(self):
         source = HEADER + """gate own(theta) wire { p(theta) wire; }
 qubit[2] q; x q[0]; bit m = measure q[0]; h q[1];

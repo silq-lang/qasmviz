@@ -405,8 +405,8 @@ private class Frontend {
         if (options.hardware.layout !is null) result.width = options.hardware.layout.width;
         if (result.width == 1 || canTerminate) countBasedDepthBounds();
         analyzeDepth();
-        if (result.dynamic && !options.hardware.flag.length && !opaquePulses &&
-            (result.width <= ExactVector.maxQubits || !result.expectations.length && smallQuantumFootprint()))
+        if (result.dynamic && !options.hardware.flag.length && !opaquePulses && needsExpectationProof() &&
+            (result.width <= ExactVector.maxQubits || smallQuantumFootprint()))
             analyzeExpectations();
         if (options.simulate) result.run = simulate();
         auto buffer = appender!string;
@@ -4391,6 +4391,17 @@ private class Frontend {
         result.expectations = report;
     }
 
+    bool needsExpectationProof() {
+        auto status = "status" in result.expectations;
+        if (status is null || status.str != "exact") return true;
+        foreach (name; depthNames) {
+            auto interval = name in result.depthBounds;
+            if (name !in result.expectedDepths &&
+                (interval is null || interval.unknownUpper || interval.lower != interval.upper)) return true;
+        }
+        return false;
+    }
+
     bool smallQuantumFootprint() {
         auto statics = new Shot();
         bool[size_t] used;
@@ -4457,12 +4468,16 @@ private class Frontend {
             JSONValue[string] gates;
             foreach (metric; Result.metrics) {
                 auto value = fraction(sums.get(metric, Quadratic(0)));
+                if (value.isNull) value = result.expectations.get(metric, value);
                 exact &= !value.isNull;
                 expected[metric] = value;
             }
+            auto earlierGates = "gate-counts" in result.expectations;
             foreach (key; result.counts.keys) {
                 if (key.length <= 5 || key[0 .. 5] != "gate:") continue;
                 auto value = fraction(sums.get(key, Quadratic(0)));
+                if (value.isNull && earlierGates !is null)
+                    if (auto prior = key[5 .. $] in *earlierGates) value = *prior;
                 exact &= !value.isNull;
                 gates[key[5 .. $]] = value;
             }
