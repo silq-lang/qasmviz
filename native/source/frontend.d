@@ -6310,6 +6310,12 @@ private class Frontend {
     ScheduleNode classicalCopy(Statement stmt, Shot statics, bool arm) {
         auto binding = destinations.get(stmt, null);
         if (binding !is null && integerType(binding.type)) return integerCopy(stmt, binding, statics, arm);
+        if (binding !is null && !binding.dimensions.length &&
+            (binding.type == Type.duration || binding.type == Type.stretch)) {
+            if (arm || stmt.target.index !is null) throw new AnalysisUnavailable();
+            store(stmt, statics);
+            return null;
+        }
         if (binding is null || arm || binding.size > 4096 ||
             (binding.type != Type.bit && binding.type != Type.bool_) ||
             (stmt.op == Op.assign && stmt.name != "=")) throw new AnalysisUnavailable();
@@ -6364,7 +6370,8 @@ private class Frontend {
                     if (!stmt.wires.length) {
                         auto binding = destinations.get(stmt, null);
                         if (binding !is null && binding.dimensions.length && stmt.value is null) break;
-                        if (!stmt.constant && (stmt.type == Type.bit || stmt.type == Type.bool_ || integerType(stmt.type))) {
+                        if (!stmt.constant && (stmt.type == Type.bit || stmt.type == Type.bool_ ||
+                            stmt.type == Type.duration || stmt.type == Type.stretch || integerType(stmt.type))) {
                             try { node = classicalCopy(stmt, statics, arm); }
                             catch (AnalysisUnavailable exc) { if (!integerType(stmt.type)) throw exc; }
                         }

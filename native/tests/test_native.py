@@ -518,6 +518,20 @@ elapsed = durationof({ delay[5ns] q[0]; gphase(pi/4); x[3ns] q; delay[4ns] q[1];
         result = json.loads(cli(source, '--run', '--json').stdout)
         self.assertEqual(result['outputs']['elapsed'], {'unit': 'ns', 'value': {'numerator': 8, 'denominator': 1}})
 
+    def test_logical_depth_schedules_through_mutable_timing_values(self):
+        source = HEADER + """qubit[2] q; output duration elapsed;
+duration wait = 2ns;
+wait += 3ns;
+elapsed = wait;
+h q[0];
+if (wait/1ns == 5) { x q[1]; } else { h q[0]; h q[0]; }
+cx q[0], q[1];
+"""
+        report = json.loads(cli(source, '--run', '--cost', '--json').stdout)
+        self.assertEqual(report['depth-bounds']['depth'], {'lower': 2, 'upper': 2})
+        self.assertEqual(report['run']['outputs']['elapsed'],
+                         {'unit': 'ns', 'value': {'numerator': 5, 'denominator': 1}})
+
     def test_durationof_resolves_local_constants_and_inlined_broadcast_aliases(self):
         source = HEADER + """gate tick w { delay[2ns] w; x[3ns] w; }
 qubit[3] q;
