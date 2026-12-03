@@ -67,6 +67,7 @@ private struct Name {
     bool readonlyArray;
     QubitRegion[] qubits;
     bool scalarSelection;
+    string[] capturedArrayIndices;
 }
 
 private struct QubitRegion {
@@ -775,16 +776,26 @@ private class Expander {
             throw new Diagnostic(argument.span, "array parameter requires an array reference");
         ArraySection section;
         size_t nextAxis;
-        foreach (axis; rootAxes(array)) {
+        auto captured = array.capturedArrayIndices.dup;
+        auto roots = rootAxes(array);
+        foreach (i, axis; roots) {
             if (axis.retained && nextAxis < indices.length) {
                 auto index = indices[nextAxis++];
-                axis.indices = axis.indices.within(staticArraySpan(index, axis.indices.length, names));
+                if (scalarIndex(index) && integerConstant(index, names) is null) {
+                    auto raw = value(index, names);
+                    auto address = fresh();
+                    line("int " ~ address ~ " = " ~ raw ~ ";");
+                    if (!captured.length) captured.length = roots.length;
+                    captured[i] = arrayIndexText(axis, address);
+                    // Keep the possible root indices for overlap validation.
+                } else axis.indices = axis.indices.within(staticArraySpan(index, axis.indices.length, names));
                 axis.retained = index.kind == ExprKind.range;
             }
             section.append(axis);
         }
         array.arrayShape = section.shape;
         array.arrayView = section.axes;
+        array.capturedArrayIndices = captured;
         return array;
     }
 
@@ -803,14 +814,29 @@ private class Expander {
         return format!"%s:%s:%s"(range.first, range.step, range.at(range.length - 1));
     }
 
+    static string arrayIndexText(ArrayAxis axis, string raw) {
+        auto range = axis.indices;
+        if (range.first == 0 && range.step == 1 && range.length == axis.extent) return raw;
+        if (!range.length) return format!"%s"(axis.extent);
+        // Move a runtime index outside the root array when it is outside the view.
+        auto address = "int(" ~ raw ~ ")";
+        auto normalized = format!"(%s + %s*int(%s < 0))"(address, range.length, address);
+        return format!"(%s + %s*(%s %% %s) + %s*int(%s < -%s || %s >= %s))"(
+            range.first, range.step, normalized, range.length, 2*axis.extent,
+            address, range.length, address, range.length);
+    }
+
     string renderArrayView(Name view, Expr index, Span span, Name[string] names, bool runtime, bool snapshot) {
         auto subscripts = axes(index);
         if (subscripts.length > view.arrayShape.length + 1)
             throw new Diagnostic(span, "array view has too many indices");
         string[] selected;
         size_t i;
-        foreach (axis; view.arrayView) {
-            if (!axis.retained) selected ~= format!"%s"(axis.indices.first);
+        foreach (axisIndex, axis; view.arrayView) {
+            if (!axis.retained) {
+                auto captured = view.capturedArrayIndices.length ? view.capturedArrayIndices[axisIndex] : "";
+                selected ~= captured.length ? captured : format!"%s"(axis.indices.first);
+            }
             else if (i == subscripts.length) selected ~= rangeText(axis);
             else {
                 auto item = subscripts[i++];
@@ -820,19 +846,7 @@ private class Expander {
                     selected ~= rangeText(axis);
                 } else if (auto constant = integerConstant(item, names)) {
                     selected ~= format!"%s"(range.at(normalizedIndex(*constant, range.length, item.span)));
-                } else {
-                    auto raw = expr(item, names, runtime, snapshot);
-                    if (range.first == 0 && range.step == 1 && range.length == axis.extent) selected ~= raw;
-                    else if (!range.length) selected ~= format!"%s"(axis.extent);
-                    else {
-                        // Move a runtime index outside the root array when it is outside the view.
-                        auto address = "int(" ~ raw ~ ")";
-                        auto normalized = format!"(%s + %s*int(%s < 0))"(address, range.length, address);
-                        selected ~= format!"(%s + %s*(%s %% %s) + %s*int(%s < -%s || %s >= %s))"(
-                            range.first, range.step, normalized, range.length, 2*axis.extent,
-                            address, range.length, address, range.length);
-                    }
-                }
+                } else selected ~= arrayIndexText(axis, expr(item, names, runtime, snapshot));
             }
         }
         auto elementBits = i == subscripts.length ? "" : "[" ~ expr(subscripts[i], names, runtime, snapshot) ~ "]";

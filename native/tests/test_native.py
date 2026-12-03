@@ -730,6 +730,22 @@ a = buf[1,1]; b = buf[1,3]; c = buf[1,4]; d = buf[1,5];
         invalid = source.replace('buf[1,1:2:5]', 'buf[1,2:4]')
         self.assertIn('overlapping mutable', cli(invalid, '--dump', check=False).stderr)
 
+    def test_borrowed_array_rows_capture_runtime_indices_before_other_arguments(self):
+        source = HEADER + """def update(mutable array[int, 3] row, int by) { row[0] += by; }
+def change(mutable array[int, 1] index) -> int { index[0] = 0; return 10; }
+def nested(mutable array[int, 2, 3] rows, int number) { update(rows[number,:], 20); }
+output array[int, 2, 3] data;
+data = {{1,2,3},{4,5,6}};
+array[int, 1] selector = {1};
+update(data[selector[0],2:-1:0], change(selector));
+nested(data[1:-1:0,:], 1);
+"""
+        result = json.loads(cli(source, '--clifford-t', '--run', '--dump', '--json').stdout)
+        self.assertEqual(result['run']['outputs']['data'], [[21, 2, 3], [4, 5, 16]])
+        self.assertEqual(json.loads(cli(result['qasm3'], '--run', '--json').stdout), result['run'])
+        invalid = source.replace('data[1:-1:0,:], 1', 'data[1:-1:0,:], 2')
+        self.assertIn('array index out of range', cli(invalid, '--run', check=False).stderr)
+
     def test_bit_slices_of_array_elements_preserve_sign_order_and_angle_bits(self):
         source = HEADER + """def write_bits(mutable array[int[8], 2] data) {
   data[0][0:4] = "10101";
