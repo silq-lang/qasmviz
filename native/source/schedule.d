@@ -81,6 +81,15 @@ struct Clock {
         foreach (key; target) bits[key] = ready;
     }
 
+    void copyCells(size_t[][] sources, size_t[] targets) {
+        auto times = new ulong[3][targets.length];
+        foreach (i, ref ready; times) {
+            ready = bits.get(targets[i], ulong[3].init);
+            foreach (source; sources[i]) mergeMax(ready, bits.get(source, ulong[3].init));
+        }
+        foreach (i, target; targets) bits[target] = times[i];
+    }
+
     void measure(size_t wire, size_t[] keys, ulong depth = 1) {
         auto ready = qubits.get(wire, ulong[3].init);
         foreach (key; keys) mergeMax(ready, bits.get(key, ulong[3].init));

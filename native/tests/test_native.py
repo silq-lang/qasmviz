@@ -554,6 +554,31 @@ if (stored==10 && data[0]==6) { x q; }
             with self.subTest(body=body):
                 self.assertIn(error, cli(HEADER + body, '--dump', check=False).stderr)
 
+    def test_multidimensional_array_slices_copy_before_an_overlapping_write(self):
+        source = HEADER + """array[int, 2, 4] matrix = {{1,2,3,4},{5,6,7,8}};
+array[int, 2] column = matrix[:,1];
+matrix[0,1:3] = matrix[0,0:2];
+matrix[1,3:-1:2] = column;
+const int width = sizeof(matrix[:,1:2], 1);
+output int result;
+result = 1000*matrix[0,3] + 100*matrix[1,2] + 10*matrix[1,3] + width;
+"""
+        result = json.loads(cli(source, '--run', '--dump', '--json').stdout)
+        self.assertEqual(result['run']['outputs']['result'], 3622)
+        self.assertEqual(json.loads(cli(result['qasm3'], '--run', '--json').stdout), result['run'])
+        invalid = source.replace('matrix[1,3:-1:2] = column', 'matrix[1,3:-1:1] = column')
+        self.assertIn('same shape and element type', cli(invalid, '--dump', check=False).stderr)
+
+    def test_slice_copy_preserves_measurement_dependencies(self):
+        source = HEADER + """qubit[2] q; array[int, 3] buf = {0,0,0};
+h q[0]; bit b = measure q[0]; buf[0] = int(b);
+buf[1:2] = buf[0:1];
+if (buf[1]) { t q[1]; }
+"""
+        result = json.loads(cli(source, '--clifford-t', '--json').stdout)
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
+        self.assertEqual(result['expected-depths']['depth'], {'numerator': 5, 'denominator': 2})
+
     def test_local_cliffords_and_swap_cannot_generate_cx(self):
         reply = cli(HEADER + 'qubit q; h q;', '--clifford-t-ext=[h,s,swap]', '--dump', check=False)
         self.assertEqual(reply.returncode, 2)
