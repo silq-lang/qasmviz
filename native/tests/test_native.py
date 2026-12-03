@@ -488,6 +488,20 @@ measure q[1] -> flags[1];
         invalid = cli(source.replace('bit[2],2', 'bit[3],2'), '--dump', check=False)
         self.assertIn('bit target of the same width', invalid.stderr)
 
+    def test_partial_bit_array_readouts_allow_using_written_bits_before_the_whole_element(self):
+        source = HEADER + """qubit[4] q; x q[1];
+output array[bit[4],1] recorded;
+recorded[0][2:-1:1] = measure q[{1,0}];
+if (recorded[0][2]) { x q[3]; }
+"""
+        partial = json.loads(cli(source, '--run', '--json').stdout)
+        self.assertEqual(partial['outputs']['recorded'], [None])
+        self.assertEqual(partial['statevector'][0]['basis'], '0101')
+        finished = source + 'recorded[0][0] = 1; recorded[0][3] = 0;'
+        full = json.loads(cli(finished, '--run', '--json').stdout)
+        self.assertEqual(full['outputs']['recorded'], ['0101'])
+        self.assertEqual(full['statevector'], partial['statevector'])
+
     def test_multidimensional_arrays_keep_copies_and_measurement_paths_independent(self):
         source = HEADER + """array[int[8],2,2] data = {{1,2},{3,4}};
 array[int[8],2,2] copied;

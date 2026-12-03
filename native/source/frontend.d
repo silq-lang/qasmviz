@@ -103,6 +103,7 @@ private struct Number {
     size_t angleWidth;
     double imaginary = 0;
     bool complexValue;
+    BigInt* initializedBits;
 
     bool zero() const { return value.isZero() && imaginary == 0; }
 }
@@ -891,7 +892,7 @@ private class Frontend {
     }
 
     static Number* castNumber(Number* a, Type type, size_t width) {
-        if (a.timing) return null;
+        if (a.timing || a.initializedBits !is null) return null;
         switch (type) {
             case Type.bool_: return new Number(Rational(!a.zero));
             case Type.bit:
@@ -1394,12 +1395,14 @@ private class Frontend {
                 if (data is null) return null;
                 number = data.elements[offset];
             }
-            if (subscripts.length == rank || number is null) return number;
+            if (number is null) return null;
+            if (subscripts.length == rank) return number.initializedBits is null ? number : null;
             if (!bitAddressable(array.type) || !array.valueWidth)
                 throw new Diagnostic(expression.span, "bit indexing requires a sized bit, integer or angle array element");
             if (slice(subscripts[$-1]) && array.valueWidth <= 4096)
                 return selectedBits(number, selectionOffsets(subscripts[$-1], array.valueWidth, shot));
             auto bit = arrayIndex(subscripts[$-1], array.valueWidth, shot);
+            if (number.initializedBits !is null && ((*number.initializedBits >> bit) & 1) == 0) return null;
             auto encoded = number.angleWidth ? angleBits(number) : number.value.numerator;
             return new Number(Rational(((encoded >> bit) & 1) == 1));
         } catch (AnalysisUnavailable) {
@@ -1539,7 +1542,10 @@ private class Frontend {
         if (value is null || offsets.length > 4096) return null;
         auto raw = value.angleWidth ? angleBits(value) : value.value.numerator;
         BigInt result = BigInt(0);
-        foreach (i, index; offsets) result |= ((raw >> index) & 1) << i;
+        foreach (i, index; offsets) {
+            if (value.initializedBits !is null && ((*value.initializedBits >> index) & 1) == 0) return null;
+            result |= ((raw >> index) & 1) << i;
+        }
         return new Number(Rational(result, BigInt(1)), false, false, true, offsets.length, double.nan, true);
     }
 
@@ -1698,12 +1704,24 @@ private class Frontend {
             return width;
         }
         auto position = axes(target.index);
-        if (binding.type != Type.bit || position.length != binding.dimensions.length ||
-            position.canFind!(part => slice(part)))
+        auto rank = binding.dimensions.length;
+        if (binding.type != Type.bit || position.length < rank || position.length > rank + 1 ||
+            position[0 .. rank].canFind!(part => slice(part)))
             throw new Diagnostic(target.span, "array measurement requires one bit or bit-register element");
         checkExpr(target.index);
         validateArrayAddress(target, binding);
         auto width = max(1, binding.valueWidth);
+        if (position.length > rank) {
+            auto index = position[$-1];
+            if (!slice(index)) return Bound(1, 1);
+            try {
+                auto offsets = selectionOffsets(index, width, null);
+                return Bound(offsets.length, offsets.length);
+            } catch (AnalysisUnavailable) {
+                auto lower = index.kind == ExprKind.set ? index.arguments.length : 1;
+                return Bound(lower, index.kind == ExprKind.set ? min(lower, width) : width);
+            }
+        }
         return Bound(width, width);
     }
 
@@ -4792,7 +4810,7 @@ private class Frontend {
     }
 
     static Number* stored(Binding destination, Number* value) {
-        if (value is null || value.timing) throw new AnalysisUnavailable();
+        if (value is null || value.timing || value.initializedBits !is null) throw new AnalysisUnavailable();
         if (destination.type == Type.bool_) return new Number(Rational(!value.zero));
         if (value.inPi || value.complexValue || !value.value.isInteger())
             throw new AnalysisUnavailable();
@@ -4986,13 +5004,18 @@ private class Frontend {
         if (subscripts.length > array.dimensions.length) {
             auto index = subscripts[$-1];
             if (slice(index)) {
-                if (old is null || array.valueWidth > 4096) throw new AnalysisUnavailable();
+                if (old is null && array.type != Type.bit || array.valueWidth > 4096) throw new AnalysisUnavailable();
                 auto offsets = selectionOffsets(index, array.valueWidth, shot);
                 auto bits = known(stmt.value, shot);
-                if (bits !is null && stmt.name != "=")
-                    bits = binary(stmt.span, stmt.name[0 .. $-1], selectedBits(old, offsets), bits);
-                auto raw = old.angleWidth ? angleBits(old) : old.value.numerator;
-                next = typedBitPattern(array, writeSelectedBits(raw, bits, offsets));
+                if (stmt.name != "=") {
+                    auto previous = selectedBits(old, offsets);
+                    if (bits is null || previous is null) throw new AnalysisUnavailable();
+                    bits = binary(stmt.span, stmt.name[0 .. $-1], previous, bits);
+                }
+                auto raw = old is null ? BigInt(0) : old.angleWidth ? angleBits(old) : old.value.numerator;
+                BigInt written;
+                auto updated = writeSelectedBits(raw, bits, offsets, &written);
+                next = updatedArrayBits(array, old, updated, written);
             } else {
                 if (stmt.name != "=") throw new AnalysisUnavailable();
                 next = elementWithBit(array, old, arrayIndex(index, array.valueWidth, shot), known(stmt.value, shot));
@@ -5026,13 +5049,23 @@ private class Frontend {
     }
 
     static Number* elementWithBit(Binding binding, Number* old, size_t index, Number* bit) {
-        if (old is null || bit is null || bit.inPi || bit.timing || !bit.value.isInteger() ||
+        if (old is null && (binding.type != Type.bit || !binding.dimensions.length) ||
+            bit is null || bit.inPi || bit.timing || !bit.value.isInteger() ||
             (bit.value.numerator != 0 && bit.value.numerator != 1))
             throw new AnalysisUnavailable();
-        auto original = old.angleWidth ? angleBits(old) : old.value.numerator;
+        auto original = old is null ? BigInt(0) : old.angleWidth ? angleBits(old) : old.value.numerator;
         auto mask = BigInt(1) << index;
         auto raw = bit.value.isZero() ? original & ~mask : original | mask;
-        return typedBitPattern(binding, raw);
+        return updatedArrayBits(binding, old, raw, mask);
+    }
+
+    static Number* updatedArrayBits(Binding binding, Number* old, BigInt raw, BigInt written) {
+        auto result = typedBitPattern(binding, raw);
+        if (old !is null && old.initializedBits is null) return result;
+        auto initialized = old is null ? written : written | *old.initializedBits;
+        auto width = max(1, binding.valueWidth);
+        if (initialized != (BigInt(1) << width) - 1) result.initializedBits = new BigInt(initialized);
+        return result;
     }
 
     size_t offsetOf(Reference operand, Binding binding, Shot shot) {
@@ -5225,7 +5258,7 @@ private class Frontend {
     }
 
     static JSONValue scalarOutput(Binding binding, Number* value) {
-        if (value is null) return JSONValue(null);
+        if (value is null || value.initializedBits !is null) return JSONValue(null);
         if (value.timing)
             return JSONValue(["unit": JSONValue(value.timing == TimingUnit.ns ? "ns" : "dt"),
                               "value": fraction(Quadratic(1) * value.value)]);
@@ -5688,20 +5721,25 @@ private class Frontend {
         }
         auto data = writableArray(target, shot);
         auto earlier = data.elements[arrayCell];
-        auto value = earlier is null ? BigInt(0) : earlier.value.numerator;
-        auto mask = BigInt(1) << bit;
-        value = measured ? value | mask : value & ~mask;
-        data.elements[arrayCell] = typedBitPattern(target, value);
+        data.elements[arrayCell] = elementWithBit(target, earlier, bit, new Number(Rational(measured)));
     }
 
     size_t[] measurementOffsets(Statement stmt, Binding target, Shot shot, size_t width) {
         if (target is null) return [];
         if (target.dimensions.length) {
-            if (target.type != Type.bit || width > 4096) throw new AnalysisUnavailable();
-            if (width != max(1, target.valueWidth))
+            if (target.type != Type.bit || target.valueWidth > 4096) throw new AnalysisUnavailable();
+            auto bits = max(1, target.valueWidth);
+            auto position = axes(stmt.target.index);
+            size_t[] offsets;
+            if (position.length > target.dimensions.length) {
+                auto index = position[$-1];
+                offsets = slice(index) ? selectionOffsets(index, bits, shot) : [arrayIndex(index, bits, shot)];
+            } else {
+                offsets.length = bits;
+                foreach (i, ref offset; offsets) offset = i;
+            }
+            if (offsets.length != width)
                 throw new Diagnostic(stmt.span, "measurement needs a writable bit target of the same width");
-            auto offsets = new size_t[width];
-            foreach (i, ref offset; offsets) offset = i;
             return offsets;
         }
         if (stmt.target.index is null && target.size != width)
