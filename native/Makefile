@@ -8,6 +8,8 @@ FEZ ?= $(if $(wildcard $(FEZ_DATA_DIR)/conf_fez.json),1,0)
 SOURCES = $(sort $(wildcard source/*.d))
 PROGRAM = build/qasmviz
 BINARY = build/qasmviz-grid$(GRIDSYNTH)-fez$(FEZ)
+REFERENCE = vendor/openqasm
+REFERENCE_PARSER = build/reference-parser
 
 ifeq ($(GRIDSYNTH),1)
 GRID_LIBRARY = build/cargo/release/libqasmviz_gridsynth.a
@@ -18,7 +20,7 @@ FEZ_DATA = $(FEZ_DATA_DIR)/conf_fez.json $(FEZ_DATA_DIR)/props_fez.json
 FEZ_FLAGS = -d-version=FakeFez -J$(FEZ_DATA_DIR)
 endif
 
-.PHONY: all test test-oracle clean $(PROGRAM)
+.PHONY: all test test-oracle test-reference clean $(PROGRAM)
 all: $(PROGRAM)
 
 $(PROGRAM): $(BINARY)
@@ -37,6 +39,14 @@ test: $(PROGRAM)
 
 test-oracle: $(PROGRAM)
 	$(PYTHON) tests/test_oracle.py $(PROGRAM)
+
+$(REFERENCE_PARSER): tests/reference_parser.d source/syntax.d Makefile
+	mkdir -p build
+	$(DC) $(DFLAGS) -Isource -of=$@ tests/reference_parser.d source/syntax.d
+
+test-reference: $(REFERENCE_PARSER)
+	@test -d $(REFERENCE)/source/grammar/tests || { echo 'Run git submodule update --init native/vendor/openqasm from the repository root' >&2; exit 1; }
+	$(PYTHON) tests/test_reference.py $(REFERENCE_PARSER) $(REFERENCE)
 
 clean:
 	rm -rf build

@@ -4,3 +4,6 @@
 [submodule "native/vendor/qiskit-ibm-runtime"]
 	path = native/vendor/qiskit-ibm-runtime
 	url = https://github.com/Qiskit/qiskit-ibm-runtime.git
+[submodule "native/vendor/openqasm"]
+	path = native/vendor/openqasm
+	url = https://github.com/openqasm/openqasm.git
