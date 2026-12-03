@@ -136,6 +136,31 @@ class OracleTests(unittest.TestCase):
                                      capture_output=True, check=True).stdout
                 np.testing.assert_allclose(Operator(parse(out)).data, expected, atol=1e-12, rtol=0)
 
+    def test_controlled_and_powered_register_gates_broadcast_per_lane(self):
+        from qiskit import QuantumCircuit
+
+        two_controls = QuantumCircuit(6)
+        two_controls.ccx(0, 2, 4)
+        two_controls.ccx(1, 3, 5)
+        user_gate = QuantumCircuit(6)
+        user_gate.cx(0, 2)
+        user_gate.cx(1, 3)
+        roots = QuantumCircuit(6)
+        roots.sx(0)
+        roots.sx(1)
+        cases = (
+            ('ctrl(2) @ x q[0:1],q[2:3],q[4:5];', two_controls),
+            ('ctrl @ single q[0:1],q[2:3];', user_gate),
+            ('pow(0.5) @ x q[0:1];', roots),
+            ('pow(2) @ cx q[0:1],q[1:2];', QuantumCircuit(6)),
+        )
+        header = 'OPENQASM 3.0; include "stdgates.inc"; gate single a { x a; } qubit[6] q; '
+        for operation, reference in cases:
+            with self.subTest(operation=operation):
+                output = subprocess.run([BINARY, '--clifford-t', '--dump', '--opt=0'], input=header + operation,
+                                        text=True, capture_output=True, check=True).stdout
+                np.testing.assert_allclose(Operator(parse(output)).data, Operator(reference).data, atol=1e-12, rtol=0)
+
     def test_multi_controlled_rotations_and_clean_ancillas_preserve_unitaries(self):
         source = ('OPENQASM 3.0; include "stdgates.inc"; qubit[4] q; '
                   'ctrl(3) @ x q[0],q[1],q[2],q[3]; '

@@ -70,6 +70,7 @@ private struct Control {
     string wire;
     bool negative;
     bool vector;
+    size_t width;
 }
 
 private enum Eigenbasis { diagonal, x, y, h, xx, yy, zz, bell }
@@ -859,9 +860,11 @@ private class Expander {
                     auto count = integerModifier(modifier, names);
                     if (count <= 0 || cast(ulong)count > stmt.wires.length - first)
                         throw new Diagnostic(modifier.span, "invalid number of control operands");
-                    foreach (operand; stmt.wires[first .. first + count])
-                        controls ~= Control(refText(operand, names), modifier.name == "negctrl",
-                                            vectorOperand(operand, names));
+                    foreach (operand; stmt.wires[first .. first + count]) {
+                        auto vector = vectorOperand(operand, names);
+                        controls ~= Control(refText(operand, names), modifier.name == "negctrl", vector,
+                                            vector ? selectedExtent(operand, names) : 1);
+                    }
                     first += count;
                     break;
                 default: assert(0);
@@ -889,40 +892,78 @@ private class Expander {
             if (!signature(gateName, spec) || spec.wires != operands.length || spec.arguments != arguments.length)
                 throw new Diagnostic(stmt.span, "invalid modified gate signature for " ~ gateName);
         }
-        if (variablePower && !repeatedPower) {
-            if (definition !is null) throw new Diagnostic(stmt.span, "real powers need a gate with a supported eigenspectrum");
-            foreach (control; controls)
-                if (control.vector) throw new Diagnostic(stmt.span, "real gate powers need scalar operands");
-            foreach (operand; operands)
-                if (vectorOperand(operand, names)) throw new Diagnostic(operand.span, "real gate powers need scalar operands");
-            countExpansion(stmt.span, 1);
-            poweredGate(canonicalName(gateName), arguments, wires(operands, names), controls,
-                        modifiers, parameters[0 .. exponents.length], inheritedInverse, stmt.span);
-            return;
+        void invoke(Reference[] actual, Control[] selected, Name[string] scope_) {
+            if (variablePower && !repeatedPower) {
+                if (definition !is null) throw new Diagnostic(stmt.span, "real powers need a gate with a supported eigenspectrum");
+                countExpansion(stmt.span, 1);
+                poweredGate(canonicalName(gateName), arguments, wires(actual, scope_), selected,
+                            modifiers, parameters[0 .. exponents.length], inheritedInverse, stmt.span);
+            } else if (repeatedPower) {
+                repeatGate(parameters[0 .. exponents.length], inverse, stmt.span, (adjoint) {
+                    if (definition !is null)
+                        inlineGate(stmt, *definition, scope_, actual, arguments, selected, adjoint, 1);
+                    else builtinGate(gateName, arguments, wires(actual, scope_), selected, adjoint, stmt.span);
+                });
+            } else if (definition !is null) {
+                inlineGate(stmt, *definition, scope_, actual, arguments, selected, inverse, repetitions);
+            } else foreach (_; 0 .. repetitions) {
+                if (stmt.modifiers.length) countExpansion(stmt.span, 1);
+                builtinGate(gateName, arguments, wires(actual, scope_), selected, inverse, stmt.span);
+            }
         }
-        if (controls.length > 1) {
-            foreach (control; controls)
-                if (control.vector) throw new Diagnostic(stmt.span, "multi-controlled gates need scalar operands");
-            foreach (operand; operands)
-                if (vectorOperand(operand, names))
-                    throw new Diagnostic(operand.span, "multi-controlled gates need scalar operands");
+        auto vectorControl = controls.canFind!(control => control.vector);
+        auto vectorTarget = operands.canFind!(operand => vectorOperand(operand, names));
+        if ((vectorControl || vectorTarget) && (variablePower || controls.length > 1 || repetitions != 1 || definition !is null && vectorControl))
+            broadcast(stmt.span, operands, controls, names, &invoke);
+        else invoke(operands, controls, names);
+    }
+
+    void broadcast(Span span, Reference[] operands, Control[] controls, Name[string] names,
+                   scope void delegate(Reference[], Control[], Name[string]) invoke) {
+        auto child = names.dup;
+        auto targetAliases = new string[operands.length];
+        auto targets = new size_t[operands.length];
+        auto controlAliases = new string[controls.length];
+        size_t copies = 1;
+        foreach (i, operand; operands) {
+            auto vector = vectorOperand(operand, names);
+            targets[i] = vector ? selectedExtent(operand, names) : 1;
+            if (!targets[i]) throw new Diagnostic(operand.span, "gate broadcast needs a known nonempty register");
+            copies = max(copies, targets[i]);
+            if (vector) {
+                auto alias_ = fresh();
+                targetAliases[i] = alias_;
+                child[alias_] = Name(alias_, Type.qubit, true);
+                child[alias_].extent = targets[i];
+                line("let " ~ alias_ ~ " = " ~ refText(operand, names) ~ ";");
+            }
         }
-        if (repeatedPower) {
-            repeatGate(parameters[0 .. exponents.length], inverse, stmt.span, (adjoint) {
-                if (definition !is null)
-                    inlineGate(stmt, *definition, names, operands, arguments, controls, adjoint, 1);
-                else builtinGate(gateName, arguments, wires(operands, names), controls, adjoint, stmt.span);
-            });
-            return;
+        foreach (i, control; controls) {
+            if (!control.vector) continue;
+            if (!control.width) throw new Diagnostic(span, "gate broadcast needs a known nonempty control register");
+            copies = max(copies, control.width);
+            controlAliases[i] = fresh();
+            line("let " ~ controlAliases[i] ~ " = " ~ control.wire ~ ";");
         }
-        if (definition !is null) {
-            inlineGate(stmt, *definition, names, operands, arguments, controls, inverse, repetitions);
-            return;
-        }
-        foreach (_; 0 .. repetitions) {
-            if (stmt.modifiers.length && ++generated > limit)
-                throw new Diagnostic(stmt.span, "gate modifier expansion exceeds --max-inline-statements");
-            builtinGate(gateName, arguments, wires(operands, names), controls, inverse, stmt.span);
+        foreach (width; targets)
+            if (width != 1 && width != copies) throw new Diagnostic(span, "gate broadcast widths do not match");
+        foreach (control; controls)
+            if (control.vector && control.width != 1 && control.width != copies)
+                throw new Diagnostic(span, "gate broadcast widths do not match");
+
+        countExpansion(span, copies);
+        foreach (lane; 0 .. copies) {
+            auto actual = operands.dup;
+            auto selected = controls.dup;
+            foreach (i, alias_; targetAliases) if (alias_.length) {
+                auto index = format!"%s"(targets[i] == 1 ? 0 : lane);
+                actual[i] = Reference(actual[i].span, alias_, new Expr(ExprKind.integer, actual[i].span, index));
+            }
+            foreach (i, alias_; controlAliases) if (alias_.length) {
+                auto wire = format!"%s[%s]"(alias_, controls[i].width == 1 ? 0 : lane);
+                selected[i] = Control(wire, controls[i].negative);
+            }
+            invoke(actual, selected, child);
         }
     }
 
