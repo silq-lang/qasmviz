@@ -24,6 +24,8 @@ struct PulseBasis {
 struct ParametricGate {
     string name;
     string[] arguments;
+    size_t[] lanes;
+    bool rebase;
 }
 
 struct NativeTarget {
@@ -139,6 +141,118 @@ struct NativeTarget {
             case "U", "u3": euler(arg(0), arg(1), arg(2), name == "U"); break;
             default: assert(0);
         }
+        return gates;
+    }
+
+    ParametricGate[] parametricPair(string name, string modifier, string[] arguments) const {
+        ParametricGate[] gates;
+        void fixedGate(string name, size_t[] lanes) { gates ~= ParametricGate(name, [], lanes, true); }
+        void singleGate(string name, string[] args, size_t lane) {
+            foreach (step; parametricSingle(name, args)) {
+                step.lanes = [lane];
+                gates ~= step;
+            }
+        }
+        void cx() { fixedGate("cx", [0, 1]); }
+        void both(string name) {
+            fixedGate(name, [0]);
+            fixedGate(name, [1]);
+        }
+        string arg(size_t i) { return "float[64](" ~ arguments[i] ~ ")"; }
+
+        void zz(string angle) {
+            switch (pair) {
+                case Pair.rzz: gates ~= ParametricGate("rzz", [angle]); break;
+                case Pair.zzphase: gates ~= ParametricGate("zzphase", [angle ~ "/" ~ piLiteral]); break;
+                case Pair.zz: gates ~= ParametricGate("zz", [angle ~ "/(2*" ~ piLiteral ~ ")"]); break;
+                case Pair.tk2: gates ~= ParametricGate("tk2", ["0", "0", angle]); break;
+                default:
+                    cx();
+                    singleGate("rz", [angle], 1);
+                    cx();
+                    break;
+            }
+        }
+        void xx(string angle) {
+            switch (pair) {
+                case Pair.rxx: gates ~= ParametricGate("rxx", [angle]); break;
+                case Pair.xxphase: gates ~= ParametricGate("xxphase", [angle ~ "/" ~ piLiteral]); break;
+                case Pair.tk2: gates ~= ParametricGate("tk2", [angle, "0", "0"]); break;
+                default:
+                    both("h");
+                    zz(angle);
+                    both("h");
+                    break;
+            }
+        }
+        void controlledZ(string angle) {
+            singleGate("rz", [angle ~ "/2"], 1);
+            cx();
+            singleGate("rz", ["-" ~ angle ~ "/2"], 1);
+            cx();
+        }
+        void controlledEuler(string theta, string phi, string lambda, string phase) {
+            auto sum = "(" ~ phi ~ "+" ~ lambda ~ ")/2";
+            singleGate("p", [phase ~ "+" ~ sum], 0);
+            singleGate("p", ["(" ~ lambda ~ "-" ~ phi ~ ")/2"], 1);
+            cx();
+            singleGate("u3", ["-" ~ theta ~ "/2", "0", "-" ~ sum], 1);
+            cx();
+            singleGate("u3", [theta ~ "/2", phi, "0"], 1);
+        }
+
+        if (modifier.length) {
+            switch (name) {
+                case "p", "u1": name = "cp"; break;
+                case "rx", "ry", "rz": name = "c" ~ name; break;
+                case "U", "u2", "u3": break;
+                default: return [];
+            }
+        }
+        if (modifier == "negctrl") fixedGate("x", [0]);
+        switch (name) {
+            case "rzz": zz(arg(0)); break;
+            case "rxx": xx(arg(0)); break;
+            case "ryy":
+                if (pair == Pair.tk2) gates ~= ParametricGate("tk2", ["0", arg(0), "0"]);
+                else {
+                    both("sdg");
+                    xx(arg(0));
+                    both("s");
+                }
+                break;
+            case "cp":
+                singleGate("p", [arg(0) ~ "/2"], 0);
+                singleGate("p", [arg(0) ~ "/2"], 1);
+                cx();
+                singleGate("p", ["-" ~ arg(0) ~ "/2"], 1);
+                cx();
+                break;
+            case "crz": controlledZ(arg(0)); break;
+            case "crx":
+                fixedGate("h", [1]);
+                controlledZ(arg(0));
+                fixedGate("h", [1]);
+                break;
+            case "cry":
+                fixedGate("sx", [1]);
+                controlledZ(arg(0));
+                fixedGate("sxdg", [1]);
+                break;
+            case "cu", "cu3":
+                controlledEuler(arg(0), arg(1), arg(2), name == "cu" ? arg(3) : "0");
+                break;
+            case "U", "u3":
+                if (!modifier.length) return [];
+                controlledEuler(arg(0), arg(1), arg(2), name == "U" ? arg(0) ~ "/2" : "0");
+                break;
+            case "u2":
+                if (!modifier.length) return [];
+                controlledEuler("(" ~ piLiteral ~ "/2)", arg(0), arg(1), "0");
+                break;
+            default: return [];
+        }
+        if (modifier == "negctrl") fixedGate("x", [0]);
         return gates;
     }
 }

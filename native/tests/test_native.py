@@ -91,6 +91,30 @@ x q[3]; p(theta) q[3]; U(theta,theta/2,-theta) q[4];
                     self.assertEqual(a['basis'].ljust(len(b['basis']), '0'), b['basis'])
                     self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']))
 
+    def test_hardware_pair_rotations_and_controls_can_keep_runtime_parameters(self):
+        source = HEADER + """input float[64] theta; qubit[3] q;
+h q[0]; h q[1]; x q[2];
+rzz(theta/2) q[0],q[2]; rxx(theta) q[1],q[2]; ryy(-theta) q[0],q[1];
+cp(theta) q[0],q[1]; ctrl @ U(theta,2*theta,theta/3) q[1],q[2];
+negctrl @ rx(theta) q[0],q[2]; cry(theta) q[0],q[2]; crz(-theta) q[1],q[0];
+negctrl @ gphase(theta) q[1];
+"""
+        targets = ['--cx-u', '--tk2', '--rxx-rx', '--ecr-sx', '--xxphase-rx', '--quantinuum-h',
+                   '--ionq-forte', '--google-sqrtiswap']
+        if 'FakeFez routing: available' in cli('', '--help').stdout:
+            targets.append('--fez')
+        run_flags = ('--input=theta=0.37', '--run', '--json')
+        original = json.loads(cli(source, *run_flags).stdout)['statevector']
+        for target in targets:
+            with self.subTest(target=target):
+                report = json.loads(cli(source, target, '--dump', '--cost', '--json').stdout)
+                self.assertIsNotNone(report['depth'])
+                self.assertGreater(report['2q-count']['lower'], 0)
+                actual = json.loads(cli(report['qasm3'], *run_flags).stdout)['statevector']
+                for a, b in zip(original, actual, strict=True):
+                    self.assertEqual(a['basis'].ljust(len(b['basis']), '0'), b['basis'])
+                    self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']))
+
     def test_quantum_array_declarations_are_equivalent_to_registers(self):
         body = """const int width_ = 2;
 def flip(qubit[2] wires) { x wires; }

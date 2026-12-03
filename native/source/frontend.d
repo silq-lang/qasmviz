@@ -3943,9 +3943,9 @@ private class Frontend {
             domains = plan(runtime);
             if (!domains.length) return "";
         } catch (SynthesisError exc) {
-            if (auto recipe = parametricSingle(stmt)) {
-                auto wire = stmt.wires[0];
-                bool indirect = wire.index !is null && wire.span.begin !in selections && known(wire.index) is null;
+            if (auto recipe = parametricRecipe(stmt)) {
+                bool indirect = stmt.wires.canFind!(wire => wire.index !is null &&
+                    wire.span.begin !in selections && known(wire.index) is null);
                 if (!indirect || !options.hardware.isFez && symbolicOperands(stmt)) {
                     auto output = lower(stmt, counts, indirect, recipe);
                     parametricGates[stmt] = recipe;
@@ -4047,12 +4047,38 @@ private class Frontend {
             realGateParameter(expression.left) && realGateParameter(expression.right);
     }
 
-    ParametricGate[] parametricSingle(Statement stmt) {
-        if (!options.hardware.flag.length || stmt.wires.length != 1 || stmt.modifier.length || stmt.modifiers.length ||
+    ParametricGate[] parametricRecipe(Statement stmt) {
+        if (!options.hardware.flag.length || !stmt.arguments.length || stmt.modifiers.length ||
             stmt.arguments.canFind!(argument => !realGateParameter(argument))) return [];
         string[] arguments;
         foreach (arg; stmt.arguments) arguments ~= program.source[arg.span.begin .. arg.span.end];
-        return options.hardware.parametricSingle(canonicalName(stmt.name), arguments);
+        auto name = canonicalName(stmt.name);
+        if (stmt.wires.length == 2) return options.hardware.parametricPair(name, stmt.modifier, arguments);
+        if (stmt.wires.length != 1) return [];
+        if (!stmt.modifier.length) return options.hardware.parametricSingle(name, arguments);
+        if (name != "gphase") return [];
+        auto recipe = options.hardware.parametricSingle("p", arguments);
+        if (stmt.modifier != "negctrl") return recipe;
+        auto flip = ParametricGate("x", [], [], true);
+        return flip ~ recipe ~ flip;
+    }
+
+    void visitParametric(ParametricGate[] recipe, Wire[] wires, Span span,
+                         scope void delegate(string, string, Wire[], long) emit) {
+        foreach (step; recipe) {
+            Wire[] operands;
+            if (!step.lanes.length) operands = wires;
+            else foreach (i; step.lanes) operands ~= wires[i];
+            if (!step.rebase) {
+                emit(step.name, parametricLabel(step), operands, step.arguments.length ? -1 : 0);
+                continue;
+            }
+            foreach (primitive; options.hardware.lower(step.name, "", [], operands, span)) {
+                if (primitive.name == "gphase")
+                    emit("gphase", format!"gphase(%s)"(unshadowedPhase(primitive.phase)), [], 0);
+                else emit(primitive.name, primitiveLabel(primitive), primitive.wires, primitiveT(primitive));
+            }
+        }
     }
 
     Rational* phaseCoefficient(Expr expression, Binding variable) {
@@ -4530,9 +4556,7 @@ private class Frontend {
             Wire[] wires;
             foreach (operand; stmt.wires) wires ~= wireAt(operand, i);
             if (recipe.length) {
-                foreach (step; recipe) {
-                    emit(step.name, parametricLabel(step), wires, step.arguments.length ? -1 : 0);
-                }
+                visitParametric(recipe, wires, stmt.span, &emit);
                 continue;
             }
             auto operations = decompose(stmt, arguments, wires);
@@ -4992,13 +5016,16 @@ private class Frontend {
                     node = new ScheduleNode(LayerKind.gates);
                     visitGate(stmt, statics, (ids, operandList) {
                         if (auto recipe = stmt in parametricGates) {
-                            spendSchedule(recipe.length);
-                            foreach (step; *recipe) if (step.name != "gphase") {
-                                auto unknown = step.arguments.length != 0;
-                                node.layers ~= Layer.operation(ids, 0, unknown);
-                                countNodeGate(node.counts, step.name, ids.length);
-                                node.unknownT |= unknown;
-                            }
+                            visitParametric(*recipe, operandList, stmt.span, (name, label, wires, cost) {
+                                spendSchedule(1);
+                                if (name == "gphase") return;
+                                size_t[] actual;
+                                foreach (wire; wires) actual ~= wire.id;
+                                node.layers ~= Layer.operation(actual, cost < 0 ? 0UL : cast(ulong)cost, cost < 0);
+                                countNodeGate(node.counts, name, actual.length);
+                                if (cost < 0) node.unknownT = true;
+                                else node.counts["t-count"] += cast(ulong)cost;
+                            });
                             node.events ~= Primitive(diagonal(stmt.name) ? "diagonal" : "unsupported", operandList);
                             return;
                         }
@@ -6086,8 +6113,12 @@ private class Frontend {
                                         label = (mod.parameter is null ? mod.name : "pow(" ~ text(mod.parameter.span) ~ ")") ~ " @ " ~ label;
                                     diagram.gate(label, ids, stmt.modifier);
                                 } else if (auto recipe = stmt in parametricGates) {
-                                    foreach (step; *recipe)
-                                        if (step.name != "gphase") diagram.gate(parametricLabel(step), ids);
+                                    visitParametric(*recipe, wireList, stmt.span, (name, label, wires, cost) {
+                                        if (name == "gphase") return;
+                                        size_t[] actual;
+                                        foreach (wire; wires) actual ~= wire.id;
+                                        diagram.gate(label, actual);
+                                    });
                                 } else foreach (gate; decompose(stmt, gateArguments(stmt, statics), wireList)) {
                                     if (gate.name == "gphase") continue;
                                     size_t[] wires;
