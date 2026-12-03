@@ -1,5 +1,6 @@
 module schedule;
 
+import gates : Primitive;
 import std.algorithm : max;
 
 enum Metric : size_t { logical, t, two }
@@ -19,6 +20,9 @@ struct Layer {
 final class ScheduleNode {
     LayerKind kind;
     Layer[] layers;
+    Primitive[] events;
+    ulong[string] counts;
+    bool unknownT, positiveGuard, complexGuard;
     size_t[] wires; // Includes both fields for a measurement, or all possible wires of a branch.
     size_t[] keys;  // Physical classical bit addresses.
     ScheduleNode[] yes, no;

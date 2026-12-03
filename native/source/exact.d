@@ -55,6 +55,12 @@ struct Rational {
         return numerator == rhs.numerator && denominator == rhs.denominator;
     }
 
+    Rational* boxed() {
+        auto copy = new Rational;
+        *copy = this;
+        return copy;
+    }
+
     bool isInteger() const { return denominator == 1; }
     bool isZero() const { return numerator == 0; }
 

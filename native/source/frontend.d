@@ -1,6 +1,8 @@
 module frontend;
 
 import approximation : Approximation;
+import basis_facts : diagonal;
+import feedback : FeedbackResult, analyzeFeedback;
 import basis : CliffordBasis, cliffordDefinitions, cliffordNames, nonstandardCliffords;
 import exact : ArithmeticLimit, Rational;
 import inlining : expandDefinitions;
@@ -1066,6 +1068,28 @@ private class Frontend {
                         if (unknown && cliffordT) throw new AnalysisUnavailable();
                         spendSchedule(1 + lowered.length);
                         node.layers ~= gateLayers(ids, lowered, unknown);
+                        if (cliffordT) {
+                            foreach (operation; lowered) {
+                                if (operation.name == "gphase") continue;
+                                countNodeGate(node.counts, operation.name, operation.wires.length);
+                                if (operation.name == "t" || operation.name == "tdg") ++node.counts["t-count"];
+                            }
+                            node.events ~= lowered;
+                        } else {
+                            countNodeGate(node.counts, stmt.name, operandList.length);
+                            foreach (operation; lowered)
+                                if (operation.name == "t" || operation.name == "tdg") ++node.counts["t-count"];
+                            node.unknownT |= unknown;
+                            if (!stmt.modifier.length && (cliffordNames.canFind(stmt.name) || stmt.name == "CX")) {
+                                node.events ~= Primitive(stmt.name == "CX" ? "cx" : stmt.name, operandList);
+                            } else if (unknown && diagonal(stmt.name) && !stmt.modifier.length) {
+                                node.events ~= Primitive("diagonal", operandList);
+                            } else if (!unknown && stmt.name == "cp" && !stmt.modifier.length) {
+                                node.events ~= Primitive("diagonal", operandList);
+                            } else if (unknown) {
+                                node.events ~= Primitive("unsupported", operandList);
+                            } else node.events ~= lowered;
+                        }
                     });
                     break;
                 case Op.block:
@@ -1080,6 +1104,16 @@ private class Frontend {
                         node = new ScheduleNode(LayerKind.choice);
                         node.keys = guardBits(stmt.value, statics);
                         if (!node.keys.length) throw new AnalysisUnavailable();
+                        try {
+                            auto test = qasm2Condition(stmt.value, statics);
+                            if (test.binding.size == 1)
+                                node.positiveGuard = (test.value == 1) != test.inverted;
+                            else node.complexGuard = true;
+                        } catch (Qasm2ExportError) {
+                            // Timing allows compound guards. The fast count
+                            // stream requires a single bit with known polarity.
+                            node.complexGuard = true;
+                        }
                         node.wires = affected(stmt);
                         node.yes = schedule(stmt.body, statics, true);
                         node.no = schedule(stmt.alternative, statics, true);
@@ -1113,9 +1147,40 @@ private class Frontend {
             auto a = lower.peak(), b = upper.peak();
             foreach (i, name; depthNames)
                 if (i != Metric.t || !upper.unknownT) result.depthBounds[name] = Bound(a[i], b[i]);
+            if (result.dynamic && result.width < 64) {
+                auto budget = new ProofBudget(2048 + min(program.source.length, 500_000) * 24);
+                auto streamed = analyzeFeedback(nodes, budget);
+                attachFeedbackCounts(streamed);
+            }
         } catch (AnalysisUnavailable) {
+        } catch (ArithmeticLimit) {
         } catch (SynthesisError) {
         }
+    }
+
+    static void countNodeGate(ref ulong[string] counts, string name, size_t arity) {
+        ++counts["gate-count"];
+        ++counts["gate:" ~ name];
+        if (arity == 2) ++counts["2q-count"];
+        if (name == "cx" || name == "CX") ++counts["cx-count"];
+    }
+
+    void attachFeedbackCounts(FeedbackResult streamed) {
+        auto report = ["initial-state": JSONValue("zero")];
+        JSONValue[string] gates;
+        foreach (metric; Result.metrics) {
+            Rational* cost = streamed.counts.get(metric, new Rational(0));
+            report[metric] = cost is null ? JSONValue(null) : fraction(Quadratic(1) * *cost);
+        }
+        foreach (key; result.counts.keys) {
+            if (key.length <= 5 || key[0 .. 5] != "gate:") continue;
+            auto cost = streamed.counts.get(key, new Rational(0));
+            gates[key[5 .. $]] = cost is null ? JSONValue(null) : fraction(Quadratic(1) * *cost);
+        }
+        report["gate-counts"] = JSONValue(gates);
+        report["status"] = JSONValue(streamed.partial ? "partial" : "exact");
+        if (streamed.partial) report["reason"] = JSONValue("some measurement probabilities or synthesis costs are unknown");
+        result.expectations = report;
     }
 
     void analyzeExpectations() {
