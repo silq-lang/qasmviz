@@ -181,6 +181,7 @@ private struct StretchTerm {
 
 private struct StretchPlan {
     Number*[Statement] values;
+    Number*[Statement] knownTimings;
     StretchTerm[Statement] durations;
     Statement[] variables;
     bool optimize;
@@ -2200,11 +2201,17 @@ private class Frontend {
     }
 
     StretchPlan planLocalStretches(Statement[] body, ProofBudget budget) {
-        budget.spend(body.length);
         StretchPlan plan;
-        if (!body.canFind!freeStretch) return plan;
-        scopes.length += 1;
-        scope(exit) scopes.length -= 1;
+        bool hasStretch(Statement[] statements) {
+            foreach (stmt; statements) {
+                budget.spend(1);
+                if (freeStretch(stmt)) return true;
+                if ([Op.block, Op.if_, Op.while_].canFind(stmt.op) &&
+                    (hasStretch(stmt.body) || hasStretch(stmt.alternative))) return true;
+            }
+            return false;
+        }
+        if (!hasStretch(body)) return plan;
         size_t[Binding] variables;
         StretchTerm[Binding] derived;
         Number*[size_t] lower, upper;
@@ -2293,24 +2300,46 @@ private class Frontend {
         // Independent stretch variables each have one feasible interval.
         // Its minimum solves nondecreasing delays. A decreasing delay
         // needs an objective unless its stretch is fixed by the bounds.
-        foreach (stmt; body) {
-            budget.spend(1);
-            if (stmt.op == Op.declare) {
-                if (stmt.name in scopes[$-1]) throw new Diagnostic(stmt.span, "duplicate declaration of " ~ stmt.name);
-                Binding binding;
-                if (freeStretch(stmt)) {
-                    binding = new Binding;
-                    binding.type = Type.stretch;
-                    variables[binding] = plan.variables.length;
-                    plan.variables ~= stmt;
-                } else if (localTimingValue(stmt)) {
-                    binding = new Binding;
-                    binding.type = stmt.type;
+        void collect(Statement[] statements) {
+            scopes.length += 1;
+            scope(exit) scopes.length -= 1;
+            foreach (stmt; statements) {
+                budget.spend(1);
+                if (stmt.op == Op.block) {
+                    collect(stmt.body);
+                    continue;
+                }
+                if (stmt.op == Op.if_ || stmt.op == Op.while_) {
                     checkExpr(stmt.value);
-                    derived[binding] = affine(stmt.value);
-                } else binding = timingConstant(stmt);
-                scopes[$-1][stmt.name] = binding;
-            } else if ([Op.delay, Op.gate, Op.measure, Op.reset, Op.box, Op.barrier, Op.nop, Op.alias_, Op.pragma_].canFind(stmt.op)) {
+                    auto guard = known(stmt.value);
+                    if (guard is null || stmt.op == Op.while_ && !guard.zero) throw new AnalysisUnavailable();
+                    if (stmt.op == Op.if_) collect(guard.zero ? stmt.alternative : stmt.body);
+                    continue;
+                }
+                if (stmt.op == Op.declare) {
+                    if (stmt.name in scopes[$-1]) throw new Diagnostic(stmt.span, "duplicate declaration of " ~ stmt.name);
+                    Binding binding;
+                    if (freeStretch(stmt)) {
+                        binding = new Binding;
+                        binding.type = Type.stretch;
+                        variables[binding] = plan.variables.length;
+                        plan.variables ~= stmt;
+                    } else if (localTimingValue(stmt)) {
+                        binding = new Binding;
+                        binding.type = stmt.type;
+                        checkExpr(stmt.value);
+                        auto term = affine(stmt.value);
+                        if (!term.coefficients.length && term.unit) {
+                            binding.value = duration(term.offset, term.unit);
+                            plan.knownTimings[stmt] = binding.value;
+                        }
+                        derived[binding] = term;
+                    } else binding = timingConstant(stmt);
+                    scopes[$-1][stmt.name] = binding;
+                    continue;
+                }
+                if (![Op.delay, Op.gate, Op.measure, Op.reset, Op.box, Op.barrier, Op.nop, Op.alias_, Op.pragma_].canFind(stmt.op))
+                    throw new AnalysisUnavailable();
                 if (stmt.size is null) continue;
                 checkExpr(stmt.size);
                 auto term = affine(stmt.size);
@@ -2326,8 +2355,9 @@ private class Frontend {
                         tighten(lower, variable, duration(max(Rational(0), limit), term.unit), true);
                     else tighten(upper, variable, duration(limit, term.unit), false);
                 }
-            } else throw new AnalysisUnavailable();
+            }
         }
+        collect(body);
         foreach (variable, decl; plan.variables) {
             auto minimum = lower.get(variable, null);
             auto maximum = upper.get(variable, null);
@@ -2424,7 +2454,11 @@ private class Frontend {
         auto outerBudget = activeTimingBudget;
         activeTimingBudget = budget;
         scope(exit) activeTimingBudget = outerBudget;
-        auto stretches = solveStretches ? planLocalStretches(statements, budget) : StretchPlan.init;
+        StretchPlan stretches;
+        if (solveStretches) {
+            try { stretches = planLocalStretches(statements, budget); }
+            catch (AnalysisUnavailable) {} // A statically dead arm may contain unused stretches.
+        }
         TimedEvent[] events;
         auto floor = Rational(0), peak = floor;
         TimingUnit unit;
@@ -2603,7 +2637,7 @@ private class Frontend {
                         if (value !is null || stretches.optimize && localTimingValue(stmt)) {
                             binding = new Binding;
                             binding.type = stmt.type;
-                            if (!stretches.optimize) binding.value = *value;
+                            binding.value = stretches.optimize ? stretches.knownTimings.get(stmt, null) : *value;
                             binding.immutableValue = true;
                         } else binding = timingConstant(stmt);
                     } else {

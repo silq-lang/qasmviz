@@ -496,6 +496,38 @@ bad = durationof({
         self.assertEqual(impossible.returncode, 2)
         self.assertIn('stretch constraints have no nonnegative schedule', impossible.stderr)
 
+    def test_timing_constraints_follow_nested_scopes_and_statically_selected_branches(self):
+        source = HEADER + """qubit[3] q; output duration coupled; output duration shadowed; output duration counted;
+coupled = durationof({
+    stretch leading;
+    {
+        stretch trailing;
+        delay[leading+trailing-7ns] q[2]; delay[2*trailing] q[1];
+    }
+    duration limit = 8ns;
+    if (limit/1ns == 8) { delay[limit-leading] q[0]; }
+    else { delay[100ns] q[0]; }
+});
+shadowed = durationof({
+    {
+        stretch wait;
+        delay[wait-2ns] q[0];
+        { stretch wait; delay[wait-5ns] q[1]; delay[wait] q[1]; }
+        barrier q; delay[wait] q[0];
+    }
+});
+counted = durationof({
+    if (false) { stretch unused; delay[unused] q[0]; }
+    for int i in [0:2] { delay[1ns] q[0]; }
+});
+"""
+        report = json.loads(cli(source, '--run', '--json').stdout)
+        self.assertEqual(report['outputs'], {
+            'coupled': {'unit': 'ns', 'value': {'numerator': 1, 'denominator': 2}},
+            'shadowed': {'unit': 'ns', 'value': {'numerator': 7, 'denominator': 1}},
+            'counted': {'unit': 'ns', 'value': {'numerator': 3, 'denominator': 1}},
+        })
+
     def test_fixed_box_rejects_an_explicit_schedule_that_cannot_fit(self):
         body = 'delay[6ns] q[0]; delay[7ns] q[1]; barrier q; delay[2ns] q[0];'
         for bound, succeeds in [('9ns', True), ('8ns', False), ('8dt', True), ('0dt', False)]:
