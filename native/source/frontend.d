@@ -203,6 +203,11 @@ private struct BitAddress {
     size_t key() const { return register_.readySlot + offset; }
 }
 
+private struct ReadoutLane {
+    size_t bit;
+    size_t cell = size_t.max;
+}
+
 private struct Induction {
     Binding counter;
     Domain iterations;
@@ -1976,10 +1981,29 @@ private class Frontend {
         }
         auto position = axes(target.index);
         auto rank = binding.dimensions.length;
-        if (binding.type != Type.bit || position.length < rank || position.length > rank + 1 ||
-            position[0 .. rank].canFind!(part => slice(part)))
-            throw new Diagnostic(target.span, "array measurement requires one bit or bit-register element");
+        if (binding.type != Type.bit)
+            throw new Diagnostic(target.span, "array measurement needs a bit target");
         checkExpr(target.index);
+        if (arraySlice(position, rank)) {
+            if (binding.valueWidth || position.length > rank)
+                throw new Diagnostic(target.span, "array measurement needs one bit-register element or a vector of scalar bits");
+            size_t[] retained;
+            foreach (i, extent; binding.dimensions) {
+                if (i < position.length && position[i].kind == ExprKind.set)
+                    throw new Diagnostic(position[i].span, "classical arrays use integer indices or ranges");
+                if (i >= position.length || slice(position[i])) retained ~= extent;
+            }
+            if (retained.length != 1)
+                throw new Diagnostic(target.span, "array measurement needs a one-dimensional bit selection");
+            try {
+                auto region = arraySection(target.index, binding, null, true);
+                return Bound(region.cells, region.cells);
+            } catch (AnalysisUnavailable) {
+                return Bound(0, retained[0]);
+            }
+        }
+        if (position.length > rank + 1)
+            throw new Diagnostic(target.span, "array measurement requires one bit or bit-register element");
         validateArrayAddress(target, binding);
         auto width = max(1, binding.valueWidth);
         if (position.length > rank) {
@@ -3224,7 +3248,7 @@ private class Frontend {
             if (stmt.type == Type.bool_) throw new Diagnostic(stmt.size.span, "bool does not have a width");
         }
         if (stmt.dimensions.length) {
-            declareArray(stmt, binding);
+            declareArray(stmt, binding, counts);
             return;
         }
         if (stmt.type == Type.qubit) {
@@ -3355,10 +3379,9 @@ private class Frontend {
         }
     }
 
-    void declareArray(Statement stmt, Binding binding) {
+    void declareArray(Statement stmt, Binding binding, ref Bound[string] counts) {
         if (scopes.length != 1)
             throw new Diagnostic(stmt.span, "array storage requires a global declaration");
-        if (stmt.wires.length) throw new Diagnostic(stmt.span, "an array cannot be initialized by measurement");
         arrayShape(binding, stmt.dimensions, stmt.span);
         binding.readySlot = readySlots;
         readySlots += binding.cells;
@@ -3376,6 +3399,10 @@ private class Frontend {
         scopes[$-1][stmt.name] = binding;
         destinations[stmt] = binding;
         if (stmt.direction == Direction.output) outputRegisters ~= binding;
+        if (stmt.wires.length) {
+            auto measured = checkMeasurement(stmt, Reference(stmt.span, stmt.name), counts);
+            add(counts, "measurements", measured);
+        }
     }
 
     static void walkArray(Expr expression, size_t[] shape, scope void delegate(Expr) element) {
@@ -4636,10 +4663,11 @@ private class Frontend {
                     node = new ScheduleNode(LayerKind.measure);
                     node.wires = runtimeWires(stmt.wires[0], statics, true);
                     auto target = destinations.get(stmt, null);
-                    if (target !is null && target.dimensions.length) throw new AnalysisUnavailable();
-                    if (target !is null)
-                        foreach (offset; measurementOffsets(stmt, target, statics, node.wires.length))
-                            node.keys ~= bitAddress(target, offset).key;
+                    if (target !is null) {
+                        if (target.dimensions.length && target.valueWidth) throw new AnalysisUnavailable();
+                        foreach (lane; measurementLanes(stmt, target, statics, node.wires.length))
+                            node.keys ~= lane.cell == size_t.max ? bitAddress(target, lane.bit).key : target.readySlot + lane.cell;
+                    }
                     break;
                 case Op.switch_:
                     auto selector = known(stmt.value, statics);
@@ -5761,11 +5789,12 @@ private class Frontend {
                         try {
                             auto target = destinations.get(stmt, null);
                             auto wires = runtimeWires(stmt.wires[0], statics);
-                            auto selection = measurementOffsets(stmt, target, statics, wires.length);
+                            auto selection = measurementLanes(stmt, target, statics, wires.length);
                             foreach (i, wire; wires) {
-                                auto label = target is null ? "M" : target.dimensions.length ? "M→" ~ text(stmt.target.span) :
+                                auto label = target is null ? "M" : target.dimensions.length ?
+                                             "M→" ~ (stmt.target.name.length ? text(stmt.target.span) : target.name) :
                                              target.size == 1 ? "M→" ~ target.name :
-                                             format!"M→%s[%s]"(target.name, selection[i]);
+                                             format!"M→%s[%s]"(target.name, selection[i].bit);
                                 diagram.gate(label, [wire]);
                             }
                         } catch (AnalysisUnavailable) {
@@ -5988,9 +6017,9 @@ private class Frontend {
                     if (binding is null) throw new Qasm2ExportError("discarded measurements require a destination");
                     if (binding.dimensions.length) throw new Qasm2ExportError("OpenQASM 2 cannot measure into arrays");
                     auto wires = runtimeWires(stmt.wires[0], statics);
-                    auto offsets = measurementOffsets(stmt, binding, statics, wires.length);
+                    auto lanes = measurementLanes(stmt, binding, statics, wires.length);
                     foreach (i, q; wires) {
-                        auto address = bitAddress(binding, offsets[i]);
+                        auto address = bitAddress(binding, lanes[i].bit);
                         auto register = Qasm2Writer.classical(address.register_.exportIndex);
                         writer.operation(format!"measure q[%s] -> %s[%s]"(q, register, address.offset), guard);
                     }
@@ -6085,8 +6114,7 @@ private class Frontend {
         }
     }
 
-    Shot[] measureAll(size_t[] wires, Binding target, size_t[] offsets, Shot first, bool reset,
-                      size_t arrayCell = size_t.max) {
+    Shot[] measureAll(size_t[] wires, Binding target, ReadoutLane[] lanes, Shot first, bool reset) {
         Shot[] paths = [first];
         foreach (i, wire; wires) {
             Shot[] next;
@@ -6096,7 +6124,7 @@ private class Frontend {
                     shot.clock.apply(Layer.operation([wire], 0));
                 } else {
                     ++shot.counts["measurements"];
-                    auto keys = target is null || arrayCell != size_t.max ? [] : [bitAddress(target, offsets[i]).key];
+                    auto keys = target is null || lanes[i].cell != size_t.max ? [] : [bitAddress(target, lanes[i].bit).key];
                     shot.clock.measure(wire, keys);
                 }
                 auto measured = shot.exact.measure(wire);
@@ -6105,7 +6133,7 @@ private class Frontend {
                     if (state is null) continue;
                     auto path = bit == 1 ? alternate : shot;
                     path.exact = state;
-                    if (target !is null) writeMeasurementBit(target, arrayCell, offsets[i], bit == 1, path);
+                    if (target !is null) writeMeasurementBit(target, lanes[i], bit == 1, path);
                     if (reset && bit == 1) state.gate("x", [wire]);
                     next ~= path;
                 }
@@ -6118,60 +6146,70 @@ private class Frontend {
     Shot[] readout(Statement stmt, Shot shot) {
         auto target = destinations.get(stmt, null);
         auto wires = runtimeWires(stmt.wires[0], shot);
-        auto offsets = measurementOffsets(stmt, target, shot, wires.length);
-        size_t arrayCell = size_t.max;
-        if (target !is null && target.dimensions.length)
-            arrayCell = elementAddress(axes(stmt.target.index), target, shot);
+        auto lanes = measurementLanes(stmt, target, shot, wires.length);
         if (shot.simulation !is null) {
             foreach (i, wire; wires) {
                 auto measured = shot.simulation.measure(wire);
-                if (target !is null) writeMeasurementBit(target, arrayCell, offsets[i], measured, shot);
+                if (target !is null) writeMeasurementBit(target, lanes[i], measured, shot);
             }
             return [shot];
         }
         auto dependencies = guardBits(stmt.wires[0].index, shot) ~ guardBits(stmt.target.index, shot);
-        if (arrayCell != size_t.max) dependencies ~= target.readySlot + arrayCell;
         shot.clock.sync(wires, dependencies);
-        auto paths = measureAll(wires, target, offsets, shot, false, arrayCell);
-        if (arrayCell != size_t.max)
-            foreach (path; paths) path.clock.capture(wires, target.readySlot + arrayCell);
+        size_t[][size_t] cellWires;
+        if (target !is null && target.dimensions.length) {
+            foreach (i, lane; lanes) cellWires[lane.cell] ~= wires[i];
+            foreach (cell, selected; cellWires) shot.clock.sync(selected, [target.readySlot + cell]);
+        }
+        auto paths = measureAll(wires, target, lanes, shot, false);
+        foreach (path; paths)
+            foreach (cell, selected; cellWires) path.clock.capture(selected, target.readySlot + cell);
         return paths;
     }
 
-    void writeMeasurementBit(Binding target, size_t arrayCell, size_t bit, bool measured, Shot shot) {
-        if (arrayCell == size_t.max) {
-            writeBit(target, bit, measured, shot);
+    void writeMeasurementBit(Binding target, ReadoutLane lane, bool measured, Shot shot) {
+        if (lane.cell == size_t.max) {
+            writeBit(target, lane.bit, measured, shot);
             return;
         }
         auto data = writableArray(target, shot);
-        auto earlier = data.elements[arrayCell];
-        data.elements[arrayCell] = elementWithBit(target, earlier, bit, new Number(Rational(measured)));
+        auto earlier = data.elements[lane.cell];
+        data.elements[lane.cell] = elementWithBit(target, earlier, lane.bit, new Number(Rational(measured)));
     }
 
-    size_t[] measurementOffsets(Statement stmt, Binding target, Shot shot, size_t width) {
+    ReadoutLane[] measurementLanes(Statement stmt, Binding target, Shot shot, size_t width) {
         if (target is null) return [];
+        ReadoutLane[] lanes;
         if (target.dimensions.length) {
             if (target.type != Type.bit || target.valueWidth > 4096) throw new AnalysisUnavailable();
             auto bits = max(1, target.valueWidth);
             auto position = axes(stmt.target.index);
-            size_t[] offsets;
-            if (position.length > target.dimensions.length) {
-                auto index = position[$-1];
-                offsets = slice(index) ? selectionOffsets(index, bits, shot) : [arrayIndex(index, bits, shot)];
+            if (arraySlice(position, target.dimensions.length)) {
+                auto region = arraySection(stmt.target.index, target, shot);
+                if (region.cells != width || region.shape.length != 1)
+                    throw new Diagnostic(stmt.span, "measurement needs a writable bit target of the same width");
+                lanes.length = width;
+                foreach (i, ref lane; lanes) lane = ReadoutLane(0, region.offset(i));
             } else {
-                offsets.length = bits;
-                foreach (i, ref offset; offsets) offset = i;
+                auto cell = elementAddress(position, target, shot);
+                size_t[] offsets;
+                if (position.length > target.dimensions.length) {
+                    auto index = position[$-1];
+                    offsets = slice(index) ? selectionOffsets(index, bits, shot) : [arrayIndex(index, bits, shot)];
+                } else {
+                    offsets.length = bits;
+                    foreach (i, ref offset; offsets) offset = i;
+                }
+                foreach (bit; offsets) lanes ~= ReadoutLane(bit, cell);
             }
-            if (offsets.length != width)
+        } else {
+            if (stmt.target.index is null && target.size != width)
                 throw new Diagnostic(stmt.span, "measurement needs a writable bit target of the same width");
-            return offsets;
+            foreach (bit; readoutOffsets(stmt.target, target, shot)) lanes ~= ReadoutLane(bit);
         }
-        if (stmt.target.index is null && target.size != width)
+        if (lanes.length != width)
             throw new Diagnostic(stmt.span, "measurement needs a writable bit target of the same width");
-        auto offsets = readoutOffsets(stmt.target, target, shot);
-        if (offsets.length != width)
-            throw new Diagnostic(stmt.span, "measurement needs a writable bit target of the same width");
-        return offsets;
+        return lanes;
     }
 
 }

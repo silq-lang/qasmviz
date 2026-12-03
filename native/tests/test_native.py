@@ -647,6 +647,24 @@ if (recorded[0][2]) { x q[3]; }
         self.assertEqual(full['outputs']['recorded'], ['0101'])
         self.assertEqual(full['statevector'], partial['statevector'])
 
+    def test_measurement_into_bit_array_vectors_and_strided_rows(self):
+        source = HEADER + """qubit[4] q; x q[1]; x q[3];
+array[bit,4] captured = measure q;
+bit pick = measure q[3];
+output array[bit,2,4] rows;
+rows[int(pick),3:-2:1] = measure q[{3,0}];
+if (rows[int(pick),3] && !rows[int(pick),1] && captured[1]) { t q[1]; }
+"""
+        result = json.loads(cli(source, '--clifford-t', '--cost', '--run', '--json').stdout)
+        self.assertEqual(result['measurements'], {'lower': 7, 'upper': 7})
+        self.assertEqual(result['run']['outputs']['rows'], [[None]*4, [None, 0, None, 1]])
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
+        wrong = source.replace('rows[int(pick),3:-2:1]', 'rows')
+        self.assertIn('one-dimensional bit selection', cli(wrong, '--dump', check=False).stderr)
+        fair = HEADER + 'qubit[2] q; h q[0]; array[bit,2] b = measure q; if (b[0]) { t q[1]; }'
+        cost = json.loads(cli(fair, '--clifford-t', '--json').stdout)
+        self.assertEqual(cost['expected-counts']['t-count'], {'numerator': 1, 'denominator': 2})
+
     def test_multidimensional_arrays_keep_copies_and_measurement_paths_independent(self):
         source = HEADER + """array[int[8],2,2] data = {{1,2},{3,4}};
 array[int[8],2,2] copied;
