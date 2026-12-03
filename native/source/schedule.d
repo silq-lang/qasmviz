@@ -4,7 +4,7 @@ import gates : Primitive;
 import std.algorithm : max;
 
 enum Metric : size_t { logical, t, two }
-enum LayerKind { gates, measure, reset, fence, choice }
+enum LayerKind { gates, measure, reset, fence, choice, copy }
 
 struct Layer {
     size_t[] wires;
@@ -27,6 +27,8 @@ final class ScheduleNode {
     bool unknownT, positiveGuard, complexGuard;
     size_t[] wires; // Includes both fields for a measurement, or all possible wires of a branch.
     size_t[] keys;  // Physical classical bit addresses.
+    size_t sourceBit = size_t.max;
+    bool invertedCopy, constantKnown, constantBit;
     ScheduleNode[] yes, no;
 
     this(LayerKind kind) { this.kind = kind; }
@@ -100,6 +102,10 @@ struct Clock {
                     break;
                 case LayerKind.measure:
                     foreach (i, wire; node.wires) measure(wire, node.keys.length ? node.keys[i .. i+1] : []);
+                    break;
+                case LayerKind.copy:
+                    if (node.sourceBit != size_t.max) copyBits([node.sourceBit], node.keys);
+                    else if (node.constantKnown) copyBits([], node.keys);
                     break;
                 case LayerKind.choice:
                     if (!node.wires.length) break;

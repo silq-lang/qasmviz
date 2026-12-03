@@ -120,7 +120,12 @@ private final class DepthExpressions {
 Rational* expectedDepth(ScheduleNode[] nodes, Rational*[][ScheduleNode] marginals,
                         size_t metric, ProofBudget budget) {
     auto expressions = new DepthExpressions();
-    struct Readout { size_t ordinal; Depth ready; Rational* probability; }
+    struct Readout {
+        size_t ordinal;
+        Depth ready;
+        Rational* probability;
+        bool valid, inverted;
+    }
     size_t sequence;
     Readout[size_t] bits;
     Depth[size_t] clocks;
@@ -148,7 +153,7 @@ Rational* expectedDepth(ScheduleNode[] nodes, Rational*[][ScheduleNode] marginal
                 case LayerKind.reset:
                     foreach (wire; node.wires) if (!update(state, [Layer.operation([wire], 0)])) return false;
                     break;
-                case LayerKind.measure, LayerKind.choice: return false;
+                case LayerKind.measure, LayerKind.choice, LayerKind.copy: return false;
             }
         }
         return true;
@@ -164,19 +169,37 @@ Rational* expectedDepth(ScheduleNode[] nodes, Rational*[][ScheduleNode] marginal
                 auto finish = expressions.add(expressions.latest(incoming), metric == 0 ? 1 : 0);
                 clocks[wire] = finish;
                 if (node.keys.length) bits[node.keys[i]] = Readout(++sequence, finish,
-                    probabilities.length ? probabilities[i] : null);
+                    probabilities.length ? probabilities[i] : null, true);
+            }
+        } else if (node.kind == LayerKind.copy) {
+            auto value = bits.get(node.sourceBit, Readout(0, zero));
+            if (node.sourceBit == size_t.max && node.constantKnown) {
+                value.probability = new Rational(node.constantBit ? 1 : 0);
+                value.valid = true;
+            }
+            value.inverted ^= node.invertedCopy;
+            if (node.sourceBit != size_t.max || node.constantKnown) {
+                Depth[] incoming = [value.ready];
+                foreach (key; node.keys) incoming ~= bits.get(key, Readout(0, zero)).ready;
+                value.ready = expressions.latest(incoming);
+            }
+            foreach (key; node.keys) {
+                if (node.sourceBit == size_t.max && !node.constantKnown)
+                    value.ready = bits.get(key, Readout(0, zero)).ready;
+                bits[key] = value;
             }
         } else if (node.kind == LayerKind.choice) {
             if (node.keys.length != 1 || node.complexGuard) return null;
             auto measurement = node.keys[0] in bits;
-            if (measurement is null) return null;
+            if (measurement is null || !measurement.valid) return null;
             Depth[size_t] yes, no;
             foreach (wire; node.wires) {
                 auto start = expressions.latest([clocks.get(wire, zero), measurement.ready]);
                 yes[wire] = no[wire] = start;
             }
-            if (!arm(yes, node.positiveGuard ? node.yes : node.no) ||
-                !arm(no, node.positiveGuard ? node.no : node.yes)) return null;
+            auto positive = node.positiveGuard != measurement.inverted;
+            if (!arm(yes, positive ? node.yes : node.no) ||
+                !arm(no, positive ? node.no : node.yes)) return null;
             foreach (wire; node.wires)
                 clocks[wire] = expressions.choose(measurement.ordinal, measurement.probability, no[wire], yes[wire]);
         } else if (!arm(clocks, [node])) return null;

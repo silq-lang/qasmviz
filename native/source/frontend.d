@@ -1975,6 +1975,73 @@ private class Frontend {
         return wires;
     }
 
+    struct BitRead {
+        size_t key;
+        bool positive = true;
+        bool valid;
+    }
+
+    BitRead scalarBit(Expr expression, Shot statics) {
+        if (expression.kind == ExprKind.unary && expression.text == "!") {
+            auto read = scalarBit(expression.left, statics);
+            read.positive = !read.positive;
+            return read;
+        }
+        if (expression.kind == ExprKind.cast_ && expression.castWidth is null &&
+            (expression.castType == Type.bit || expression.castType == Type.bool_))
+            return scalarBit(expression.left, statics);
+        if (expression.kind == ExprKind.binary && (expression.text == "==" || expression.text == "!=")) {
+            auto literal = known(expression.right, statics);
+            auto remaining = expression.left;
+            if (literal is null) {
+                literal = known(expression.left, statics);
+                remaining = expression.right;
+            }
+            if (literal is null || literal.inPi || literal.timing || !literal.value.isInteger() ||
+                literal.value.numerator < 0 || literal.value.numerator > 1) return BitRead.init;
+            auto read = scalarBit(remaining, statics);
+            if (literal.value.isZero() != (expression.text == "!=")) read.positive = !read.positive;
+            return read;
+        }
+        auto binding = reads.get(expression.kind == ExprKind.index ? expression.left : expression, null);
+        if (binding is null || binding.immutableValue || (binding.type != Type.bit && binding.type != Type.bool_))
+            return BitRead.init;
+        size_t index;
+        if (expression.kind == ExprKind.index)
+            index = offsetOf(Reference(expression.span, expression.text, expression.right), binding, statics);
+        else if (binding.size != 1) return BitRead.init;
+        return BitRead(binding.readySlot + index, true, true);
+    }
+
+    ScheduleNode classicalCopy(Statement stmt, Shot statics, bool arm) {
+        auto binding = destinations.get(stmt, null);
+        if (binding is null || arm || binding.size > 4096 ||
+            (binding.type != Type.bit && binding.type != Type.bool_) ||
+            (stmt.op == Op.assign && stmt.name != "=")) throw new AnalysisUnavailable();
+        auto node = new ScheduleNode(LayerKind.copy);
+        if (stmt.value is null) {
+            foreach (i; 0 .. binding.size) node.keys ~= binding.readySlot + i;
+            spendSchedule(node.keys.length);
+            return node;
+        }
+        if (stmt.target.index !is null)
+            node.keys = [binding.readySlot + offsetOf(stmt.target, binding, statics)];
+        else if (binding.size == 1) node.keys = [binding.readySlot];
+        else throw new AnalysisUnavailable();
+        auto literal = known(stmt.value, statics);
+        if (literal !is null && !literal.inPi && !literal.timing && literal.value.isInteger() &&
+            (binding.type == Type.bool_ || literal.value.numerator == 0 || literal.value.numerator == 1)) {
+            node.constantKnown = true;
+            node.constantBit = !literal.value.isZero();
+        } else {
+            auto source = scalarBit(stmt.value, statics);
+            if (!source.valid) throw new AnalysisUnavailable();
+            node.sourceBit = source.key;
+            node.invertedCopy = !source.positive;
+        }
+        return node;
+    }
+
     ScheduleNode[] schedule(Statement[] statements, Shot statics, bool arm = false) {
         ScheduleNode[] output;
         foreach (stmt; statements) {
@@ -1983,8 +2050,15 @@ private class Frontend {
             switch (stmt.op) {
                 case Op.include, Op.alias_, Op.nop: break;
                 case Op.declare:
-                    if (!stmt.wires.length) break;
+                    if (!stmt.wires.length) {
+                        if (!stmt.constant && (stmt.type == Type.bit || stmt.type == Type.bool_))
+                            node = classicalCopy(stmt, statics, arm);
+                        break;
+                    }
                     goto case Op.measure;
+                case Op.assign:
+                    node = classicalCopy(stmt, statics, arm);
+                    break;
                 case Op.measure:
                     if (arm) throw new AnalysisUnavailable();
                     node = new ScheduleNode(LayerKind.measure);
@@ -2118,15 +2192,11 @@ private class Frontend {
                         node = new ScheduleNode(LayerKind.choice);
                         node.keys = guardBits(stmt.value, statics);
                         if (!node.keys.length) throw new AnalysisUnavailable();
-                        try {
-                            auto test = qasm2Condition(stmt.value, statics);
-                            if (test.binding.size == 1)
-                                node.positiveGuard = (test.value == 1) != test.inverted;
-                            else node.complexGuard = true;
-                        } catch (Qasm2ExportError) {
-                            // Timing allows compound guards. The fast count
-                            // stream requires a single bit with known polarity.
-                            node.complexGuard = true;
+                        auto bit = scalarBit(stmt.value, statics);
+                        node.complexGuard = !bit.valid;
+                        if (bit.valid) {
+                            node.keys = [bit.key];
+                            node.positiveGuard = bit.positive;
                         }
                         node.wires = affected(stmt);
                         node.yes = schedule(stmt.body, statics, true);

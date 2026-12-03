@@ -616,6 +616,19 @@ seen=measure q; if(seen){t q;}"""
         self.assertEqual(report['expected-counts']['t-count'], {'numerator': 75, 'denominator': 1})
         self.assertEqual(report['expected-counts']['measurements'], {'numerator': 150, 'denominator': 1})
 
+    def test_streamed_copies_preserve_the_measurement_version_and_polarity(self):
+        source = HEADER + """qubit[20] q; bit raw; bit saved; bool opposite;
+h q[0]; raw = measure q[0];
+saved = raw;
+raw = measure q[2];
+opposite = !bool(saved);
+if (opposite) { t q[1]; }
+if (saved) { t q[1]; }
+if (raw == true) { t q[1]; }"""
+        report = json.loads(cli(source, '--clifford-t', '--json').stdout)
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
+        self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 1})
+
     def test_streamed_depth_uses_readout_versions_and_avoids_competing_maxima(self):
         header = HEADER + 'qubit[31] q; bit b; '
         repeated = header + (

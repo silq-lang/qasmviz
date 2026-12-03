@@ -8,9 +8,18 @@ import schedule : LayerKind, ScheduleNode;
 /// An additive cost may be unknown while independent metrics are exact.
 struct FeedbackResult {
     Rational*[string] counts;
-    Rational*[size_t] probabilities;
     Rational*[][ScheduleNode] marginals;
     bool partial;
+}
+
+private struct Readout {
+    ScheduleNode measurement;
+    size_t index;
+}
+
+private struct BitValue {
+    Readout source;
+    bool inverted, constantKnown, constantBit;
 }
 
 private struct Arm {
@@ -34,7 +43,7 @@ private Arm summarize(ScheduleNode[] nodes, ProofBudget budget) {
                 result.counts["resets"] += node.wires.length;
                 result.diagonalOnly = false;
                 break;
-            case LayerKind.measure, LayerKind.choice:
+            case LayerKind.measure, LayerKind.choice, LayerKind.copy:
                 throw new AnalysisUnavailable();
         }
     }
@@ -42,14 +51,27 @@ private Arm summarize(ScheduleNode[] nodes, ProofBudget budget) {
 }
 
 FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ProofBudget budget) {
-    size_t[size_t] lastNeeded;
+    BitValue[size_t] values;
+    BitValue[ScheduleNode] guards;
+    bool[Readout] observed;
     size_t lastMeasurement;
     foreach (i, node; nodes) {
         budget.spend(1);
-        if (node.kind == LayerKind.measure) lastMeasurement = i;
-        if (node.kind == LayerKind.choice) {
+        if (node.kind == LayerKind.measure) {
+            lastMeasurement = i;
+            foreach (index, key; node.keys) values[key] = BitValue(Readout(node, index));
+        } else if (node.kind == LayerKind.copy) {
+            auto value = values.get(node.sourceBit, BitValue.init);
+            if (node.sourceBit == size_t.max)
+                value = BitValue(Readout.init, false, node.constantKnown, node.constantBit);
+            value.inverted ^= node.invertedCopy;
+            foreach (key; node.keys) values[key] = value;
+        } else if (node.kind == LayerKind.choice) {
             if (node.keys.length != 1 || node.complexGuard) throw new AnalysisUnavailable();
-            lastNeeded[node.keys[0]] = i;
+            auto value = values.get(node.keys[0], BitValue.init);
+            if (value.source.measurement is null && !value.constantKnown) throw new AnalysisUnavailable();
+            if (value.source.measurement !is null) observed[value.source] = true;
+            guards[node] = value;
         }
     }
 
@@ -80,24 +102,22 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ProofBudget budget) {
         budget.spend(1);
         if (node.kind == LayerKind.measure) {
             Rational*[] samples;
-            foreach (j, key; node.keys) {
-                auto last = key in lastNeeded;
+            foreach (j, _; node.keys) {
                 Rational* p;
-                if (last !is null && *last > i) {
+                if (Readout(node, j) in observed)
                     p = facts.probability(node.wires[j]);
-                    result.probabilities[key] = p;
-                }
                 samples ~= p;
             }
             result.marginals[node] = samples;
             facts.boundary();
             add("measurements", new Rational(cast(long) node.wires.length));
         } else if (node.kind == LayerKind.choice) {
-            auto key = node.keys[0];
-            if (key !in result.probabilities) throw new AnalysisUnavailable();
-            auto p = result.probabilities[key];
-            auto yes = node.positiveGuard ? node.yes : node.no;
-            auto no = node.positiveGuard ? node.no : node.yes;
+            auto value = guards[node];
+            Rational* p = value.constantKnown ? new Rational(value.constantBit ? 1 : 0)
+                : result.marginals[value.source.measurement][value.source.index];
+            auto positive = node.positiveGuard != value.inverted;
+            auto yes = positive ? node.yes : node.no;
+            auto no = positive ? node.no : node.yes;
             if (p !is null && (*p == Rational(0) || *p == Rational(1))) {
                 quantum(p.isZero() ? no : yes);
                 continue;
