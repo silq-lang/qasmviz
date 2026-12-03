@@ -3024,17 +3024,25 @@ private class Frontend {
     }
 
     bool symbolicOperands(Statement stmt) {
-        size_t ranges;
+        string sharedRange;
+        size_t registerWidth;
         bool vector;
         foreach (operand; stmt.wires) {
             if (!symbolicIndex(operand.index)) return false;
             if (auto selected = operand.span.begin in selections) vector |= selected.length > 1;
             else if (slice(operand.index)) {
                 if (operand.index.kind == ExprKind.set) vector |= operand.index.arguments.length > 1;
-                else if (++ranges > 1) return false;
+                else {
+                    auto span = operand.index.span;
+                    auto source = program.source[span.begin .. span.end];
+                    auto width = requireBinding(operand).size;
+                    if (sharedRange.length && (registerWidth != width || sharedRange != source)) return false;
+                    sharedRange = source;
+                    registerWidth = width;
+                }
             } else if (operand.index is null) vector |= requireBinding(operand).size > 1;
         }
-        return !ranges || !vector;
+        return !sharedRange.length || !vector;
     }
 
     string specialize(Statement stmt, Binding[] runtime, Binding[] parameters, ref Bound[string] counts) {
@@ -3400,7 +3408,7 @@ private class Frontend {
         size_t[string] symbols;
         size_t copies = 1;
         size_t maximum = 1;
-        string loop;
+        string loop, lane;
         Wire symbolicWire(string name) {
             if (name !in symbols) symbols[name] = size_t.max - symbols.length;
             return Wire(symbols[name], name);
@@ -3430,18 +3438,20 @@ private class Frontend {
                     try {
                         selections[offset] = selectedWires(operand, binding, null);
                     } catch (AnalysisUnavailable) {
-                        if (!symbolic || loop.length && operand.index.kind == ExprKind.range)
+                        if (!symbolic)
                             throw new SynthesisError(operand.span, "gate selection needs finite classical indices");
                         if (operand.index.kind == ExprKind.set) selections[offset] = symbolicSet(operand, binding);
                         else {
-                            if (!rangeIndexPrefix.length) {
-                                rangeIndexPrefix = "__qasmviz_lane_";
-                                while (program.source.canFind(rangeIndexPrefix)) rangeIndexPrefix ~= "_";
+                            if (!loop.length) {
+                                if (!rangeIndexPrefix.length) {
+                                    rangeIndexPrefix = "__qasmviz_lane_";
+                                    while (program.source.canFind(rangeIndexPrefix)) rangeIndexPrefix ~= "_";
+                                }
+                                lane = format!"%s%s"(rangeIndexPrefix, offset);
+                                loop = rangeLoop(operand, binding.size, lane);
+                                maximum = binding.size;
                             }
-                            auto index = format!"%s%s"(rangeIndexPrefix, offset);
-                            loop = rangeLoop(operand, binding.size, index);
-                            maximum = binding.size;
-                            selections[offset] = [symbolicWire(operand.name ~ "[" ~ index ~ "]")];
+                            selections[offset] = [symbolicWire(operand.name ~ "[" ~ lane ~ "]")];
                         }
                     }
                     temporary ~= offset;

@@ -925,6 +925,15 @@ ctrl @ s q[0], q[first:stride:last];
                 self.assertEqual(actual['basis'], expected['basis'])
                 self.assertAlmostEqual(complex(actual['re'], actual['im']), complex(expected['re'], expected['im']))
 
+    def test_two_registers_with_the_same_runtime_range_share_a_broadcast_loop(self):
+        source = HEADER + """input int last; qubit[5] a; qubit[5] b;
+x a[0:last]; cx a[0:last], b[0:last];
+"""
+        report = json.loads(cli(source, '--clifford-t', '--dump', '--cost', '--json').stdout)
+        self.assertEqual(report['cx-count'], {'lower': 1, 'upper': 5})
+        compiled = json.loads(cli(report['qasm3'], '--input', 'last=2', '--run', '--json').stdout)
+        self.assertEqual([entry['basis'] for entry in compiled['statevector']], ['1110011100'])
+
     def test_transpilation_tracks_small_result_sets_in_wide_classical_variables(self):
         source = HEADER + """qubit[4] q; h q[0]; bit m = measure q[0];
 int[64] address = 1;
