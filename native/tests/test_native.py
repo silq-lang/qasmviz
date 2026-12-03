@@ -636,6 +636,49 @@ local = durationof({
             'local': {'unit': 'ns', 'value': {'numerator': 9, 'denominator': 2}},
         })
 
+    def test_stretch_scheduling_applies_nested_box_duration_constraints(self):
+        source = HEADER + """qubit[3] q;
+output duration natural; output duration pinned; output duration variable; output duration looped;
+natural = durationof({
+    stretch wait;
+    box { box { delay[wait] q[0]; } }
+    delay[5ns-wait] q[1];
+});
+pinned = durationof({
+    stretch wait;
+    box[4ns] { delay[wait] q[0]; delay[2ns] q[0]; }
+    delay[7ns-wait] q[1];
+    box[2ns] { h q[2]; }
+});
+variable = durationof({
+    stretch wait;
+    box[wait+1ns] { delay[3ns] q[0]; }
+    delay[5ns-wait] q[1];
+});
+looped = durationof({
+    stretch wait;
+    for int i in [1:2] {
+        box[(i+1)*1ns] { delay[wait] q[0]; delay[1ns] q[0]; }
+    }
+    delay[8ns-wait] q[1];
+});
+"""
+        result = json.loads(cli(source, '--run', '--json').stdout)
+        self.assertEqual(result['outputs'], {
+            'natural': {'unit': 'ns', 'value': {'numerator': 5, 'denominator': 2}},
+            'pinned': {'unit': 'ns', 'value': {'numerator': 5, 'denominator': 1}},
+            'variable': {'unit': 'ns', 'value': {'numerator': 3, 'denominator': 1}},
+            'looped': {'unit': 'ns', 'value': {'numerator': 7, 'denominator': 1}},
+        })
+        impossible = cli(HEADER + """qubit[2] q; output duration bad;
+bad = durationof({
+    stretch wait; box[5ns] { delay[wait] q[0]; delay[5ns] q[0]; }
+    delay[wait-1ns] q[1];
+});
+""", '--run', check=False)
+        self.assertEqual(impossible.returncode, 2)
+        self.assertIn('stretch constraints have no nonnegative schedule', impossible.stderr)
+
     def test_fixed_box_rejects_an_explicit_schedule_that_cannot_fit(self):
         body = 'delay[6ns] q[0]; delay[7ns] q[1]; barrier q; delay[2ns] q[0];'
         for bound, succeeds in [('9ns', True), ('8ns', False), ('8dt', True), ('0dt', False)]:
