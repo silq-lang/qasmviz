@@ -1114,6 +1114,22 @@ if (first || second) { t $0; }
         without_result = source.replace('$0 -> bit {', '$0 {', 1)
         self.assertIn('undefined value-returning calibration', cli(without_result, check=False).stderr)
 
+    def test_optional_legacy_register_widths_and_trailing_list_commas(self):
+        source = HEADER + """qreg control; qreg data[2]; creg result;
+array[uint[8], 2,] seed = {1, 3,};
+gate prepare(theta,) q, { rx(theta,) q,; }
+def copy(qreg[2] wires, readonly array[uint[8], 2,] values,) -> bit {
+    for uint i in {0, 1,} { if (values[i]>0) { prepare(pi,) wires[i],; } }
+    return measure wires[1];
+}
+x control,; cx control, data[1],; result = copy(data, seed,);
+"""
+        report = json.loads(cli(source, '--clifford-t', '--run', '--json').stdout)
+        self.assertEqual(report['clbits'], '00')
+        self.assertEqual([entry['basis'] for entry in report['statevector']], ['110'])
+        invalid = cli('OPENQASM 2.0; qreg q;', '--dump', check=False)
+        self.assertIn('register declaration requires a width', invalid.stderr)
+
     def test_subroutines_borrow_register_views_and_return_measurement_registers(self):
         source = HEADER + """const int pairSize = 2;
 def readPair(qubit[pairSize] wires) -> bit[2] {

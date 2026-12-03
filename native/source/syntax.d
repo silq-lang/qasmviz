@@ -276,7 +276,7 @@ private struct Parser {
     Lexer lexer;
     Token next, previous;
     uint nesting;
-    bool needsMinorOne, sawAnnotation;
+    bool needsMinorOne, sawAnnotation, legacyVersion;
 
     Token take() {
         previous = next;
@@ -312,6 +312,7 @@ private struct Parser {
             if (version_.text != "3.0" && version_.text != "3.1" && version_.text != "3" && version_.text != "2.0")
                 throw new Diagnostic(version_.span, "expected OPENQASM 2.0, 3.0 or 3.1");
             result.qasm2 = version_.text == "2.0";
+            legacyVersion = result.qasm2;
             result.minorOne = version_.text == "3.1";
             result.headerEnd = require(";").span.end;
         }
@@ -358,7 +359,12 @@ private struct Parser {
             require("[");
         }
         auto keyword = identifier();
-        if (!readType(keyword.text, formal.type) || (external || formal.access != ArrayAccess.none) && formal.type == Type.qubit)
+        auto valid = readType(keyword.text, formal.type);
+        if (formal.access == ArrayAccess.none && (keyword.text == "creg" || keyword.text == "qreg")) {
+            formal.type = keyword.text == "creg" ? Type.bit : Type.qubit;
+            valid = true;
+        }
+        if (!valid || (external || formal.access != ArrayAccess.none) && formal.type == Type.qubit)
             throw new Diagnostic(keyword.span, "invalid parameter type");
         formal.width = width(formal.type);
         if (formal.access != ArrayAccess.none) {
@@ -369,7 +375,7 @@ private struct Parser {
                 formal.rank = expression();
             } else {
                 do formal.dimensions ~= expression();
-                while (accept(","));
+                while (accept(",") && next.text != "]");
             }
             require("]");
         }
@@ -442,7 +448,7 @@ private struct Parser {
 
     Reference[] operands() {
         Reference[] result = [reference()];
-        while (accept(",")) result ~= reference();
+        while (accept(",") && next.text != ";" && next.text != "->") result ~= reference();
         return result;
     }
 
@@ -537,7 +543,7 @@ private struct Parser {
             require("(");
             if (next.text != ")") {
                 do result.formals ~= formalType(true);
-                while (accept(","));
+                while (accept(",") && next.text != ")");
             }
             require(")");
             if (accept("->")) {
@@ -559,13 +565,13 @@ private struct Parser {
                         else formal = formalType(false);
                         formal.name = identifier().text;
                         result.formals ~= formal;
-                    } while (accept(","));
+                    } while (accept(",") && next.text != ")");
                 }
                 require(")");
             } else if (!gate) throw new Diagnostic(next.span, "expected subroutine parameters");
             if (gate) {
                 do result.formals ~= Formal(Type.qubit, null, identifier().text);
-                while (accept(","));
+                while (accept(",") && next.text != "{");
             } else if (accept("->")) {
                 auto keyword = identifier();
                 if (!readType(keyword.text, result.type) || result.type == Type.qubit)
@@ -606,7 +612,7 @@ private struct Parser {
                 require("case");
                 SwitchArm arm;
                 do arm.labels ~= expression();
-                while (accept(","));
+                while (accept(",") && next.text != "{");
                 arm.body = block();
                 result.cases ~= arm;
             } while (next.text == "case");
@@ -636,7 +642,7 @@ private struct Parser {
                 require("]");
             } else if (accept("{")) {
                 do result.loopValues ~= expression();
-                while (accept(","));
+                while (accept(",") && next.text != "}");
                 require("}");
             } else result.collection = expression();
             result.body = branch();
@@ -666,7 +672,7 @@ private struct Parser {
             result.type = previous.text == "qreg" ? Type.qubit : Type.bit;
             result.name = identifier().text;
             result.size = width();
-            if (result.size is null) throw new Diagnostic(span, "register declaration requires a width");
+            if (result.size is null && legacyVersion) throw new Diagnostic(span, "register declaration requires a width");
         } else if (next.text == "const" || next.text == "input" || next.text == "output" || next.text == "array" ||
                    readType(next.text, type)) {
             result = new Statement(Op.declare, span);
@@ -682,10 +688,9 @@ private struct Parser {
                 throw new Diagnostic(keyword.span, "expected a scalar or register type");
             result.size = width(result.type);
             if (array) {
-                do {
-                    require(",");
-                    result.dimensions ~= expression();
-                } while (next.text == ",");
+                require(",");
+                do result.dimensions ~= expression();
+                while (accept(",") && next.text != "]");
                 require("]");
             }
             auto name = identifier();
@@ -795,7 +800,7 @@ private struct Parser {
         Expr[] result;
         if (next.text != ")") {
             do result ~= expression();
-            while (accept(","));
+            while (accept(",") && next.text != ")");
         }
         require(")");
         return result;
