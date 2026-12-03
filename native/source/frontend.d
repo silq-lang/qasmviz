@@ -3100,7 +3100,22 @@ private class Frontend {
         return !sharedRange.length || !vector;
     }
 
+    bool loopAddressInRange(Reference operand, Binding iterator) {
+        auto subscript = operand.index;
+        auto domain = iterator.domain;
+        if (subscript is null || subscript.kind != ExprKind.name || reads.get(subscript, null) != iterator ||
+            !iterator.iterator || !integerType(iterator.type) || !domain.known || !domain.complete ||
+            !domain.length || domain.values.length) return false;
+        auto last = domain.first + domain.step * (domain.length - 1);
+        auto width = BigInt(requireBinding(operand).size);
+        return min(domain.first, last) >= -width && max(domain.first, last) < width;
+    }
+
     string specialize(Statement stmt, Binding[] runtime, Binding[] parameters, ref Bound[string] counts) {
+        if (!options.hardware.isFez && !parameters.length && runtime.length == 1 &&
+            stmt.wires.length == 1 && loopAddressInRange(stmt.wires[0], runtime[0]))
+            return lower(stmt, counts, true);
+
         GateDomain[] plan(Binding[] inputs) {
             GateDomain[] domains;
             ulong total = 1;

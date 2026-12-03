@@ -497,6 +497,17 @@ for int i in [1:128] { if (m) { t q[i]; } }
         self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 2})
         self.assertEqual(report['depth-bounds']['depth'], {'lower': 2, 'upper': 3})
 
+    def test_proven_loop_addresses_do_not_create_portable_dispatch_trees(self):
+        source = HEADER + 'qubit[500] q; for int i in [499:-1:0] { h q[i]; }'
+        result = json.loads(cli(source, '--clifford-t', '--max-loop-variants=1', '--cost', '--dump', '--json').stdout)
+        self.assertNotIn('if (', result['qasm3'])
+        self.assertIn('h q[i];', result['qasm3'])
+        self.assertEqual(result['gate-count'], {'lower': 500, 'upper': 500})
+        self.assertEqual(result['depth'], 1)
+        bad = source.replace('[499:-1:0]', '[500:-1:0]')
+        failure = cli(bad, '--clifford-t', '--dump', check=False)
+        self.assertRegex(failure.stderr, r'index (?:is )?out of range')
+
     def test_while_and_break_execute_their_guards_on_each_iteration(self):
         source = HEADER + """qubit q; bit m;
 x q; m = measure q;
