@@ -13,7 +13,7 @@ struct Constraint {
 /// The first simplex phase provides a feasible basis. Both phases use
 /// Bland's rule to keep degenerate timing constraints from cycling.
 bool minimize(Constraint[] constraints, size_t variables, size_t objective, ProofBudget budget,
-              out Rational minimum) {
+              out Rational minimum, Rational[] selected = null) {
     const rows = constraints.length, columns = variables + 2;
     if (rows + 2 > budget.remaining / columns) throw new AnalysisUnavailable();
     const cells = (rows + 2) * columns;
@@ -95,5 +95,11 @@ bool minimize(Constraint[] constraints, size_t variables, size_t objective, Proo
     }
     if (!simplex(rows)) throw new AnalysisUnavailable();
     minimum = -at(rows, rhs);
+    if (selected.length) {
+        budget.spend(selected.length + basic.length);
+        selected[] = Rational(0);
+        foreach (row, variable; basic)
+            if (variable < selected.length) selected[variable] = at(row, rhs);
+    }
     return true;
 }

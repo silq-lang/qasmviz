@@ -730,6 +730,26 @@ bad = durationof({
         unresolved = cli(HEADER + 'qubit q; stretch wait; box[8ns] { h q; delay[wait] q; }', '--dump')
         self.assertIn('box[8ns]', unresolved.stdout)
 
+    def test_global_stretches_resolve_when_the_circuit_timing_is_known(self):
+        source = HEADER + """qubit[2] q; output duration chosen;
+stretch wait; duration leading = wait-2ns;
+delay[leading] q[0]; delay[8ns-wait] q[1];
+chosen = wait;
+"""
+        report = json.loads(cli(source, '--run', '--dump', '--json').stdout)
+        self.assertIn('const duration wait = 5ns;', report['qasm3'])
+        self.assertEqual(report['run']['outputs']['chosen'],
+                         {'unit': 'ns', 'value': {'numerator': 5, 'denominator': 1}})
+        self.assertEqual(json.loads(cli(report['qasm3'], '--run', '--json').stdout), report['run'])
+        impossible = cli(HEADER + """qubit[2] q; stretch wait;
+box[5ns] { delay[wait] q[0]; delay[5ns] q[0]; } delay[wait-1ns] q[1];
+""", '--run', check=False)
+        self.assertIn('stretch constraints have no nonnegative schedule', impossible.stderr)
+        unknown = source.replace('delay[leading]', 'h q[0]; delay[leading]')
+        report = json.loads(cli(unknown, '--run', '--dump', '--json').stdout)
+        self.assertIn('stretch wait;', report['qasm3'])
+        self.assertIsNone(report['run']['outputs']['chosen'])
+
     def test_durationof_evaluates_counted_loops_and_static_guards(self):
         source = HEADER + """qubit[3] q;
 output duration elapsed; output duration unresolved;

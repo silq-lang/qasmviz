@@ -519,6 +519,11 @@ private class Frontend {
             }
             return new Frontend(parse(source), options).run(optimizedSource);
         }
+        if (options.simulate || targeted) {
+            auto timingEdits = resolveGlobalStretches();
+            if (timingEdits.length)
+                return new Frontend(parse(applyEdits(program.source, timingEdits)), options).run(optimizedSource);
+        }
         foreach (name; options.inputs.keys)
             if (name !in declaredInputs) throw new Exception("--input refers to undeclared input " ~ name);
         if (options.maxWidth && result.width > options.maxWidth)
@@ -2430,6 +2435,58 @@ private class Frontend {
             !stmt.constant && stmt.size is null && stmt.value is null && !stmt.wires.length && stmt.quantumCall is null;
     }
 
+    Edit[] resolveGlobalStretches() {
+        if (!program.statements.canFind!freeStretch) return [];
+        Statement[] timeline;
+        foreach (stmt; program.statements) {
+            switch (stmt.op) {
+                case Op.include, Op.grammar, Op.extern_, Op.defcal, Op.gateDef:
+                    break;
+                case Op.declare:
+                    if (stmt.wires.length || stmt.quantumCall !is null) return [];
+                    if (freeStretch(stmt) || localTimingValue(stmt)) timeline ~= stmt;
+                    break;
+                case Op.assign:
+                    if (stmt.quantumCall !is null || !outputRegisters.canFind(destinations.get(stmt, null)) ||
+                        !symbolicIndex(stmt.value) || !symbolicIndex(stmt.target.index)) return [];
+                    break;
+                default:
+                    timeline ~= stmt;
+                    break;
+            }
+        }
+
+        // Timing probes use temporary scopes and must preserve the bindings
+        // the ordinary frontend has recorded for subsequent passes.
+        auto planner = new Frontend(program, options);
+        planner.scopes[0] = scopes[0];
+        planner.externs = externs;
+        planner.calibrated = calibrated;
+        planner.calibrationLanguage = calibrationLanguage;
+        Number*[][Statement] values;
+        try {
+            auto budget = new ProofBudget(sourceWork(256, 16));
+            planner.timedBlock(timeline, budget, true, true, &values);
+        } catch (AnalysisUnavailable) {
+            return [];
+        } catch (SynthesisError) {
+            return [];
+        } catch (ArithmeticLimit) {
+            return [];
+        }
+        Edit[] resolved;
+        foreach (stmt; program.statements) {
+            auto choices = values.get(stmt, []);
+            if (!choices.length) continue;
+            auto chosen = choices[0];
+            auto unit = chosen.timing == TimingUnit.dt ? "dt" : "ns";
+            auto text = format!"%s%s"(chosen.value.numerator, unit);
+            if (chosen.value.denominator != 1) text = format!"%s / %s"(text, chosen.value.denominator);
+            resolved ~= Edit(stmt.span, format!"const duration %s = %s;"(stmt.name, text));
+        }
+        return resolved;
+    }
+
     void eachTimingIteration(Statement stmt, ProofBudget budget, scope void delegate() visit) {
         budget.spend(stmt.loopValues.length);
         auto iterator = loopIterator(stmt, false);
@@ -2653,7 +2710,8 @@ private class Frontend {
         return plan;
     }
 
-    TimedBlock optimizeStretchSchedule(StretchPlan plan, TimedEvent[] events, ProofBudget budget) {
+    TimedBlock optimizeStretchSchedule(StretchPlan plan, TimedEvent[] events, ProofBudget budget,
+                                       Number*[][Statement]* chosen) {
         bool samples, nanoseconds;
         void collectUnits(TimedEvent[] timeline) {
             foreach (ref event; timeline) {
@@ -2742,8 +2800,13 @@ private class Frontend {
 
         auto total = constrainSchedule(events);
         Rational length;
-        if (!minimize(rows, column, total, budget, length))
+        auto selected = chosen is null ? null : new Rational[](plan.variables.length);
+        if (!minimize(rows, column, total, budget, length, selected))
             throw new Diagnostic(plan.variables[0].declaration.span, "stretch constraints have no nonnegative schedule");
+        if (chosen !is null) {
+            foreach (i, item; plan.variables) plan.values[item.declaration][item.occurrence] = duration(selected[i], unit);
+            *chosen = plan.values;
+        }
         TimedBlock result = TimedBlock(length, unit);
         foreach (ref event; events) {
             if (event.global) {
@@ -2758,7 +2821,7 @@ private class Frontend {
     }
 
     TimedBlock timedBlock(Statement[] statements, ProofBudget budget, bool useCalibrations = true,
-                          bool solveStretches = false) {
+                          bool solveStretches = false, Number*[][Statement]* chosen = null) {
         auto outerBudget = activeTimingBudget;
         activeTimingBudget = budget;
         scope(exit) activeTimingBudget = outerBudget;
@@ -3093,7 +3156,8 @@ private class Frontend {
         }
 
         schedule(statements);
-        if (stretches.optimize) return optimizeStretchSchedule(stretches, events, budget);
+        if (stretches.optimize) return optimizeStretchSchedule(stretches, events, budget, chosen);
+        if (chosen !is null) *chosen = stretches.values;
         TimedBlock result = TimedBlock(peak, unit ? unit : TimingUnit.ns, global_);
         if (!global_) {
             budget.spend(clocks.length);
