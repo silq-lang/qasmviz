@@ -394,6 +394,9 @@ private struct Parser {
 
     Expr width(Type type = Type.bit) {
         if (!accept("[")) return null;
+        if (type == Type.bool_) throw new Diagnostic(previous.span, "bool does not have a width");
+        if (type == Type.duration || type == Type.stretch)
+            throw new Diagnostic(previous.span, "timing types do not have a width");
         Expr size;
         if (type == Type.complex_) {
             require("float");
@@ -799,6 +802,8 @@ private struct Parser {
                 if (accept("measure")) result.wires = [reference()];
                 else valueOrQuantumCall(result);
             }
+            if (result.constant && result.value is null)
+                throw new Diagnostic(span, "const declaration requires an initializer");
         } else if (accept("reset")) {
             result = new Statement(Op.reset, span);
             result.wires = [reference()];
@@ -961,7 +966,15 @@ private struct Parser {
             left = new Expr(ExprKind.unary, token.span, token.text, expression(11));
         } else if (token.kind == Kind.quoted) {
             if (token.text[0] != '"') throw new Diagnostic(token.span, "bitstrings require double quotes");
-            left = new Expr(ExprKind.bits, token.span, token.text[1 .. $-1]);
+            auto bits = token.text[1 .. $-1];
+            bool previousBit;
+            foreach (digit; bits) {
+                if (digit == '0' || digit == '1') previousBit = true;
+                else if (digit == '_' && previousBit) previousBit = false;
+                else throw new Diagnostic(token.span, "invalid bitstring literal");
+            }
+            if (!previousBit) throw new Diagnostic(token.span, "invalid bitstring literal");
+            left = new Expr(ExprKind.bits, token.span, bits);
         } else if (token.kind == Kind.integer || token.kind == Kind.decimal) {
             left = new Expr(token.kind == Kind.integer ? ExprKind.integer : ExprKind.decimal,
                             token.span, token.text);
@@ -1018,6 +1031,8 @@ private struct Parser {
             auto op = take();
             auto span = left.span;
             auto right = expression(op.text == "**" ? power : power + 1);
+            if (left.kind == ExprKind.aggregate || right.kind == ExprKind.aggregate)
+                throw new Diagnostic(op.span, "an array initializer cannot be used as an operator operand");
             span.end = previous.span.end;
             left = new Expr(ExprKind.binary, span, op.text, left, right);
         }

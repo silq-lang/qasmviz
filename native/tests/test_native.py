@@ -2057,6 +2057,16 @@ apply(q, flags);
         result = cli(HEADER + 'output int[16] total; total = 0b10_10 + 0o7_1 + 0xA_F;', '--run', '--json')
         self.assertEqual(json.loads(result.stdout)['outputs']['total'], 242)
 
+    def test_rejects_invalid_declaration_forms_during_parsing(self):
+        for source, diagnostic in [
+            ('const int absent;', 'const declaration requires an initializer'),
+            ('bool[4] wrong;', 'bool does not have a width'),
+            ('array[int[8],2] values = 2 * {3,4};', 'array initializer cannot be used'),
+            ('bit[2] pattern = "0__1";', 'invalid bitstring literal'),
+        ]:
+            with self.subTest(source=source):
+                self.assertIn(diagnostic, cli(HEADER + source, '--dump', check=False).stderr)
+
     def test_timing_constraints_survive_lowering_without_changing_the_ideal_state(self):
         source = """OPENQASM 3.1; include "stdgates.inc";
 qubit[2] q; output duration programmed;
