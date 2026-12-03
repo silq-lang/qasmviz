@@ -8,6 +8,7 @@ import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, sig
 import syntax;
 import simulation : Statevector;
 import schedule : Clock, Layer, LayerKind, Metric, ScheduleNode;
+import qasm2 : Qasm2Writer, Qasm2ExportError;
 import probability : AnalysisUnavailable, ExactVector, ProofBudget, Quadratic;
 import std.algorithm : canFind, max, min, sort;
 import std.array : appender, join, replace;
@@ -28,7 +29,7 @@ struct Bound {
 }
 
 struct Result {
-    string qasm;
+    string qasm, qasm2;
     size_t width, clbits;
     bool dynamic;
     JSONValue run;
@@ -90,7 +91,7 @@ private enum Flow { normal, break_, continue_ }
 
 private class Binding {
     Type type;
-    size_t size = 1, first, valueWidth, readySlot;
+    size_t size = 1, first, valueWidth, readySlot, exportIndex;
     bool array, immutableValue, iterator;
     Domain domain;
     string name;
@@ -130,7 +131,7 @@ private struct Edit {
 }
 
 struct Options {
-    bool cliffordT, simulate;
+    bool cliffordT, simulate, dump2;
     CliffordBasis basis;
     size_t maxLoopVariants = 256;
     size_t maxInlineStatements = 10_000;
@@ -201,6 +202,7 @@ private class Frontend {
         }
         buffer.put(program.source[cursor .. $]);
         result.qasm = buffer.data;
+        if (options.dump2) result.qasm2 = exportQasm2();
         return result;
     }
 
@@ -679,6 +681,7 @@ private class Frontend {
                 binding.first = result.clbits;
                 result.clbits += binding.size;
                 if (options.simulate && result.clbits > 4096) throw new Diagnostic(stmt.span, "simulation classical width exceeds 4096 bits");
+                binding.exportIndex = bitRegisters.length;
                 bitRegisters ~= binding;
             }
             checkExpr(stmt.value);
@@ -1515,6 +1518,166 @@ private class Frontend {
         }
         return JSONValue(["clbits": bits.data.length ? JSONValue(bits.data) : JSONValue(null),
                           "statevector": shot.simulation.json()]);
+    }
+
+    string exportQasm2() {
+        size_t[] widths;
+        foreach (register; bitRegisters) widths ~= register.size;
+        auto out_ = new Qasm2Writer(result.width, widths);
+        try {
+            exportBlock(program.statements, new Shot(), out_);
+        } catch (AnalysisUnavailable) {
+            throw new Qasm2ExportError("runtime operand or condition");
+        } catch (SynthesisError exc) {
+            throw new Qasm2ExportError(exc.msg);
+        }
+        return out_.finish();
+    }
+
+    private struct Condition {
+        Binding binding;
+        BigInt value;
+        bool inverted;
+    }
+
+    Condition qasm2Condition(Expr guard, Shot statics) {
+        if (guard.kind == ExprKind.unary && guard.text == "!") {
+            auto test = qasm2Condition(guard.left, statics);
+            test.inverted = !test.inverted;
+            return test;
+        }
+        if (guard.kind == ExprKind.cast_ && guard.castType == Type.bool_)
+            return qasm2Condition(guard.left, statics);
+
+        Expr variable = guard;
+        BigInt expected = BigInt(1);
+        bool inverted;
+        if (guard.kind == ExprKind.binary && (guard.text == "==" || guard.text == "!=")) {
+            variable = guard.left;
+            auto literal = known(guard.right, statics);
+            if (literal is null) {
+                variable = guard.right;
+                literal = known(guard.left, statics);
+            }
+            if (literal is null || literal.fractional || literal.inPi || !literal.value.isInteger())
+                throw new Qasm2ExportError("a condition must test a bit register against an integer literal");
+            expected = literal.value.numerator;
+            inverted = guard.text == "!=";
+        }
+        auto binding = reads.get(variable.kind == ExprKind.index ? variable.left : variable, null);
+        if (binding is null || binding.type != Type.bit || binding.size > 4096 ||
+            (binding.size > 1 && (variable.kind != ExprKind.name || guard is variable)))
+            throw new Qasm2ExportError("a condition must test a whole bit register");
+        if (variable.kind == ExprKind.index &&
+            offsetOf(Reference(variable.span, variable.text, variable.right), binding, statics) != 0)
+            throw new Qasm2ExportError("invalid scalar condition index");
+        if (expected < 0 || expected >= (BigInt(1) << binding.size))
+            throw new Qasm2ExportError("comparison value is outside the tested register");
+        return Condition(binding, expected, inverted);
+    }
+
+    bool writesRegister(Statement[] statements, Binding binding) {
+        foreach (stmt; statements)
+            if (destinations.get(stmt, null) is binding ||
+                writesRegister(stmt.body, binding) || writesRegister(stmt.alternative, binding)) return true;
+        return false;
+    }
+
+    void exportBlock(Statement[] statements, Shot statics, Qasm2Writer writer, string guard = "") {
+        foreach (stmt; statements) {
+            writer.step();
+            final switch (stmt.op) {
+                case Op.include:
+                    break;
+                case Op.declare:
+                    if (stmt.type == Type.qubit || stmt.constant) break;
+                    if (stmt.type != Type.bit)
+                        throw new Qasm2ExportError("OpenQASM 2 cannot represent classical scalar storage");
+                    if (!stmt.wires.length) {
+                        auto initializer = known(stmt.value, statics);
+                        if (stmt.value !is null && (initializer is null || !initializer.value.isZero()))
+                            throw new Qasm2ExportError("a bit initializer must be zero or a measurement");
+                        break;
+                    }
+                    goto case Op.measure;
+                case Op.measure:
+                    auto binding = destinations.get(stmt, null);
+                    if (binding is null) throw new Qasm2ExportError("discarded measurements require a destination");
+                    auto start = stmt.target.index is null ? 0 : offsetOf(stmt.target, binding, statics);
+                    auto register = Qasm2Writer.classical(binding.exportIndex);
+                    foreach (i, q; runtimeWires(stmt.wires[0], statics))
+                        writer.operation(format!"measure q[%s] -> %s[%s]"(q, register, start + i), guard);
+                    break;
+                case Op.gate:
+                    auto angles = anglesOf(stmt, statics);
+                    visitGate(stmt, statics, (actual, wires) {
+                        if (!cliffordT || !wires.length) {
+                            double[] parameters;
+                            foreach (angle; angles) parameters ~= angle.numeric();
+                            writer.gate(stmt.name, actual, parameters, guard, stmt.modifier);
+                        } else foreach (gate; decompose(stmt, angles, wires)) {
+                            size_t[] indices;
+                            foreach (wire; gate.wires) indices ~= wire.id;
+                            writer.gate(gate.name, indices, gate.parameters, guard);
+                        }
+                    });
+                    break;
+                case Op.reset:
+                    foreach (q; runtimeWires(stmt.wires[0], statics))
+                        writer.operation(format!"reset q[%s]"(q), guard);
+                    break;
+                case Op.barrier:
+                    if (guard.length) throw new Qasm2ExportError("OpenQASM 2 cannot guard a barrier");
+                    string[] operands;
+                    foreach (ref operand; stmt.wires)
+                        foreach (wire; runtimeWires(operand, statics)) operands ~= writer.qubit(wire);
+                    if (operands.length || result.width)
+                        writer.operation("barrier " ~ (operands.length ? operands.join(",") : "q"));
+                    break;
+                case Op.block:
+                    exportBlock(stmt.body, statics, writer, guard);
+                    break;
+                case Op.for_:
+                    auto space = domain(stmt, statics);
+                    if (!space.known || space.length > 65_536 || mayExit(stmt.body))
+                        throw new Qasm2ExportError("a for loop must have a bounded domain and no break or continue");
+                    auto iterator = destinations.get(stmt, null);
+                    foreach (i; 0 .. space.length) {
+                        writer.step();
+                        if (iterator is null) throw new Qasm2ExportError("unresolved for loop iterator");
+                        statics.values[iterator] = new Number(Rational(space.at(i), BigInt(1)));
+                        exportBlock(stmt.body, statics, writer, guard);
+                    }
+                    break;
+                case Op.if_:
+                    auto constant = known(stmt.value, statics);
+                    if (constant !is null) {
+                        exportBlock(constant.value.isZero() ? stmt.alternative : stmt.body, statics, writer, guard);
+                        break;
+                    }
+                    if (guard.length) throw new Qasm2ExportError("OpenQASM 2 cannot express nested runtime conditions");
+                    auto test = qasm2Condition(stmt.value, statics);
+                    auto yes = test.inverted ? stmt.alternative : stmt.body;
+                    auto no = test.inverted ? stmt.body : stmt.alternative;
+                    if (writesRegister(yes, test.binding) || writesRegister(no, test.binding))
+                        throw new Qasm2ExportError("a conditional arm writes the register being tested");
+                    exportBlock(yes, statics, writer,
+                                Qasm2Writer.condition(test.binding.exportIndex, format!"%s"(test.value)));
+                    if (no.length) {
+                        if (test.binding.size != 1)
+                            throw new Qasm2ExportError("a register comparison with an else arm needs one bit");
+                        exportBlock(no, statics, writer,
+                                    Qasm2Writer.condition(test.binding.exportIndex, format!"%s"(1 - test.value)));
+                    }
+                    break;
+                case Op.while_, Op.break_, Op.continue_:
+                    throw new Qasm2ExportError("OpenQASM 2 cannot express dynamic loops or loop exits");
+                case Op.assign:
+                    throw new Qasm2ExportError("OpenQASM 2 cannot express classical assignments");
+                case Op.gateDef, Op.subroutine, Op.call, Op.return_:
+                    throw new Qasm2ExportError("unresolved source definition");
+            }
+        }
     }
 
     Shot[] measureAll(Reference operand, Binding target, size_t offset, Shot first, bool reset) {

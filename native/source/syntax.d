@@ -172,6 +172,7 @@ struct Program {
     string source;
     Statement[] statements;
     size_t headerEnd;
+    bool qasm2;
 }
 
 Program parse(string source) {
@@ -216,9 +217,9 @@ private struct Parser {
         Program result;
         result.source = lexer.source;
         if (accept("OPENQASM")) {
-            if (next.text != "3.0" && next.text != "3")
-                throw new Diagnostic(next.span, "the native frontend accepts OPENQASM 3.0");
-            take();
+            if (next.text != "3.0" && next.text != "3" && next.text != "2.0")
+                throw new Diagnostic(next.span, "expected OPENQASM 2.0 or 3.0");
+            result.qasm2 = take().text == "2.0";
             result.headerEnd = require(";").span.end;
         }
         while (next.kind != Kind.eof) result.statements ~= statement();
@@ -378,6 +379,12 @@ private struct Parser {
             result.body = block();
             result.span.end = previous.span.end;
             return result;
+        } else if (accept("qreg") || accept("creg")) {
+            result = new Statement(Op.declare, span);
+            result.type = previous.text == "qreg" ? Type.qubit : Type.bit;
+            result.name = identifier().text;
+            result.size = width();
+            if (result.size is null) throw new Diagnostic(span, "register declaration requires a width");
         } else if (next.text == "const" || readType(next.text, type)) {
             result = new Statement(Op.declare, span);
             result.constant = accept("const");

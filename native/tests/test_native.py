@@ -235,6 +235,21 @@ seen=measure q; if(seen){t q;}"""
         self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
         self.assertEqual(report['expected-depths']['depth'], {'numerator': 8, 'denominator': 1})
 
+    def test_qasm2_input_and_output_can_combine_with_native_run(self):
+        source = 'OPENQASM 2.0; include "qelib1.inc"; qreg q[2]; creg b[1]; x q[0]; measure q[0] -> b[0]; if(b==1) x q[1];'
+        result = json.loads(cli(source, '--clifford-t', '--dump', '--dump2', '--run', '--json').stdout)
+        self.assertTrue(result['qasm3'].startswith('OPENQASM 3.0;'))
+        self.assertTrue(result['qasm2'].startswith('OPENQASM 2.0;'))
+        self.assertIn('if (c == 1)', result['qasm2'])
+        self.assertEqual(result['run']['statevector'][0]['basis'], '11')
+
+    def test_qasm2_export_rejects_a_condition_whose_register_changes_in_the_body(self):
+        source = HEADER + 'qubit[2] q; bit b; b=measure q[0]; if(b){b=measure q[1];x q[0];}'
+        out = cli(source, '--dump2', check=False)
+        self.assertEqual(out.returncode, 2)
+        self.assertIn('writes the register', out.stderr)
+        self.assertEqual(out.stdout, '')
+
     def test_unsupported_synthesis_and_malformed_inputs_have_locations(self):
         for body, message in [
             ('qubit q; float a; rz(a) q;', 'finite loop domain or one scalar bit'),

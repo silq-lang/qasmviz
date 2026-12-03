@@ -72,6 +72,7 @@ int main(string[] args) {
                         loopLimit = true;
                         break;
                     case "--dump": dump = true; break;
+                    case "--dump2": options.dump2 = true; break;
                     case "--run": options.simulate = true; break;
                     case "--cost": cost = true; break;
                     case "--no-cost": noCost = true; break;
@@ -94,11 +95,12 @@ int main(string[] args) {
                 source = buffer.data;
             } else source = readText(path);
             auto result = analyze(parse(source), options);
-            const withCosts = !noCost && (cost || !dump && !options.simulate);
+            const withCosts = !noCost && (cost || !dump && !options.dump2 && !options.simulate);
             if (json) {
                 auto obj = result.json(withCosts, dump);
+                if (options.dump2) obj["qasm2"] = JSONValue(result.qasm2);
                 if (options.simulate) {
-                    if (withCosts || dump) obj["run"] = result.run;
+                    if (withCosts || dump || options.dump2) obj["run"] = result.run;
                     else obj = result.run;
                 }
                 if (paths.length > 1) obj["file"] = JSONValue(filename);
@@ -110,6 +112,7 @@ int main(string[] args) {
                 write(result.qasm);
                 if (!result.qasm.length || result.qasm[$-1] != '\n') writeln();
             }
+            if (options.dump2) write(result.qasm2);
             if (withCosts) {
                 writeln("width: ", result.width);
                 foreach (metric; Result.metrics) {

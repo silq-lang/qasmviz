@@ -22,7 +22,7 @@ class OracleTests(unittest.TestCase):
             'classical-integer-dataflow', 'logical-integer-feedback', 'inlined-measurements-in-loop',
             'custom-clifford-basis', 'incomplete-clifford-basis', 'expected-uncomputation-cost',
             'expected-correlated-measurements', 'measurement-selected-rotation-and-wires',
-            'independent-competing-t-layers', 'geometric-retry',
+            'independent-competing-t-layers', 'geometric-retry', 'strict-qasm2-phases',
         }
         self.assertTrue(names <= {case['name'] for case in MANIFEST['cases']})
         for case in MANIFEST['cases']:
@@ -71,6 +71,18 @@ class OracleTests(unittest.TestCase):
                     getattr(reference, name)(*reversed(range(width)))
                     np.testing.assert_allclose(Operator(parse(result.stdout)).data, Operator(reference).data,
                                                atol=1e-12, rtol=0)
+
+    def test_strict_qasm2_round_trip_expands_native_definitions_and_keeps_guards(self):
+        from qiskit import qasm2
+        source = (Path(__file__).resolve().parents[2] / 'tests/circuits/mbu-subroutines.qasm').read_text()
+        result = subprocess.run([BINARY, '--clifford-t-ext=[s,sx,ecr]', '--dump2'], input=source, text=True,
+                                capture_output=True, check=True)
+        circuit = qasm2.loads(result.stdout, strict=True)
+        self.assertEqual(circuit.num_qubits, 11)
+        shot = subprocess.run([BINARY, '--run', '--json'], input=result.stdout, text=True,
+                              capture_output=True, check=True)
+        import json
+        self.assertEqual([entry['basis'] for entry in json.loads(shot.stdout)['statevector']], ['11000000000'])
 
     def test_exact_unitaries_including_global_phase(self):
         gates = ['h q[0]', 'x q[0]', 'y q[0]', 'z q[0]', 'sx q[0]', 'cy q[0],q[1]',

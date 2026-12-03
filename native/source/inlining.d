@@ -6,6 +6,7 @@ import std.array : appender, join;
 import std.format : format;
 
 Program expandDefinitions(Program program, size_t limit) {
+    if (program.qasm2) return parse(new Expander(program, limit).run());
     foreach (stmt; program.statements) {
         if (stmt.op == Op.subroutine || stmt.op == Op.gateDef)
             return parse(new Expander(program, limit).run());
@@ -133,7 +134,8 @@ private class Expander {
             spend(stmt.span);
             final switch (stmt.op) {
                 case Op.include:
-                    line("include " ~ stmt.name ~ ";");
+                    if (program.qasm2 && stmt.name == "\"qelib1.inc\"") line("include \"stdgates.inc\";");
+                    else line("include " ~ stmt.name ~ ";");
                     break;
                 case Op.subroutine, Op.gateDef:
                     if (!top || stmt.name in definitions || stmt.name in names)
@@ -174,7 +176,8 @@ private class Expander {
                     auto params = arguments.length ? "(" ~ arguments.join(", ") ~ ")" : "";
                     auto modifier = stmt.modifier.length ? stmt.modifier ~ " @ " : "";
                     auto operands = stmt.wires.length ? " " ~ wires(stmt.wires, names).join(", ") : "";
-                    line(modifier ~ stmt.name ~ params ~ operands ~ ";");
+                    auto gateName = program.qasm2 && stmt.name == "cu1" ? "cp" : stmt.name;
+                    line(modifier ~ gateName ~ params ~ operands ~ ";");
                     break;
                 case Op.call:
                     auto definition = stmt.name in definitions;
