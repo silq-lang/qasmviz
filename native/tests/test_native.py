@@ -212,6 +212,19 @@ if(b){reset q[0]; x q[1];} gphase(pi/2);"""
         self.assertEqual(out.returncode, 2)
         self.assertIn('execution budget', out.stderr)
 
+    def test_guard_ready_time_propagates_through_an_integer_assignment(self):
+        source = HEADER + """qubit[2] q; bit b; int n; h q[0]; b=measure q[0];
+n=int(b)+1; if(n==2){t q[1];}"""
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['expected-depths']['depth'], {'numerator': 5, 'denominator': 2})
+
+    def test_static_depth_counts_weighted_layers_and_qubit_scoped_barriers(self):
+        source = HEADER + 'qubit[3] q; t q[0]; t q[0]; barrier q[0],q[1]; t q[1]; t q[2];'
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['t-depth'], 3)
+        self.assertEqual(report['depth'], 3)
+        self.assertEqual(report['2q-depth'], 0)
+
     def test_unsupported_synthesis_and_malformed_inputs_have_locations(self):
         for body, message in [
             ('qubit q; float a; rz(a) q;', 'finite loop domain or one scalar bit'),

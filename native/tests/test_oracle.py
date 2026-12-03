@@ -22,6 +22,7 @@ class OracleTests(unittest.TestCase):
             'classical-integer-dataflow', 'logical-integer-feedback', 'inlined-measurements-in-loop',
             'custom-clifford-basis', 'incomplete-clifford-basis', 'expected-uncomputation-cost',
             'expected-correlated-measurements', 'measurement-selected-rotation-and-wires',
+            'independent-competing-t-layers',
         }
         self.assertTrue(names <= {case['name'] for case in MANIFEST['cases']})
         for case in MANIFEST['cases']:

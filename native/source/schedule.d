@@ -1,0 +1,129 @@
+module schedule;
+
+import std.algorithm : max;
+
+enum Metric : size_t { logical, t, two }
+enum LayerKind { gates, measure, reset, fence, choice }
+
+struct Layer {
+    size_t[] wires;
+    ulong[3] work;
+    bool unknownT;
+    ubyte metrics = 0b111;
+
+    static Layer operation(size_t[] wires, ulong tWeight, bool tUnknown = false) {
+        return Layer(wires, [1, tWeight, cast(ulong)(wires.length == 2)], tUnknown);
+    }
+}
+
+final class ScheduleNode {
+    LayerKind kind;
+    Layer[] layers;
+    size_t[] wires; // Includes both fields for a measurement, or all possible wires of a branch.
+    size_t[] keys;  // Physical classical bit addresses.
+    ScheduleNode[] yes, no;
+
+    this(LayerKind kind) { this.kind = kind; }
+}
+
+struct Clock {
+    private ulong[3][size_t] qubits, bits;
+    bool unknownT;
+
+    Clock copy() {
+        Clock result;
+        result.qubits = qubits.dup;
+        result.bits = bits.dup;
+        result.unknownT = unknownT;
+        return result;
+    }
+
+    void apply(Layer layer) {
+        ulong[3] finish;
+        unknownT |= layer.unknownT;
+        foreach (wire; layer.wires) mergeMax(finish, qubits.get(wire, ulong[3].init));
+        foreach (i; 0 .. finish.length) finish[i] += layer.work[i];
+        foreach (wire; layer.wires) {
+            auto previous = qubits.get(wire, ulong[3].init);
+            foreach (i; 0 .. 3)
+                if (layer.metrics & (1U << i)) previous[i] = finish[i];
+            qubits[wire] = previous;
+        }
+    }
+
+    void gate(Layer[] layers) {
+        foreach (layer; layers) apply(layer);
+    }
+
+    void sync(size_t[] wires, size_t[] guard) {
+        ulong[3] ready;
+        foreach (key; guard) mergeMax(ready, bits.get(key, ulong[3].init));
+        foreach (wire; wires) {
+            auto prior = qubits.get(wire, ulong[3].init);
+            mergeMax(prior, ready);
+            qubits[wire] = prior;
+        }
+    }
+
+    void copyBits(size_t[] source, size_t[] target) {
+        ulong[3] ready;
+        foreach (key; source) mergeMax(ready, bits.get(key, ulong[3].init));
+        foreach (key; target) mergeMax(ready, bits.get(key, ulong[3].init));
+        foreach (key; target) bits[key] = ready;
+    }
+
+    void measure(size_t wire, size_t[] keys) {
+        auto ready = qubits.get(wire, ulong[3].init);
+        foreach (key; keys) mergeMax(ready, bits.get(key, ulong[3].init));
+        ++ready[Metric.logical];
+        qubits[wire] = ready;
+        foreach (key; keys) bits[key] = ready;
+    }
+
+    void visit(ScheduleNode[] nodes, bool upper) {
+        foreach (node; nodes) {
+            final switch (node.kind) {
+                case LayerKind.gates:
+                    gate(node.layers);
+                    break;
+                case LayerKind.fence:
+                    apply(Layer(node.wires));
+                    break;
+                case LayerKind.reset:
+                    foreach (wire; node.wires) apply(Layer.operation([wire], 0));
+                    break;
+                case LayerKind.measure:
+                    foreach (i, wire; node.wires) measure(wire, node.keys.length ? node.keys[i .. i+1] : []);
+                    break;
+                case LayerKind.choice:
+                    if (!node.wires.length) break;
+                    sync(node.wires, node.keys);
+                    // Branch operations touch only the precomputed set. Copy
+                    // those clocks without walking unrelated wires.
+                    Clock alternative;
+                    foreach (wire; node.wires) alternative.qubits[wire] = qubits[wire];
+                    // The stream builder currently accepts quantum-only arms.
+                    alternative.visit(node.no, upper);
+                    visit(node.yes, upper);
+                    unknownT |= alternative.unknownT;
+                    foreach (wire; node.wires) {
+                        auto other = alternative.qubits[wire];
+                        foreach (i; 0 .. 3) {
+                            if ((qubits[wire][i] < other[i]) == upper) qubits[wire][i] = other[i];
+                        }
+                    }
+                    break;
+            }
+        }
+    }
+
+    ulong[3] peak() const {
+        ulong[3] result;
+        foreach (ready; qubits) mergeMax(result, ready);
+        return result;
+    }
+}
+
+private void mergeMax(ref ulong[3] destination, ulong[3] source) {
+    foreach (i; 0 .. destination.length) destination[i] = max(destination[i], source[i]);
+}
