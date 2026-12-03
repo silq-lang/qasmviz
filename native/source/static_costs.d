@@ -16,7 +16,20 @@ struct StaticCosts {
 private enum rotations = ["rx", "ry", "rz", "p", "U", "u1", "u2", "u3", "s", "sdg", "t", "tdg"];
 private enum virtualGates = ["rz", "p", "u1", "id"];
 
+private string soleEntangler(ScheduleNode[] nodes) {
+    string name;
+    foreach (node; nodes)
+        foreach (gate; node.selected) {
+            if (gate.wires.length > 2) return "";
+            if (gate.wires.length != 2) continue;
+            if (name.length && name != gate.name) return "";
+            name = gate.name;
+        }
+    return name;
+}
+
 StaticCosts staticCosts(ScheduleNode[] nodes, PulseBasis basis, bool cliffordT, long function(Primitive) tCost) {
+    if (!basis.two.length) basis.two = cliffordT ? "cx" : soleEntangler(nodes);
     Clock pulses, rotationClock;
     ulong[string] physical, virtual_, instructions, breakdown;
     ulong physicalCount, virtualCount, instructionCount, oneCount, twoCount, rotationCount, knownT, unknownRotationCount;

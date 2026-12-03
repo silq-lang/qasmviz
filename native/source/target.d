@@ -27,7 +27,7 @@ struct NativeTarget {
     bool isFez() const { return flag == "--fez"; }
 
     PulseBasis pulses() const {
-        if (!flag.length) return PulseBasis("", "cx");
+        if (!flag.length) return PulseBasis.init;
         immutable string[] singles = ["", "u3", "rx", "sx", "phxz", "phasedx", "prx", "r", "gpi2"];
         immutable string[] pairs = ["cx", "cz", "ecr", "iswap", "rxx", "rzz", "tk2", "zzphase",
                                     "xxphase", "sqrt_iswap", "syc", "ms", "zz"];

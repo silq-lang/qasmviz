@@ -1608,6 +1608,20 @@ n=int(b)+1; if(n==2){t q[1];}"""
         self.assertEqual(eagle['sx-count'], 5)
         self.assertEqual(eagle['sx-depth'], 2)
 
+    def test_raw_static_costs_name_the_single_entangler_and_count_mixed_entanglers(self):
+        for gate in ('cx', 'cz', 'ecr'):
+            with self.subTest(gate=gate):
+                source = HEADER + f'qubit[3] q; {gate} q[0],q[1]; barrier q; {gate} q[1],q[2];'
+                result = json.loads(cli(source, '--json').stdout)
+                self.assertEqual(result[f'{gate}-depth'], 2)
+                if gate != 'cx':
+                    self.assertEqual(result[f'{gate}-count'], 2)
+        source = HEADER + 'qubit[3] q; cx q[0],q[1]; ecr q[1],q[2];'
+        result = json.loads(cli(source, '--json').stdout)
+        self.assertNotIn('cx-depth', result)
+        self.assertNotIn('ecr-depth', result)
+        self.assertEqual(result['2q-depth'], 2)
+
     def test_static_rotation_breakdown_separates_exact_t_and_approximate_costs(self):
         source = HEADER + 'qubit[2] q; rz(pi/4) q[0]; p(0.3) q[1]; cx q[0],q[1]; s q[1];'
         report = json.loads(cli(source, '--json').stdout)
