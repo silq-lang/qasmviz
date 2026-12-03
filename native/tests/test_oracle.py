@@ -20,7 +20,8 @@ class OracleTests(unittest.TestCase):
         names = {
             'logical-output-wires', 'negative-controlled-phase', 'conditional-execution-bounds',
             'classical-integer-dataflow', 'logical-integer-feedback', 'inlined-measurements-in-loop',
-            'custom-clifford-basis', 'incomplete-clifford-basis',
+            'custom-clifford-basis', 'incomplete-clifford-basis', 'expected-uncomputation-cost',
+            'expected-correlated-measurements', 'measurement-selected-rotation-and-wires',
         }
         self.assertTrue(names <= {case['name'] for case in MANIFEST['cases']})
         for case in MANIFEST['cases']:

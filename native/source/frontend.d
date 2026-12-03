@@ -7,7 +7,7 @@ import inlining : expandDefinitions;
 import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, signature;
 import syntax;
 import simulation : Statevector;
-import singlewire : AnalysisUnavailable, State, apply, outcomes;
+import probability : AnalysisUnavailable, ExactVector, ProofBudget, Quadratic;
 import std.algorithm : canFind, max, min, sort;
 import std.array : appender, join, replace;
 import std.bigint : BigInt;
@@ -98,29 +98,21 @@ private class Binding {
 }
 
 private class Shot {
-    Rational probability = void;
-    State state;
+    ExactVector exact;
     Statevector simulation;
     Flow flow;
     Number*[Binding] values;
+    BigInt[Binding] knownBits;
     ulong[string] counts;
-
-    this() { probability = Rational(1); }
 
     Shot fork() {
         auto result = new Shot();
-        result.probability = probability;
-        result.state = state;
         result.flow = flow;
         result.values = values.dup;
+        result.knownBits = knownBits.dup;
         result.counts = counts.dup;
         return result;
     }
-}
-
-private struct TraceGate {
-    Primitive[] primitives;
-    Bound[string] counts;
 }
 
 private struct Edit {
@@ -160,8 +152,7 @@ private class Frontend {
     Binding[Statement] destinations;
     Binding[size_t] operands;
     Binding[] bitRegisters;
-    TraceGate[Statement] traceGates;
-    size_t forks;
+
 
     this(Program program, Options options) {
         this.program = program;
@@ -174,7 +165,8 @@ private class Frontend {
         block(program.statements, result.counts);
         if (options.maxWidth && result.width > options.maxWidth)
             throw new Exception(format!"circuit uses %s qubits, exceeding --width %s"(result.width, options.maxWidth));
-        if (result.width == 1) analyzeSingleWire();
+        if (result.width == 1) singleWireBounds();
+        if (result.dynamic && result.width <= 8) analyzeExpectations();
         if (options.simulate) result.run = simulate();
         auto buffer = appender!string;
         if (!program.headerEnd) buffer.put("OPENQASM 3.0;\n");
@@ -270,15 +262,17 @@ private class Frontend {
                 if (binding !is null) {
                     auto value = shot is null || (binding.immutableValue && !binding.iterator) ?
                         binding.value : shot.values.get(binding, null);
-                    return value !is null && isFinite(value.floating) ? null : value;
+                    if (value !is null && isFinite(value.floating)) return null;
+                    if (shot !is null && binding.type == Type.bit && binding.array && !binding.immutableValue &&
+                        (binding.size > 4096 || shot.knownBits.get(binding, BigInt(0)) != (BigInt(1) << binding.size) - 1)) return null;
+                    return value;
                 }
                 if (e.text == "pi" || e.text == "π") return new Number(Rational(1), true, true);
                 if (e.text == "tau" || e.text == "τ") return new Number(Rational(2), true, true);
                 return null;
             case ExprKind.index:
-                auto whole = known(e.left, shot);
                 auto at = known(e.right, shot);
-                if (whole is null || at is null || at.inPi || at.fractional || !at.value.isInteger()) return null;
+                if (at is null || at.inPi || at.fractional || !at.value.isInteger()) return null;
                 auto binding = shot is null ? lookup(e.text) : reads.get(e.left, null);
                 if (binding is null) return null;
                 auto width = binding.array ? binding.size : binding.valueWidth;
@@ -286,6 +280,13 @@ private class Frontend {
                 auto value = at.value.numerator;
                 if (value < 0) value += width;
                 if (value < 0 || value >= width) throw new Diagnostic(e.span, "classical index out of range");
+                Number* whole;
+                if (shot !is null && binding.type == Type.bit && !binding.immutableValue) {
+                    auto mask = shot.knownBits.get(binding, BigInt(0));
+                    if (((mask >> value.toLong()) & 1) == 0) return null;
+                    whole = shot.values.get(binding, null);
+                } else whole = known(e.left, shot);
+                if (whole is null) return null;
                 return new Number(Rational(((whole.value.numerator >> value.toLong()) & 1) == 1));
             case ExprKind.call:
                 return null;
@@ -662,6 +663,7 @@ private class Frontend {
         } else {
             if (stmt.type == Type.bit) {
                 result.clbits += binding.size;
+                if (options.simulate && result.clbits > 4096) throw new Diagnostic(stmt.span, "simulation classical width exceeds 4096 bits");
                 bitRegisters ~= binding;
             }
             checkExpr(stmt.value);
@@ -742,20 +744,10 @@ private class Frontend {
         if (!stmt.wires.length && stmt.name == "gphase") return;
 
         Bound[string] loweredCounts;
-        Primitive[] trace;
         string replacement;
         try {
             if (!runtime.length) {
-                replacement = lower(stmt, copies, loweredCounts, &trace);
-                if (copies == 1 && result.width == 1) {
-                    if (cliffordT) traceGates[stmt] = TraceGate(trace, loweredCounts);
-                    else {
-                        Bound[string] logical;
-                        addGate(logical, stmt.name, stmt.wires.length, 1);
-                        if (auto t = "t-count" in loweredCounts) logical["t-count"] = *t;
-                        traceGates[stmt] = TraceGate(trace, logical);
-                    }
-                }
+                replacement = lower(stmt, copies, loweredCounts);
             } else {
                 replacement = specialize(stmt, copies, runtime, loweredCounts);
                 result.dynamic = true;
@@ -898,7 +890,7 @@ private class Frontend {
         return translated;
     }
 
-    string lower(Statement stmt, size_t copies, ref Bound[string] counts, Primitive[]* trace = null) {
+    string lower(Statement stmt, size_t copies, ref Bound[string] counts) {
         validateBroadcast(stmt, copies);
         auto angles = anglesOf(stmt);
         auto replacement = appender!string;
@@ -906,7 +898,6 @@ private class Frontend {
             Wire[] wires;
             foreach (operand; stmt.wires) wires ~= wireAt(operand, i);
             auto operations = decompose(stmt, angles, wires);
-            if (trace !is null && copies == 1 && result.width == 1) *trace = operations;
             if (!operations.length) return "";
             if (!cliffordT) {
                 foreach (primitive; operations)
@@ -932,54 +923,82 @@ private class Frontend {
         return replacement.data;
     }
 
-    static JSONValue fraction(Rational value) {
-        return JSONValue(["numerator": JSONValue(value.numerator.toLong()),
-                          "denominator": JSONValue(value.denominator.toLong())]);
+    static JSONValue fraction(Quadratic value) {
+        if (!value.root.isZero() || value.rational.numerator > long.max ||
+            value.rational.denominator > long.max) return JSONValue(null);
+        return JSONValue(["numerator": JSONValue(value.rational.numerator.toLong()),
+                          "denominator": JSONValue(value.rational.denominator.toLong())]);
     }
 
-    void analyzeSingleWire() {
+    void singleWireBounds() {
         auto total = Bound.init;
         foreach (name; ["gate-count", "measurements", "resets"]) {
             auto bound = result.counts.get(name, Bound.init);
-            total.lower += bound.lower;
-            total.upper += bound.upper;
-            total.unknownUpper |= bound.unknownUpper;
+            total.lower = saturatedAdd(total.lower, bound.lower);
+            total.unknownUpper |= bound.unknownUpper || bound.upper > ulong.max - total.upper;
+            total.upper = saturatedAdd(total.upper, bound.upper);
         }
         result.depthBounds = ["depth": total, "t-depth": result.counts.get("t-count", Bound.init),
                               "2q-depth": Bound.init];
-        if (!result.dynamic) return;
+    }
+
+    void analyzeExpectations() {
+        auto initial = new Shot();
+        auto budget = new ProofBudget(2048 + min(program.source.length, 500_000) * 24);
+        initial.exact = new ExactVector(budget);
         Shot[] paths;
         try {
-            paths = execute(program.statements, [new Shot()]);
-        } catch (ArithmeticLimit) {
-            return;
-        } catch (AnalysisUnavailable) {
-            return;
-        } catch (Diagnostic) {
-            return;
-        }
-        Rational[string] sums;
-        foreach (shot; paths) {
-            foreach (name, amount; shot.counts) {
-                auto prev = sums.get(name, Rational(0));
-                sums[name] = prev + shot.probability * Rational(cast(long) amount);
+            paths = execute(program.statements, [initial]);
+            Rational sumWeight = Rational(0), sumRoot = Rational(0);
+            Quadratic[string] sums;
+            foreach (shot; paths) {
+                auto probability = shot.exact.probability();
+                sumWeight = sumWeight + probability.rational;
+                sumRoot = sumRoot + probability.root;
+                foreach (name, amount; shot.counts) {
+                    auto previous = sums.get(name, Quadratic(0));
+                    if (amount > long.max) throw new AnalysisUnavailable();
+                    sums[name] = previous + probability * Rational(cast(long) amount);
+                }
             }
+            if (sumWeight != Rational(1) || !sumRoot.isZero()) throw new AnalysisUnavailable();
+
+            auto expected = ["initial-state": JSONValue("zero")];
+            bool exact = true;
+            JSONValue[string] gates;
+            foreach (metric; Result.metrics) {
+                auto value = fraction(sums.get(metric, Quadratic(0)));
+                exact &= !value.isNull;
+                expected[metric] = value;
+            }
+            foreach (key; result.counts.keys) {
+                if (key.length <= 5 || key[0 .. 5] != "gate:") continue;
+                auto value = fraction(sums.get(key, Quadratic(0)));
+                exact &= !value.isNull;
+                gates[key[5 .. $]] = value;
+            }
+            expected["gate-counts"] = JSONValue(gates);
+            expected["status"] = JSONValue(exact ? "exact" : "partial");
+            if (!exact) expected["reason"] = JSONValue("irrational or out-of-range expectations");
+            result.expectations = expected;
+
+            if (result.width == 1) {
+                auto bound = result.depthBounds["depth"];
+                auto total = fraction(sums.get("gate-count", Quadratic(0)) +
+                                      sums.get("measurements", Quadratic(0)) +
+                                      sums.get("resets", Quadratic(0)));
+                if (!total.isNull && (bound.unknownUpper || bound.lower != bound.upper))
+                    result.expectedDepths["depth"] = total;
+                auto tDepth = result.depthBounds["t-depth"];
+                if (!expected["t-count"].isNull && (tDepth.unknownUpper || tDepth.lower != tDepth.upper))
+                    result.expectedDepths["t-depth"] = expected["t-count"];
+                if (result.expectedDepths.length) result.expectedDepths["initial-state"] = JSONValue("zero");
+            }
+        } catch (AnalysisUnavailable) {
+        } catch (ArithmeticLimit) {
+        } catch (SynthesisError) {
+        } catch (Diagnostic) {
         }
-        auto expected = ["status": JSONValue("exact"), "initial-state": JSONValue("zero")];
-        foreach (metric; Result.metrics) expected[metric] = fraction(sums.get(metric, Rational(0)));
-        JSONValue[string] gates;
-        foreach (name, bound; result.counts) {
-            if (name.length > 5 && name[0 .. 5] == "gate:")
-                gates[name[5 .. $]] = fraction(sums.get(name, Rational(0)));
-        }
-        expected["gate-counts"] = JSONValue(gates);
-        result.expectations = expected;
-        auto depth = sums.get("gate-count", Rational(0)) +
-                     sums.get("measurements", Rational(0)) + sums.get("resets", Rational(0));
-        if (total.lower != total.upper) result.expectedDepths["depth"] = fraction(depth);
-        auto cost = result.depthBounds["t-depth"];
-        if (cost.lower != cost.upper) result.expectedDepths["t-depth"] = expected["t-count"];
-        if (result.expectedDepths.length) result.expectedDepths["initial-state"] = JSONValue("zero");
     }
 
     Shot[] execute(Statement[] statements, Shot[] paths) {
@@ -999,10 +1018,14 @@ private class Frontend {
                             next ~= readout(stmt, shot);
                             continue;
                         }
+                        auto binding = destinations[stmt];
+                        shot.values.remove(binding);
+                        shot.knownBits.remove(binding);
                         if (stmt.value !is null) store(stmt, shot);
-                        else if (shot.simulation is null || stmt.type != Type.bit)
-                            shot.values.remove(destinations[stmt]);
-                        else shot.values[destinations[stmt]] = new Number(Rational(0));
+                        else if (shot.simulation !is null && stmt.type == Type.bit) {
+                            shot.values[binding] = new Number(Rational(0));
+                            shot.knownBits[binding] = (BigInt(1) << binding.size) - 1;
+                        }
                         break;
                     case Op.measure:
                         next ~= readout(stmt, shot);
@@ -1012,24 +1035,13 @@ private class Frontend {
                             foreach (wire; runtimeWires(stmt.wires[0], shot)) shot.simulation.reset(wire);
                             break;
                         }
-                        checkSingleWire(stmt.wires[0], shot);
-                        shot.state = State.zero;
-                        ++shot.counts["resets"];
-                        break;
+                        next ~= measureAll(stmt.wires[0], null, 0, shot, true);
+                        continue;
                     case Op.assign:
                         store(stmt, shot);
                         break;
                     case Op.gate:
-                        if (shot.simulation !is null) {
-                            simulateGate(stmt, shot);
-                            break;
-                        }
-                        if (stmt.name == "gphase" && !stmt.wires.length) break;
-                        auto gate = stmt in traceGates;
-                        if (gate is null) throw new AnalysisUnavailable();
-                        foreach (op; gate.primitives)
-                            if (op.name != "gphase") shot.state = apply(shot.state, op.name);
-                        foreach (name, count; gate.counts) shot.counts[name] += count.lower;
+                        simulateGate(stmt, shot);
                         break;
                     case Op.if_:
                         auto test = known(stmt.value, shot);
@@ -1142,7 +1154,10 @@ private class Frontend {
                     value.value.numerator > 1 || value.inPi || !value.value.isInteger())
                 throw new AnalysisUnavailable();
             writeBit(target, offsetOf(stmt.target, target, shot), value.value.numerator == 1, shot);
-        } else shot.values[target] = stored(target, value);
+        } else {
+            shot.values[target] = stored(target, value);
+            if (target.type == Type.bit) shot.knownBits[target] = (BigInt(1) << target.size) - 1;
+        }
     }
 
     size_t offsetOf(Reference operand, Binding binding, Shot shot) {
@@ -1160,13 +1175,10 @@ private class Frontend {
         if (target.size > 4096) throw new AnalysisUnavailable();
         auto mask = BigInt(1) << offset;
         auto existing = shot.values.get(target, null);
-        // A simulation starts classical bit storage at zero. An expectation
-        // must prove the unwritten bits before reading a whole register.
-        if (shot.simulation is null && existing is null && target.size != 1)
-            throw new AnalysisUnavailable();
         auto raw = existing is null ? BigInt(0) : existing.value.numerator;
         raw = value ? raw | mask : raw & ~mask;
         shot.values[target] = new Number(Rational(raw, BigInt(1)), false, false, true, target.size);
+        shot.knownBits[target] = shot.knownBits.get(target, BigInt(0)) | mask;
     }
 
     size_t[] runtimeWires(Reference operand, Shot shot) {
@@ -1195,18 +1207,38 @@ private class Frontend {
                 indices ~= index;
                 wires ~= Wire(index, "");
             }
-            if (!cliffordT || !wires.length) {
-                double[] params;
-                foreach (angle; angles) params ~= angle.numeric();
-                shot.simulation.gate(stmt.name, indices, params, stmt.modifier);
-            } else {
-                foreach (gate; decompose(stmt, angles, wires)) {
-                    size_t[] actual;
-                    foreach (wire; gate.wires) actual ~= wire.id;
-                    shot.simulation.gate(gate.name, actual, gate.parameters);
+            if (shot.exact is null) {
+                if (!cliffordT || !wires.length) {
+                    double[] params;
+                    foreach (angle; angles) params ~= angle.numeric();
+                    shot.simulation.gate(stmt.name, indices, params, stmt.modifier);
+                } else {
+                    foreach (gate; decompose(stmt, angles, wires)) {
+                        size_t[] actual;
+                        foreach (wire; gate.wires) actual ~= wire.id;
+                        shot.simulation.gate(gate.name, actual, gate.parameters);
+                    }
                 }
+            } else if (wires.length) {
+                foreach (primitive; decompose(stmt, angles, wires)) {
+                    if (primitive.name == "gphase") continue;
+                    size_t[] actual;
+                    foreach (wire; primitive.wires) actual ~= wire.id;
+                    shot.exact.gate(primitive.name, actual);
+                    if (cliffordT) countGate(shot, primitive.name, actual.length);
+                    else if (primitive.name == "t" || primitive.name == "tdg") ++shot.counts["t-count"];
+                }
+                if (!cliffordT) countGate(shot, stmt.name, wires.length, false);
             }
         }
+    }
+
+    static void countGate(Shot shot, string name, size_t arity, bool includeT = true) {
+        ++shot.counts["gate-count"];
+        ++shot.counts["gate:" ~ name];
+        if (arity == 2) ++shot.counts["2q-count"];
+        if (name == "cx" || name == "CX") ++shot.counts["cx-count"];
+        if (includeT && (name == "t" || name == "tdg")) ++shot.counts["t-count"];
     }
 
     JSONValue simulate() {
@@ -1228,40 +1260,40 @@ private class Frontend {
                           "statevector": shot.simulation.json()]);
     }
 
-    void checkSingleWire(Reference operand, Shot shot) {
-        if (operand.index is null) return;
-        auto value = known(operand.index, shot);
-        if (value is null || value.inPi || value.fractional || !value.value.isInteger() ||
-                (value.value.numerator != 0 && value.value.numerator != -1))
-            throw new AnalysisUnavailable();
+    Shot[] measureAll(Reference operand, Binding target, size_t offset, Shot first, bool reset) {
+        Shot[] paths = [first];
+        foreach (i, wire; runtimeWires(operand, first)) {
+            Shot[] next;
+            foreach (shot; paths) {
+                if (reset) ++shot.counts["resets"];
+                else ++shot.counts["measurements"];
+                auto measured = shot.exact.measure(wire);
+                auto alternate = measured[0] !is null && measured[1] !is null ? shot.fork() : shot;
+                foreach (bit, state; measured) {
+                    if (state is null) continue;
+                    auto path = bit == 1 ? alternate : shot;
+                    path.exact = state;
+                    if (target !is null) writeBit(target, offset + i, bit == 1, path);
+                    if (reset && bit == 1) state.gate("x", [wire]);
+                    next ~= path;
+                }
+            }
+            paths = next;
+        }
+        return paths;
     }
 
     Shot[] readout(Statement stmt, Shot shot) {
         auto target = destinations.get(stmt, null);
+        auto at = stmt.target.index is null ? 0 : offsetOf(stmt.target, target, shot);
         if (shot.simulation !is null) {
-            auto at = stmt.target.index is null ? 0 : offsetOf(stmt.target, target, shot);
             foreach (i, wire; runtimeWires(stmt.wires[0], shot)) {
                 auto measured = shot.simulation.measure(wire);
                 if (target !is null) writeBit(target, at + i, measured, shot);
             }
             return [shot];
         }
-        checkSingleWire(stmt.wires[0], shot);
-        if (target !is null && (target.array || stmt.target.index !is null))
-            throw new AnalysisUnavailable();
-        auto bits = outcomes(shot.state);
-        if (bits.length > 1 && ++forks > 24) throw new AnalysisUnavailable();
-        ++shot.counts["measurements"];
-        shot.probability = shot.probability / Rational(cast(long) bits.length);
-        auto alternate = bits.length > 1 ? shot.fork() : null;
-        Shot[] result;
-        foreach (i, value; bits) {
-            auto path = i == 0 ? shot : alternate;
-            path.state = value ? State.one : State.zero;
-            if (target !is null) path.values[target] = new Number(Rational(value));
-            result ~= path;
-        }
-        return result;
+        return measureAll(stmt.wires[0], target, at, shot, false);
     }
 
 }

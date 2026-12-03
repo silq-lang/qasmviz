@@ -32,11 +32,28 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(costs['expected-depths']['depth'], {'numerator': 11, 'denominator': 2})
         self.assertIn('expected 5 + 1/2, initially zero', cli(source, '--cost').stdout)
 
-    def test_quantum_states_outside_the_exact_model_keep_the_bounds(self):
+    def test_irrational_probabilities_keep_fixed_metrics_and_bounds(self):
         source = HEADER + 'qubit q; bit b; h q; t q; h q; b=measure q; if(b) t q;'
         report = json.loads(cli(source, '--clifford-t', '--json').stdout)
-        self.assertNotIn('expected-counts', report)
+        self.assertEqual(report['expected-counts']['status'], 'partial')
+        self.assertIsNone(report['expected-counts']['t-count'])
+        self.assertEqual(report['expected-counts']['measurements'], {'numerator': 1, 'denominator': 1})
         self.assertEqual(report['t-count'], {'lower': 1, 'upper': 2})
+        self.assertIn('t-count: 1..2', cli(source, '--clifford-t', '--cost').stdout)
+
+    def test_irrational_outcomes_can_have_a_rational_aggregate(self):
+        src = HEADER + 'qubit q; bit b; h q; t q; h q; b=measure q; if(b) t q; else tdg q;'
+        report = json.loads(cli(src, '--clifford-t', '--json').stdout)
+        expected = report['expected-counts']
+        self.assertEqual(expected['t-count'], {'numerator': 2, 'denominator': 1})
+        self.assertIsNone(expected['gate-counts']['tdg'])
+
+    def test_partially_written_register_bits_can_drive_feedback(self):
+        src = HEADER + 'qubit[2] q; bit[6] b; h q[0]; b[5]=measure q[0]; if(b[5]) t q[1];'
+        expected = json.loads(cli(src, '--json').stdout)['expected-counts']
+        self.assertEqual(expected['t-count'], {'numerator': 1, 'denominator': 2})
+        src = src.replace('if(b[5])', 'if(b == 32)')
+        self.assertNotIn('expected-counts', json.loads(cli(src, '--json').stdout))
 
     def test_single_statement_branches_keep_the_entire_decomposition(self):
         src = HEADER + 'qubit q; bit b; if (b) x q; else id q;'

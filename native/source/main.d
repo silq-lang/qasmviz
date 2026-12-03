@@ -118,7 +118,7 @@ int main(string[] args) {
                     if (bound.unknownUpper) write("..unknown");
                     else if (bound.lower != bound.upper) write("..", bound.upper);
                     auto mean = metric in result.expectations;
-                    if (mean !is null && (bound.unknownUpper || bound.lower != bound.upper))
+                    if (mean !is null && !mean.isNull && (bound.unknownUpper || bound.lower != bound.upper))
                         write(" (expected ", mixed(*mean), ", initially zero)");
                     writeln();
                 }
