@@ -32,7 +32,7 @@ import std.bigint : BigInt;
 import std.conv : to;
 import std.format : format;
 import std.json : JSONType, JSONValue;
-import std.math : PI, abs, ceil, isFinite, isNaN, log2, remainder, round, signbit;
+import std.math : PI, abs, ceil, isFinite, isNaN, log2, round, signbit;
 
 struct Bound {
     ulong lower, upper;
@@ -4646,8 +4646,7 @@ private class Frontend {
 
     string quantizedRotation(ref typeof(appender!string()) source, string argument, size_t precision, int period) {
         auto stem = rotationTemporary();
-        auto sample = stem ~ "value", modulus = stem ~ "period", integer = stem ~ "integer";
-        auto fractional = stem ~ "fraction", scaled = stem ~ "scaled", remainder = stem ~ "remainder";
+        auto sample = stem ~ "value", modulus = stem ~ "period", remainder = stem ~ "remainder";
         auto result = stem ~ "bits";
         // A finite IEEE double has magnitude below 2^1024. The period
         // carries enough extra bits that even that many wraps cost less
@@ -4662,13 +4661,38 @@ private class Frontend {
         }
         source.put(format!"float[64] %s = float[64](%s);\n"(sample, argument));
         source.put(format!"const %s %s = %s;\n"(integerType, modulus, *piValue * period));
+        auto scaled = writeScaledFloat(source, sample, stem, integerType, fractionalBits, periodBits);
+        source.put(format!"%s %s = ((%s %% %s) + %s) %% %s;\n"(
+            integerType, remainder, scaled, modulus, modulus, modulus));
+        source.put(format!"uint[%s] %s = uint[%s]((%s << %s) / %s);\n"(
+            precision, result, precision, remainder, precision, modulus));
+        return result;
+    }
+
+    string writeScaledFloat(ref typeof(appender!string()) source, string sample, string stem,
+                            string integerType, size_t fractionalBits, size_t scaleBits) {
+        auto integer = stem ~ "integer", fractional = stem ~ "fraction", scaled = stem ~ "scaled";
         source.put(format!"%s %s = %s(%s);\n"(integerType, integer, integerType, sample));
         source.put(format!"%s %s = %s((%s - float[64](%s)) * float[64](%s));\n"(
             integerType, fractional, integerType, sample, integer, BigInt(1) << fractionalBits));
         source.put(format!"%s %s = (%s << %s) + (%s << %s);\n"(
-            integerType, scaled, integer, periodBits, fractional, periodBits - fractionalBits));
-        source.put(format!"%s %s = ((%s %% %s) + %s) %% %s;\n"(
-            integerType, remainder, scaled, modulus, modulus, modulus));
+            integerType, scaled, integer, scaleBits, fractional, scaleBits - fractionalBits));
+        return scaled;
+    }
+
+    string quantizedPiPower(ref typeof(appender!string()) source, Span span, string exponent,
+                            Rational phase, size_t precision) {
+        auto fractionalBits = precision + 4;
+        auto phaseBits = cast(size_t)phase.denominator.uintLength * 32;
+        auto width = max(1024UL, max(2 * phaseBits, phaseBits + precision)) + fractionalBits + 3;
+        if (width > 4096) throw new SynthesisError(span, "runtime power needs more than 4096 bits of classical precision");
+        auto stem = rotationTemporary();
+        auto integerType = format!"int[%s]"(width);
+        auto modulus = stem ~ "period", remainder = stem ~ "remainder", result = stem ~ "bits";
+        source.put(format!"const %s %s = %s;\n"(integerType, modulus, (2 * phase.denominator) << fractionalBits));
+        auto scaled = writeScaledFloat(source, exponent, stem, integerType, fractionalBits, fractionalBits);
+        source.put(format!"%s %s = (((%s %% %s) * %s) %% %s + %s) %% %s;\n"(
+            integerType, remainder, scaled, modulus, phase.numerator, modulus, modulus, modulus));
         source.put(format!"uint[%s] %s = uint[%s]((%s << %s) / %s);\n"(
             precision, result, precision, remainder, precision, modulus));
         return result;
@@ -4929,30 +4953,39 @@ private class Frontend {
             if (custom.wires.length != 1) return false;
             try { base = gateMatrix(*custom, arguments, new ProofBudget(options.maxInlineStatements)); }
             catch (AnalysisUnavailable) { return false; }
-            if (base.at(0, 1) == Complex64(0, 0) && base.at(1, 0) == Complex64(0, 0)) return false;
         } else {
             if (!eulerGate(name) && name != "cu") return false;
-            // The regular lowering retains exact symbolic phases for these
-            // diagonal gates. Preserve that path instead of rounding them.
-            if (name != "u2" && arguments[0].exact && arguments[0].turnsOfPi.isInteger() &&
-                arguments[0].turnsOfPi.numerator % 2 == 0) return false;
             double[] radians;
             foreach (argument; arguments) radians ~= argument.numeric();
             base = name == "cu" ? withPhase(unitary("u3", radians[0 .. 3]), radians[3]) : unitary(name, radians);
         }
-        double[2] phases;
-        auto basis = qubitEigenbasis(base, phases);
+        auto phases = diagonalPhases(stmt, arguments, stmt.name in poweredDefinitions ? base : Matrix.init);
+        Matrix basis;
+        if (!phases.length) {
+            double[2] spectrum;
+            basis = qubitEigenbasis(base, spectrum);
+            phases = [Angle(spectrum[0]), Angle(spectrum[1])];
+        }
         auto replacement = appender!string;
         openRotationBlock(replacement, stmt);
         auto sample = rotationTemporary() ~ "power";
         replacement.put(format!"float[64] %s = float[64](%s);\n"(
             sample, program.source[exponent.span.begin .. exponent.span.end]));
+        const epsilon = options.epsilon / 4;
+        auto precision = rotationPrecision(epsilon);
+        if (precision > 1000) throw new SynthesisError(stmt.span, "--eps is too small for runtime angle reduction");
+        string[2] selectors;
+        foreach (i, phase; phases) {
+            auto principal = principalAngle(phase);
+            if (principal.exact ? principal.turnsOfPi.isZero() : principal.radians == 0) continue;
+            selectors[i] = principal.exact ? quantizedPiPower(replacement, stmt.span, sample, principal.turnsOfPi, precision) :
+                quantizedRotation(replacement, format!"(%.17g) * %s"(principal.radians, sample), precision, 2);
+        }
 
         size_t[] temporary;
         scope(exit) foreach (offset; temporary) selections.remove(offset);
         auto operands = planGateOperands(stmt, true, temporary);
         const controlled = stmt.modifier.length != 0;
-        const epsilon = options.epsilon / 4;
         replacement.put(operands.loop);
         foreach (lane; 0 .. operands.copies) {
             auto wires = operands.lane;
@@ -4970,17 +5003,15 @@ private class Frontend {
                 fixedGate("gphase", [angleFromRadians(angles.phase)], []);
             }
             if (stmt.modifier == "negctrl") fixedGate("x", [], wires[0 .. 1]);
-            changeBasis(basis.conjugateTranspose());
-            foreach (i, phase; phases) {
-                auto principal = principalPhase(phase);
-                if (principal == 0) continue;
-                auto argument = format!"(%.17g) * %s"(principal, sample);
+            if (basis.size) changeBasis(basis.conjugateTranspose());
+            foreach (i, selector; selectors) {
+                if (!selector.length) continue;
                 if (controlled && i == 0) fixedGate("x", [], target);
                 writeSelectedRotation(replacement, stmt.span, controlled ? "cp" : "gphase",
-                    controlled ? "" : i == 0 ? "negctrl" : "ctrl", wires, 2, epsilon, argument);
+                    controlled ? "" : i == 0 ? "negctrl" : "ctrl", wires, 2, epsilon, selector, precision);
                 if (controlled && i == 0) fixedGate("x", [], target);
             }
-            changeBasis(basis);
+            if (basis.size) changeBasis(basis);
             if (stmt.modifier == "negctrl") fixedGate("x", [], wires[0 .. 1]);
         }
         if (operands.loop.length) replacement.put("}\n}\n");
@@ -5420,7 +5451,8 @@ private class Frontend {
                 throw new SynthesisError(mod.span, "gate power needs a real exponent");
             auto exponent = value is null ? numericValue(mod.parameter, shot) : asDouble(value);
             if (!isFinite(exponent)) throw new SynthesisError(mod.span, "gate power needs a finite exponent");
-            exponents ~= Exponent(exponent, value !is null && !value.inPi ? &value.value : null);
+            auto exact = value !is null && !value.inPi ? &value.value : doubleRational(exponent).boxed();
+            exponents ~= Exponent(exponent, exact);
         }
 
         Angle transform(Angle phase) {
@@ -5433,12 +5465,8 @@ private class Frontend {
                 auto exponent = exponents[i++];
                 if (!exponent.value) {
                     phase = Angle(Rational(0));
-                } else if (phase.exact && exponent.exact !is null) {
-                    auto fraction = phase.turnsOfPi;
-                    auto wrapped = fraction.numerator % (2 * fraction.denominator);
-                    if (wrapped > fraction.denominator) wrapped -= 2 * fraction.denominator;
-                    if (wrapped <= -fraction.denominator) wrapped += 2 * fraction.denominator;
-                    phase = Angle(Rational(wrapped, fraction.denominator) * *exponent.exact);
+                } else if (phase.exact) {
+                    phase = Angle(principalAngle(phase).turnsOfPi * *exponent.exact);
                 } else {
                     auto lifted = principalPhase(phase.numeric()) * exponent.value;
                     if (!isFinite(lifted)) throw new SynthesisError(mod.span, "gate power angle is out of range");
@@ -5453,28 +5481,37 @@ private class Frontend {
 
     static double principalPhase(double phase) {
         enum pi = cast(double)PI;
-        auto principal = remainder(phase, 2 * pi);
+        auto principal = Angle(phase).reduced(2).radians;
         return principal <= -pi ? pi : principal;
     }
 
-    Angle[] poweredEuler(Statement stmt, Angle[] angles, Matrix baseMatrix, scope Angle delegate(Angle) transform) {
-        auto zero = Angle(Rational(0));
+    static Angle principalAngle(Angle angle) {
+        if (!angle.exact) return Angle(principalPhase(angle.radians));
+        auto reduced = angle.reduced(2);
+        return reduced.turnsOfPi == Rational(-1) ? Angle(Rational(1)) : reduced;
+    }
+
+    Angle[] diagonalPhases(Statement stmt, Angle[] angles, Matrix base) {
         if ((eulerGate(stmt.name) || stmt.name == "cu") && stmt.name != "u2" && angles[0].exact &&
             angles[0].turnsOfPi.isInteger() &&
             angles[0].turnsOfPi.numerator % 2 == 0) {
-            auto base = stmt.name == "U" ? zero : angles[0].half();
-            if (stmt.name == "cu") base = base.add(angles[3]);
-            auto a = transform(base), b = transform(base.add(angles[1]).add(angles[2]));
-            return [zero, zero, b.add(a.negated()), a];
+            auto phase = stmt.name == "U" ? Angle(Rational(0)) : angles[0].half();
+            if (stmt.name == "cu") phase = phase.add(angles[3]);
+            return [phase, phase.add(angles[1]).add(angles[2])];
         }
-        auto base = baseMatrix;
-        if (base.size) {
-            if (base.at(0, 1) == Complex64(0, 0) && base.at(1, 0) == Complex64(0, 0)) {
-                auto a = transform(angleFromRadians(arg(base.at(0, 0))));
-                auto b = transform(angleFromRadians(arg(base.at(1, 1))));
-                return [zero, zero, b.add(a.negated()), a];
-            }
-        } else {
+        if (base.size && base.at(0, 1) == Complex64(0, 0) && base.at(1, 0) == Complex64(0, 0))
+            return [angleFromRadians(arg(base.at(0, 0))), angleFromRadians(arg(base.at(1, 1)))];
+        return [];
+    }
+
+    Angle[] poweredEuler(Statement stmt, Angle[] angles, Matrix base, scope Angle delegate(Angle) transform) {
+        auto diagonal = diagonalPhases(stmt, angles, base);
+        if (diagonal.length) {
+            auto zero = Angle(Rational(0));
+            auto a = transform(diagonal[0]).reduced(2), b = transform(diagonal[1]).reduced(2);
+            return [zero, zero, b.add(a.negated()).reduced(2), a];
+        }
+        if (!base.size) {
             double[] original;
             foreach (angle; angles) original ~= angle.numeric();
             base = stmt.name == "cu" ? withPhase(unitary("u3", original[0 .. 3]), original[3]) :

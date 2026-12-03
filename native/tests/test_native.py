@@ -1970,6 +1970,24 @@ negctrl @ pow(exponent) @ U(0.93,0.4,-0.7) q[0],q[1];
             for basis in raw.keys() | actual.keys():
                 self.assertAlmostEqual(raw.get(basis, 0), actual.get(basis, 0), delta=2e-5)
 
+    def test_continuous_powers_of_diagonal_gates_keep_exact_pi_ratios(self):
+        if 'Approximate synthesis: available' not in cli('', '--help').stdout:
+            self.skipTest('GridSynth submodule build is disabled')
+        source = HEADER + """input float[64] exponent; qubit[2] q; h q;
+pow(exponent) @ U(0,pi/3,pi/5) q[1];
+pow(exponent) @ cu(0,pi/3,pi/5,pi/4) q[0],q[1];
+"""
+        lowered = cli(source, '--clifford-t', '--eps=1e-5', '--max-loop-variants=1', '--dump').stdout
+        self.assertNotIn('pow(', lowered)
+        self.assertIn('if (__qasmviz_rotation_', lowered)
+        for exponent in ('0.37', '-0.37', '1e250', '-1e250'):
+            run = ('--input=exponent=' + exponent, '--run', '--json')
+            raw = json.loads(cli(source, *run).stdout)['statevector']
+            actual = json.loads(cli(lowered, *run).stdout)['statevector']
+            for a, b in zip(raw, actual, strict=True):
+                self.assertEqual(a['basis'], b['basis'])
+                self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), delta=2e-5)
+
     def test_fractional_euler_powers_specialize_a_classical_exponent(self):
         source = HEADER + """qubit[2] q; x q[0]; bit m = measure q[0];
 float[64] k = 0.25; if (m) { k = 0.5; }
