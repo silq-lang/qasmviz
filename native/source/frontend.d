@@ -398,7 +398,8 @@ private class Frontend {
             if ((*selected).length == 1) return (*selected)[0];
             throw new AnalysisUnavailable();
         }
-        auto binding = operands[operand.span.begin];
+        auto binding = operands.get(operand.span.begin, null);
+        if (binding is null) throw new AnalysisUnavailable();
         if (operand.index !is null) return boundWire(binding, offsetOf(operand, binding, statics));
         if (binding.size != 1) throw new AnalysisUnavailable();
         return boundWire(binding, 0);

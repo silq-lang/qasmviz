@@ -485,15 +485,7 @@ private class Expander {
                     break;
                 case Op.for_:
                     auto iterator = fresh();
-                    string domain;
-                    if (stmt.collection !is null) domain = value(stmt.collection, names);
-                    else if (stmt.loopValues.length)
-                        domain = "{" ~ expressionList(stmt.loopValues, names, true).join(", ") ~ "}";
-                    else {
-                        auto step = stmt.step is null ? "" : expr(stmt.step, names) ~ ":";
-                        domain = "[" ~ expr(stmt.first, names) ~ ":" ~ step ~ expr(stmt.last, names) ~ "]";
-                    }
-                    line(format!"for %s %s in %s {"(typeText(stmt.type, stmt.size, names), iterator, domain));
+                    line(format!"for %s %s in %s {"(typeText(stmt.type, stmt.size, names), iterator, loopDomain(stmt, names)));
                     auto child = names.dup;
                     child[stmt.name] = Name(iterator, stmt.type, false, false, true);
                     block(stmt.body, child, frame);
@@ -524,16 +516,41 @@ private class Expander {
             if (formal.name in names) throw new Diagnostic(stmt.span, "duplicate formal parameter");
             names[formal.name] = true;
         }
-        if (stmt.op == Op.gateDef) {
-            foreach (item; stmt.body) {
-                if (![Op.gate, Op.barrier, Op.delay, Op.nop, Op.pragma_].canFind(item.op))
-                    throw new Diagnostic(item.span, "a gate definition needs a unitary body");
-                foreach (wire; item.wires)
-                    if (wire.name.isPhysical) throw new Diagnostic(wire.span, "a gate definition cannot use a physical qubit");
-            }
-        } else if (stmt.returnsValue && !alwaysReturns(stmt.body)) {
+        if (stmt.op == Op.gateDef) validateGateBody(stmt.body);
+        else if (stmt.returnsValue && !alwaysReturns(stmt.body)) {
             throw new Diagnostic(stmt.span, "a value-returning subroutine needs a return on every path");
         }
+    }
+
+    static void validateGateBody(Statement[] body) {
+        foreach (item; body) {
+            if (![Op.gate, Op.barrier, Op.delay, Op.nop, Op.pragma_, Op.for_, Op.block].canFind(item.op))
+                throw new Diagnostic(item.span, "a gate definition needs a unitary body");
+            foreach (wire; item.wires)
+                if (wire.name.isPhysical) throw new Diagnostic(wire.span, "a gate definition cannot use a physical qubit");
+            validateGateBody(item.body);
+        }
+    }
+
+    string loopDomain(Statement stmt, Name[string] names, bool inverse = false) {
+        if (stmt.collection !is null) {
+            if (inverse) throw new Diagnostic(stmt.span, "an inverse gate loop needs a range or a set");
+            return value(stmt.collection, names);
+        }
+        if (stmt.loopValues.length) {
+            auto items = expressionList(stmt.loopValues, names, true);
+            if (inverse) items.reverse();
+            return "{" ~ items.join(", ") ~ "}";
+        }
+        auto first = expr(stmt.first, names), last = expr(stmt.last, names);
+        auto step = expr(stmt.step, names);
+        if (!inverse) return "[" ~ first ~ ":" ~ (step.length ? step ~ ":" : "") ~ last ~ "]";
+        if (!step.length) return "[" ~ last ~ ":-1:" ~ first ~ "]";
+        // Move the final bound onto the original stride, including for empty ranges.
+        auto stride = "int(" ~ step ~ ")";
+        auto delta = "(int(" ~ last ~ ")-int(" ~ first ~ "))";
+        auto remainder = "((" ~ delta ~ "%" ~ stride ~ "+" ~ stride ~ ")%" ~ stride ~ ")";
+        return "[int(" ~ last ~ ")-" ~ remainder ~ ":-" ~ stride ~ ":" ~ first ~ "]";
     }
 
     static bool containsReturn(Statement[] statements) {
@@ -1363,20 +1380,6 @@ private class Expander {
         }
         enter(stmt.span, stmt.name);
         scope(exit) callStack.length -= 1;
-        void emit(Statement item) {
-            spend(item.span);
-            annotate(item);
-            if (item.op == Op.gate) {
-                if (item.annotations.length) line("{");
-                emitGate(item, child, controls, inverse);
-                if (item.annotations.length) line("}");
-            } else if (item.op == Op.pragma_) line(program.source[item.span.begin .. item.span.end]);
-            else {
-                auto prefix = item.op == Op.barrier ? "barrier" :
-                              item.op == Op.nop ? "nop" : "delay[" ~ expr(item.size, child) ~ "]";
-                line(prefix ~ " " ~ wires(item.wires, child).join(", ") ~ ";");
-            }
-        }
         foreach (i; 0 .. copies) {
             if (copies > 1) countExpansion(stmt.span, 1);
             foreach (j, formal; gate.formals[stmt.arguments.length .. $]) {
@@ -1388,8 +1391,37 @@ private class Expander {
             }
             foreach (_; 0 .. repetitions) {
                 if (stmt.modifiers.length) countExpansion(stmt.span, 1);
-                if (inverse) foreach_reverse (item; gate.body) emit(item);
-                else foreach (item; gate.body) emit(item);
+                emitGateBody(gate.body, child, controls, inverse);
+            }
+        }
+    }
+
+    void emitGateBody(Statement[] statements, Name[string] names, Control[] controls, bool inverse) {
+        foreach (i; 0 .. statements.length) {
+            auto item = statements[inverse ? statements.length - 1 - i : i];
+            spend(item.span);
+            annotate(item);
+            if (item.op == Op.gate) {
+                if (item.annotations.length) line("{");
+                emitGate(item, names, controls, inverse);
+                if (item.annotations.length) line("}");
+            } else if (item.op == Op.for_) {
+                auto iterator = fresh();
+                line(format!"for %s %s in %s {"(typeText(item.type, item.size, names), iterator,
+                                                loopDomain(item, names, inverse)));
+                auto child = names.dup;
+                child[item.name] = Name(iterator, item.type, false, false, true);
+                emitGateBody(item.body, child, controls, inverse);
+                line("}");
+            } else if (item.op == Op.block) {
+                line("{");
+                emitGateBody(item.body, names, controls, inverse);
+                line("}");
+            } else if (item.op == Op.pragma_) line(program.source[item.span.begin .. item.span.end]);
+            else {
+                auto prefix = item.op == Op.barrier ? "barrier" :
+                              item.op == Op.nop ? "nop" : "delay[" ~ expr(item.size, names) ~ "]";
+                line(prefix ~ " " ~ wires(item.wires, names).join(", ") ~ ";");
             }
         }
     }

@@ -1130,6 +1130,28 @@ x control,; cx control, data[1],; result = copy(data, seed,);
         invalid = cli('OPENQASM 2.0; qreg q;', '--dump', check=False)
         self.assertIn('register declaration requires a width', invalid.stderr)
 
+    def test_inverting_gate_definitions_reverses_nested_loop_order(self):
+        source = HEADER + """gate layered(passes) w {
+    for int i in [1:2:int(passes)] {
+        for int j in {0, 1, 2} { h w; p((i+j)*pi/4) w; }
+    }
+    for int i in [5:-2:0] { p(i*pi/4) w; h w; }
+    for int i in [1:-2:6] { x w; }
+    for int i in [6:2:1] { y w; }
+}
+qubit[2] q;
+x q[0]; h q[1];
+ctrl @ layered(6) q[0], q[1]; inv @ ctrl @ layered(6) q[0], q[1];
+h q[1];
+"""
+        report = json.loads(cli(source, '--run', '--dump', '--json').stdout)
+        self.assertEqual([entry['basis'] for entry in report['run']['statevector']], ['10'])
+        self.assertAlmostEqual(report['run']['statevector'][0]['re'], 1)
+        self.assertNotIn('gate layered', report['qasm3'])
+        plain = source.replace('ctrl @ ', '').replace('layered(6) q[0], q[1]', 'layered(6) q[1]')
+        targeted = json.loads(cli(plain, '--clifford-t', '--run', '--json').stdout)
+        self.assertEqual([entry['basis'] for entry in targeted['statevector']], ['10'])
+
     def test_subroutines_borrow_register_views_and_return_measurement_registers(self):
         source = HEADER + """const int pairSize = 2;
 def readPair(qubit[pairSize] wires) -> bit[2] {
