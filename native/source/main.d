@@ -285,9 +285,13 @@ private string rotationCount(JSONValue rotations) {
 }
 
 private string mixed(JSONValue mean) {
-    auto numerator = mean["numerator"].integer;
-    auto denominator = mean["denominator"].integer;
+    import std.bigint : BigInt;
+    BigInt integer(JSONValue value) {
+        return value.type == JSONType.string ? BigInt(value.str) : BigInt(value.integer);
+    }
+    auto numerator = integer(mean["numerator"]);
+    auto denominator = integer(mean["denominator"]);
     auto whole = numerator / denominator;
     auto remainder = numerator % denominator;
-    return remainder ? format!"%s + %s/%s"(whole, remainder, denominator) : format!"%s"(whole);
+    return remainder != 0 ? format!"%s + %s/%s"(whole, remainder, denominator) : format!"%s"(whole);
 }

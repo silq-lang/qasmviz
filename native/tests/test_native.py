@@ -1477,6 +1477,20 @@ if (m[3]) { t q[7]; t q[7]; }
         result = json.loads(cli(correlated, '--json').stdout)
         self.assertNotIn('t-depth', result.get('expected-depths', {}))
 
+    def test_many_independent_feedback_paths_keep_the_full_exact_fraction(self):
+        source = HEADER + 'qubit[160] q; bit[80] m; h q[0:79]; m = measure q[0:79];\n'
+        for i in range(80):
+            operations = f't q[{80+i}];' * (1 if i < 40 else 2)
+            source += f'if (m[{i}]) {{ {operations} }}\n'
+        denominator = 1 << 80
+        deficit = (1 << 40) + 1
+        result = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 60, 'denominator': 1})
+        self.assertEqual(result['expected-depths']['t-depth'],
+                         {'numerator': str(2*denominator-deficit), 'denominator': str(denominator)})
+        text = cli(source, '--cost').stdout
+        self.assertIn(f'E[depth]: 3 + {denominator-deficit}/{denominator}', text)
+
     def test_draw_and_fold_show_the_selected_circuit(self):
         source = HEADER + 'qubit[2] q; bit m; x q[0]; m=measure q[0]; if(m){cx q[0],q[1]; x q[1];}'
         output = cli(source).stdout

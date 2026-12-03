@@ -6,6 +6,7 @@ import feedback : FeedbackResult;
 import probability : ProofBudget;
 import schedule : Layer, LayerKind, ScheduleNode;
 import std.algorithm : max, min, sort;
+import std.bigint : BigInt;
 
 private struct Depth {
     long low, high, offset;
@@ -133,7 +134,6 @@ private final class DepthExpressions {
         if (probability is null) return null;
         auto base = *probe.mean - Rational(probe.offset) - *probability * Rational(last.weight);
 
-        enum maxSamples = 16;
         Outcomes[size_t] groups;
         long floor = long.min;
         foreach (i, path; candidates) {
@@ -148,7 +148,6 @@ private final class DepthExpressions {
                 previous.absent = max(previous.absent, path.offset);
                 previous.present = max(previous.present, path.offset + delta.weight);
             } else {
-                if (groups.length == maxSamples) return null;
                 auto p = probabilities.get(delta.sample, null);
                 if (p is null) return null;
                 groups[delta.sample] = Outcomes(path.offset, path.offset + delta.weight, p);
@@ -156,35 +155,50 @@ private final class DepthExpressions {
         }
 
         foreach (outcome; groups) floor = max(floor, min(outcome.absent, outcome.present));
-        long[] levels;
+        struct FinishLevel {
+            Rational probability;
+            size_t fair;
+        }
+        enum maxLevels = 16;
+        FinishLevel[long] levels;
         size_t first = size_t.max;
         foreach (sample, outcome; groups) {
-            if (max(outcome.absent, outcome.present) <= floor) continue;
+            auto finish = max(outcome.absent, outcome.present);
+            if (finish <= floor) continue;
             first = min(first, sample);
-            if (outcome.absent > floor) levels ~= outcome.absent;
-            if (outcome.present > floor) levels ~= outcome.present;
+            if (finish !in levels) {
+                if (levels.length == maxLevels) return null;
+                levels[finish] = FinishLevel(Rational(1));
+            }
         }
         foreach (sample, outcome; groups)
             if (sample != first && max(outcome.absent, outcome.present) > floor && sample !in independent)
                 return null;
 
-        // Integrate the survival probability across the distinct finish
-        // times. Certified independent groups contribute a product of CDFs.
-        auto mean = base + Rational(floor);
-        foreach (level; levels.sort()) {
-            if (level == floor) continue;
-            auto cumulative = Rational(1);
-            foreach (outcome; groups) {
-                auto absent = outcome.absent <= floor, present = outcome.present <= floor;
-                if (absent && present) continue;
-                if (!absent && !present) {
-                    cumulative = Rational(0);
-                    break;
-                }
-                cumulative = cumulative * (present ? *outcome.probability : Rational(1) - *outcome.probability);
-            }
-            mean = mean + (Rational(1) - cumulative) * Rational(level - floor);
-            floor = level;
+        auto half = Rational(1) / Rational(2);
+        foreach (outcome; groups) {
+            auto level = max(outcome.absent, outcome.present) in levels;
+            if (level is null) continue;
+            auto p = outcome.present < outcome.absent ? *outcome.probability : Rational(1) - *outcome.probability;
+            if (p == half) ++level.fair;
+            else level.probability = level.probability * p;
+        }
+        // Above the floor a group's CDF changes once, at its higher finish
+        // time. Accumulate the product from the latest finish down.
+        auto times = levels.keys;
+        if (!times.length) return (base + Rational(floor)).boxed();
+        times.sort();
+        auto mean = base + Rational(times[$-1]);
+        auto probabilityProduct = Rational(1);
+        size_t fair;
+        foreach_reverse (i, time; times) {
+            auto level = levels[time];
+            probabilityProduct = probabilityProduct * level.probability;
+            fair += level.fair;
+            if (fair >= 4096) return null;
+            auto cumulative = probabilityProduct / Rational(BigInt(1) << fair, BigInt(1));
+            auto previous = i ? times[i-1] : floor;
+            mean = mean - cumulative * Rational(time - previous);
         }
         return mean.boxed();
     }

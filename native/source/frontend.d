@@ -3193,10 +3193,12 @@ private class Frontend {
     }
 
     static JSONValue fraction(Quadratic value) {
-        if (!value.root.isZero() || value.rational.numerator > long.max ||
-            value.rational.denominator > long.max) return JSONValue(null);
-        return JSONValue(["numerator": JSONValue(value.rational.numerator.toLong()),
-                          "denominator": JSONValue(value.rational.denominator.toLong())]);
+        if (!value.root.isZero()) return JSONValue(null);
+        JSONValue integer(BigInt number) {
+            return number < long.min || number > long.max ? JSONValue(format!"%s"(number)) : JSONValue(number.toLong());
+        }
+        return JSONValue(["numerator": integer(value.rational.numerator),
+                          "denominator": integer(value.rational.denominator)]);
     }
 
     void countBasedDepthBounds() {
