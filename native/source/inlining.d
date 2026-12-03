@@ -264,6 +264,11 @@ private class Expander {
         if (index is null) return actual.text;
         if (actual.boundElement)
             throw new Diagnostic(span, "cannot index a scalar qubit parameter");
+        if (actual.arrayShape.length && index.kind == ExprKind.subscripts &&
+            index.arguments.length == actual.arrayShape.length + 1) {
+            auto parts = expressionList(index.arguments, names, runtime, snapshot);
+            return actual.text ~ "[" ~ parts[0 .. $-1].join(", ") ~ "][" ~ parts[$-1] ~ "]";
+        }
         return actual.text ~ "[" ~ expr(index, names, runtime, snapshot) ~ "]";
     }
 
@@ -754,8 +759,8 @@ private class Expander {
                 }
             }
         }
-        if (i != subscripts.length) selected ~= expr(subscripts[i], names, runtime, snapshot);
-        return view.text ~ "[" ~ selected.join(", ") ~ "]";
+        auto elementBits = i == subscripts.length ? "" : "[" ~ expr(subscripts[i], names, runtime, snapshot) ~ "]";
+        return view.text ~ "[" ~ selected.join(", ") ~ "]" ~ elementBits;
     }
 
     size_t selectedExtent(Reference operand, Name[string] names) {

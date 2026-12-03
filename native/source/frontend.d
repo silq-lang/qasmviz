@@ -1254,6 +1254,8 @@ private class Frontend {
             if (subscripts.length == rank || number is null) return number;
             if (!bitAddressable(array.type) || !array.valueWidth)
                 throw new Diagnostic(expression.span, "bit indexing requires a sized integer or angle array element");
+            if (slice(subscripts[$-1]) && array.valueWidth <= 4096)
+                return selectedBits(number, selectionOffsets(subscripts[$-1], array.valueWidth, shot));
             auto bit = arrayIndex(subscripts[$-1], array.valueWidth, shot);
             auto encoded = number.angleWidth ? angleBits(number) : number.value.numerator;
             return new Number(Rational(((encoded >> bit) & 1) == 1));
@@ -1386,15 +1388,18 @@ private class Frontend {
             auto offsets = selectionOffsets(expression.right, width, shot);
             if (binding.type == Type.bit) return readBits(binding, offsets, true, shot);
             auto storedValue = known(expression.left, shot);
-            if (storedValue is null) return null;
-            auto raw = storedValue.angleWidth ? angleBits(storedValue) : storedValue.value.numerator;
-            BigInt value = BigInt(0);
-            foreach (i, index; offsets)
-                value |= ((raw >> index) & 1) << i;
-            return new Number(Rational(value, BigInt(1)), false, false, true, offsets.length, double.nan, true);
+            return selectedBits(storedValue, offsets);
         } catch (AnalysisUnavailable) {
             return null;
         }
+    }
+
+    static Number* selectedBits(Number* value, size_t[] offsets) {
+        if (value is null || offsets.length > 4096) return null;
+        auto raw = value.angleWidth ? angleBits(value) : value.value.numerator;
+        BigInt result = BigInt(0);
+        foreach (i, index; offsets) result |= ((raw >> index) & 1) << i;
+        return new Number(Rational(result, BigInt(1)), false, false, true, offsets.length, double.nan, true);
     }
 
     size_t operandSize(Reference operand, Type type) {
@@ -2368,7 +2373,11 @@ private class Frontend {
             throw new Diagnostic(target.span, "assignment requires an array element or a sized element bit");
         try {
             elementAddress(subscripts, array, null);
-            if (subscripts.length > rank) arrayIndex(subscripts[$-1], array.valueWidth, null);
+            if (subscripts.length > rank) {
+                auto bit = subscripts[$-1];
+                if (slice(bit)) selectionOffsets(bit, array.valueWidth, null);
+                else arrayIndex(bit, array.valueWidth, null);
+            }
         } catch (AnalysisUnavailable) {}
     }
 
@@ -3653,32 +3662,46 @@ private class Frontend {
     void storeBitSlice(Statement stmt, Binding target, Number* value, Shot shot) {
         auto width = target.type == Type.bit ? (target.array ? target.size : 0) :
                      bitAddressable(target.type) ? target.valueWidth : 0;
-        if (!width || width > 4096 || stmt.name != "=" || value is null || value.inPi || value.timing ||
-            !value.value.isInteger() || value.value.numerator < 0) throw new AnalysisUnavailable();
+        if (!width || width > 4096) throw new AnalysisUnavailable();
         auto offsets = selectionOffsets(stmt.target.index, width, shot);
-        if (value.bits && value.integerWidth != offsets.length ||
-            value.value.numerator >= (BigInt(1) << offsets.length)) throw new AnalysisUnavailable();
         auto old = shot.values.get(target, null);
         if (target.type != Type.bit && old is null) throw new AnalysisUnavailable();
+        if (stmt.name != "=") {
+            auto previous = target.type == Type.bit ? readBits(target, offsets, true, shot) : selectedBits(old, offsets);
+            value = previous is null || value is null ? null : binary(stmt.span, stmt.name[0 .. $-1], previous, value);
+        }
         auto raw = old is null ? BigInt(0) : old.angleWidth ? angleBits(old) : old.value.numerator;
         auto mask = BigInt(0);
-        size_t[] keys;
-        foreach (i, offset; offsets) {
-            auto bit = BigInt(1) << offset;
-            mask |= bit;
-            if (((value.value.numerator >> i) & 1) == 0) raw &= ~bit;
-            else raw |= bit;
-            if (shot.exact !is null && target.type == Type.bit) keys ~= target.readySlot + offset;
-        }
+        raw = writeSelectedBits(raw, value, offsets, &mask);
         if (target.type == Type.bit)
             shot.knownBits[target] = shot.knownBits.get(target, BigInt(0)) | mask;
-        if (target.type == Type.int_) raw = signedPattern(raw, target.valueWidth);
-        shot.values[target] = target.type == Type.angle ? fromAngleBits(raw, target.valueWidth) :
-            stored(target, new Number(Rational(raw, BigInt(1))));
+        shot.values[target] = typedBitPattern(target, raw);
         if (shot.exact !is null) {
-            if (target.type != Type.bit) keys = [target.readySlot];
+            size_t[] keys;
+            if (target.type == Type.bit) foreach (offset; offsets) keys ~= target.readySlot + offset;
+            else keys = [target.readySlot];
             shot.clock.copyBits(guardBits(stmt.value, shot) ~ guardBits(stmt.target.index, shot), keys);
         }
+    }
+
+    static BigInt writeSelectedBits(BigInt raw, Number* value, size_t[] offsets, BigInt* mask = null) {
+        if (offsets.length > 4096 || value is null || value.inPi || value.timing || value.complexValue ||
+            !value.value.isInteger() || value.value.numerator < 0 ||
+            value.value.numerator >= (BigInt(1) << offsets.length) || value.bits && value.integerWidth != offsets.length)
+            throw new AnalysisUnavailable();
+        foreach (i, offset; offsets) {
+            auto bit = BigInt(1) << offset;
+            if (mask !is null) *mask |= bit;
+            if (((value.value.numerator >> i) & 1) == 0) raw &= ~bit;
+            else raw |= bit;
+        }
+        return raw;
+    }
+
+    static Number* typedBitPattern(Binding target, BigInt raw) {
+        if (target.type == Type.angle) return fromAngleBits(raw, target.valueWidth);
+        if (target.type == Type.int_) raw = signedPattern(raw, target.valueWidth);
+        return stored(target, new Number(Rational(raw, BigInt(1))));
     }
 
     void storeArray(Statement stmt, Binding array, Shot shot) {
@@ -3709,9 +3732,19 @@ private class Frontend {
         auto old = current is null ? null : current.elements[offset];
         Number* next;
         if (subscripts.length > array.dimensions.length) {
-            auto at = arrayIndex(subscripts[$-1], array.valueWidth, shot);
-            if (stmt.name != "=") throw new AnalysisUnavailable();
-            next = elementWithBit(array, old, at, known(stmt.value, shot));
+            auto index = subscripts[$-1];
+            if (slice(index)) {
+                if (old is null || array.valueWidth > 4096) throw new AnalysisUnavailable();
+                auto offsets = selectionOffsets(index, array.valueWidth, shot);
+                auto bits = known(stmt.value, shot);
+                if (bits !is null && stmt.name != "=")
+                    bits = binary(stmt.span, stmt.name[0 .. $-1], selectedBits(old, offsets), bits);
+                auto raw = old.angleWidth ? angleBits(old) : old.value.numerator;
+                next = typedBitPattern(array, writeSelectedBits(raw, bits, offsets));
+            } else {
+                if (stmt.name != "=") throw new AnalysisUnavailable();
+                next = elementWithBit(array, old, arrayIndex(index, array.valueWidth, shot), known(stmt.value, shot));
+            }
         } else {
             next = arrayElement(stmt.value, array, shot);
             if (stmt.name != "=") {
@@ -3747,9 +3780,7 @@ private class Frontend {
         auto original = old.angleWidth ? angleBits(old) : old.value.numerator;
         auto mask = BigInt(1) << index;
         auto raw = bit.value.isZero() ? original & ~mask : original | mask;
-        if (old.angleWidth) return fromAngleBits(raw, old.angleWidth);
-        if (binding.type == Type.int_) raw = signedPattern(raw, binding.valueWidth);
-        return stored(binding, new Number(Rational(raw, BigInt(1))));
+        return typedBitPattern(binding, raw);
     }
 
     size_t offsetOf(Reference operand, Binding binding, Shot shot) {
