@@ -2385,7 +2385,14 @@ private class Frontend {
         stmt.constant = true;
         auto width = stmt.size is null ? "" : program.source[stmt.size.span.begin .. stmt.size.span.end];
         auto value = source.source[stmt.value.span.begin .. stmt.value.span.end];
-        edits ~= Edit(stmt.span, "const " ~ sizedTypeName(stmt.type, width) ~ " " ~ stmt.name ~ " = " ~ value ~ ";");
+        auto type = sizedTypeName(stmt.type, width);
+        if (stmt.dimensions.length) {
+            string[] dimensions;
+            foreach (dimension; stmt.dimensions)
+                dimensions ~= program.source[dimension.span.begin .. dimension.span.end];
+            type = "array[" ~ type ~ ", " ~ dimensions.join(", ") ~ "]";
+        }
+        edits ~= Edit(stmt.span, "const " ~ type ~ " " ~ stmt.name ~ " = " ~ value ~ ";");
     }
 
     void validateArrayAddress(Reference target, Binding array) {
@@ -2405,7 +2412,7 @@ private class Frontend {
     }
 
     void declareArray(Statement stmt, Binding binding) {
-        if (scopes.length != 1 || stmt.direction != Direction.local)
+        if (scopes.length != 1)
             throw new Diagnostic(stmt.span, "array storage requires a global declaration");
         if (stmt.dimensions.length > 7 || stmt.type == Type.bit || stmt.type == Type.qubit || stmt.type == Type.stretch)
             throw new Diagnostic(stmt.span, "invalid array element type or rank");
@@ -2434,6 +2441,7 @@ private class Frontend {
         } else if (stmt.constant) throw new Diagnostic(stmt.span, "const array requires an initializer");
         scopes[$-1][stmt.name] = binding;
         destinations[stmt] = binding;
+        if (stmt.direction == Direction.output) outputRegisters ~= binding;
     }
 
     static void walkArray(Expr expression, size_t[] shape, scope void delegate(Expr) element) {
@@ -3954,13 +3962,31 @@ private class Frontend {
     }
 
     static JSONValue outputValue(Binding binding, Shot shot) {
+        if (binding.dimensions.length) {
+            auto data = shot.arrays.get(binding, null);
+            size_t index;
+            JSONValue nested(size_t dimension) {
+                if (dimension == binding.dimensions.length) {
+                    auto value = data is null ? null : data.elements[index++];
+                    return scalarOutput(binding, value);
+                }
+                auto result = new JSONValue[binding.dimensions[dimension]];
+                foreach (ref item; result) item = nested(dimension + 1);
+                return JSONValue(result);
+            }
+            return nested(0);
+        }
         auto value = shot.values.get(binding, null);
+        if (value !is null && binding.type == Type.bit && binding.array) return JSONValue(bitText(binding, shot));
+        return scalarOutput(binding, value);
+    }
+
+    static JSONValue scalarOutput(Binding binding, Number* value) {
         if (value is null) return JSONValue(null);
         if (value.timing)
             return JSONValue(["unit": JSONValue(value.timing == TimingUnit.ns ? "ns" : "dt"),
                               "value": fraction(Quadratic(1) * value.value)]);
         if (binding.type == Type.bool_) return JSONValue(!value.zero);
-        if (binding.type == Type.bit && binding.array) return JSONValue(bitText(binding, shot));
         if (binding.type == Type.float_ || binding.type == Type.angle) return JSONValue(asDouble(value));
         if (binding.type == Type.complex_) return JSONValue(["re": JSONValue(value.floating), "im": JSONValue(value.imaginary)]);
         auto raw = value.value.numerator;

@@ -41,6 +41,21 @@ readout = measure q; score = 10 + int[2](readout); marked = flip;
         self.assertEqual(bound['t-count'], {'lower': 0, 'upper': 0})
         self.assertIn('undeclared input', cli(source, '--input=other=1', check=False).stderr)
 
+    def test_array_inputs_specialize_gates_and_outputs_preserve_shape(self):
+        source = HEADER + """input array[int[8], 2, 2] data;
+output array[int[8], 2, 2] result;
+qubit q; x q; p(data[0,1]*pi/4) q;
+result[0] = data[1]; result[1,0] = data[0,0] + 5;
+"""
+        self.assertIn('--input data=VALUE', cli(source, '--run', check=False).stderr)
+        reply = json.loads(cli(source, '--clifford-t', '--input=data={{1,2},{3,4}}', '--run', '--dump', '--json').stdout)
+        self.assertEqual(reply['run']['outputs']['result'], [[3, 4], [6, None]])
+        self.assertAlmostEqual(reply['run']['statevector'][0]['im'], 1)
+        self.assertIn('const array[int[8], 2, 2] data', reply['qasm3'])
+        self.assertEqual(json.loads(cli(reply['qasm3'], '--run', '--json').stdout)['outputs'], reply['run']['outputs'])
+        failed = cli(source, '--input=data={{1,2}}', '--dump', check=False)
+        self.assertIn('initializer does not match its shape', failed.stderr)
+
     def test_width_budget_enables_exact_multi_control_with_clean_ancillas(self):
         source = HEADER + """qubit[5] q; bit b;
 x q[0]; x q[1]; x q[2]; b = measure q[0];

@@ -353,7 +353,7 @@ private class Expander {
                     if (stmt.dimensions.length) {
                         declared.arrayShape = arrayShape(stmt.dimensions, names);
                         declared.elementWidth = elementWidth(stmt.size, names);
-                        declared.readonlyArray = stmt.constant;
+                        declared.readonlyArray = stmt.constant || stmt.direction == Direction.input;
                     }
                     names[stmt.name] = declared;
                     break;
