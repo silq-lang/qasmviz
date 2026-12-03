@@ -1828,24 +1828,6 @@ private class Frontend {
             }
         }
 
-        Number* calibratedDuration(Statement stmt) {
-            auto layout = options.hardware.layout;
-            if (layout is null || stmt.modifier.length || stmt.modifiers.length ||
-                stmt.op == Op.measure && (anyMeasureCalibration !is null || physicalMeasureCalibrations.length))
-                return null;
-            auto name = stmt.op == Op.measure ? "measure" : stmt.op == Op.reset ? "reset" : canonicalName(stmt.name);
-            if (name in calibrated) return null;
-            size_t[] operands;
-            foreach (operand; stmt.wires) {
-                bool[size_t] selected;
-                addWires(operand, selected);
-                if (selected.length != 1) return null;
-                foreach (wire, _; selected) operands ~= wire & ~physicalTag;
-            }
-            auto nanos = layout.durationNs(name, operands);
-            return nanos < 0 ? null : duration(Rational(nanos), TimingUnit.ns);
-        }
-
         void footprint(Statement stmt, ref bool[size_t] set, ref bool global) {
             budget.spend(1);
             if ([Op.alias_, Op.declare, Op.expression_, Op.for_, Op.while_, Op.if_, Op.switch_, Op.cal].canFind(stmt.op))
@@ -1855,6 +1837,91 @@ private class Frontend {
             foreach (child; stmt.body) footprint(child, set, global);
             foreach (child; stmt.alternative) footprint(child, set, global);
             foreach (arm; stmt.cases) foreach (child; arm.body) footprint(child, set, global);
+        }
+
+        void place(Rational amount, TimingUnit localUnit, bool[size_t] wires, bool global = false) {
+            budget.spend(wires.length);
+            if (!amount.isZero()) {
+                if (unit && localUnit != unit) {
+                    auto sample = sampleDurationNs();
+                    if (sample is null) throw new AnalysisUnavailable();
+                    if (unit == TimingUnit.dt) {
+                        budget.spend(clocks.length);
+                        floor = floor * *sample;
+                        peak = peak * *sample;
+                        foreach (ref time; clocks) time = time * *sample;
+                    } else amount = amount * *sample;
+                    localUnit = TimingUnit.ns;
+                }
+                unit = localUnit;
+            }
+            if (global) {
+                global_ = true;
+                floor = peak + amount;
+                peak = floor;
+            } else {
+                auto start = floor;
+                foreach (wire, _; wires) start = max(start, clocks.get(wire, floor));
+                auto finish = start + amount;
+                foreach (wire, _; wires) clocks[wire] = finish;
+                peak = max(peak, finish);
+            }
+        }
+
+        void calibratedSchedule(Statement stmt) {
+            auto layout = options.hardware.layout;
+            if (layout is null || stmt.modifiers.length ||
+                stmt.op == Op.measure && (anyMeasureCalibration !is null || physicalMeasureCalibrations.length))
+                throw new AnalysisUnavailable();
+            auto name = stmt.op == Op.measure ? "measure" : stmt.op == Op.reset ? "reset" : canonicalName(stmt.name);
+            if (name in calibrated) throw new AnalysisUnavailable();
+            const tag = stmt.wires.length && stmt.wires[0].name.isPhysical ? physicalTag : 0;
+            size_t[] operands;
+            bool[size_t] touched;
+            foreach (operand; stmt.wires) {
+                bool[size_t] selected;
+                addWires(operand, selected);
+                if (stmt.op == Op.gate && selected.length != 1) throw new AnalysisUnavailable();
+                foreach (wire, _; selected) {
+                    auto id = wire & ~physicalTag;
+                    if ((wire & physicalTag) != tag || id >= layout.width) throw new AnalysisUnavailable();
+                    operands ~= id;
+                    touched[wire] = true;
+                }
+            }
+            auto direct = stmt.modifier.length ? -1 : layout.durationNs(name, operands);
+            if (direct >= 0) {
+                place(Rational(direct), TimingUnit.ns, touched);
+                return;
+            }
+            if (stmt.op != Op.gate) {
+                foreach (wire; operands) {
+                    auto nanos = layout.durationNs(name, [wire]);
+                    if (nanos < 0) throw new AnalysisUnavailable();
+                    place(Rational(nanos), TimingUnit.ns, [tag | wire: true]);
+                }
+                return;
+            }
+            Signature spec;
+            if (!signature(name, spec) || operands.length != spec.wires + (stmt.modifier.length ? 1 : 0) ||
+                stmt.arguments.length != spec.arguments) throw new AnalysisUnavailable();
+            foreach (argument; stmt.arguments) checkExpr(argument);
+            Wire[] wires;
+            foreach (wire; operands) wires ~= layout.wire(wire);
+            auto gates = options.hardware.lower(name, stmt.modifier, gateArguments(stmt).angles, wires, stmt.span);
+            budget.spend(gates.length);
+            foreach (gate; gates) {
+                if (gate.name == "gphase") continue;
+                size_t[] ids;
+                bool[size_t] active;
+                foreach (wire; gate.wires) {
+                    ids ~= wire.id;
+                    active[tag | wire.id] = true;
+                }
+                auto nanos = layout.durationNs(gate.name, ids);
+                if (nanos < 0) throw new AnalysisUnavailable();
+                place(Rational(nanos), TimingUnit.ns, active);
+            }
         }
 
         void schedule(Statement[] body) {
@@ -1879,39 +1946,19 @@ private class Frontend {
                     wires = inner.wires;
                 } else {
                     if (stmt.op != Op.barrier) {
+                        if (stmt.size is null) {
+                            calibratedSchedule(stmt);
+                            continue;
+                        }
                         checkTiming(stmt.size);
-                        auto knownTime = stmt.size is null ? calibratedDuration(stmt) : known(stmt.size);
+                        auto knownTime = known(stmt.size);
                         if (knownTime is null) throw new AnalysisUnavailable();
                         amount = knownTime.value;
                         localUnit = knownTime.timing;
                     }
                     footprint(stmt, wires, global);
                 }
-                if (!amount.isZero()) {
-                    if (unit && localUnit != unit) {
-                        auto sample = sampleDurationNs();
-                        if (sample is null) throw new AnalysisUnavailable();
-                        if (unit == TimingUnit.dt) {
-                            budget.spend(clocks.length);
-                            floor = floor * *sample;
-                            peak = peak * *sample;
-                            foreach (ref time; clocks) time = time * *sample;
-                        } else amount = amount * *sample;
-                        localUnit = TimingUnit.ns;
-                    }
-                    unit = localUnit;
-                }
-                if (global) {
-                    global_ = true;
-                    floor = peak + amount;
-                    peak = floor;
-                } else {
-                    auto start = floor;
-                    foreach (wire, _; wires) start = max(start, clocks.get(wire, floor));
-                    auto finish = start + amount;
-                    foreach (wire, _; wires) clocks[wire] = finish;
-                    peak = max(peak, finish);
-                }
+                place(amount, localUnit, wires, global);
             }
         }
 

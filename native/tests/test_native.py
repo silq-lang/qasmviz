@@ -141,6 +141,20 @@ sum = 3dt; sum += 5ns;
             'sum': {'unit': 'ns', 'value': {'numerator': 17, 'denominator': 1}},
         })
 
+    def test_fez_durationof_schedules_rebased_operations_on_their_actual_wires(self):
+        if 'FakeFez routing: available' not in cli('', '--help').stdout:
+            self.skipTest('FakeFez submodule build is disabled')
+        source = HEADER + """qubit[3] q;
+output duration nearest; output duration routed;
+nearest = durationof({ h q[0]; cx q[0],q[1]; });
+routed = durationof({ cx q[0],q[2]; });
+"""
+        result = json.loads(cli(source, '--fez', '--run', '--json').stdout)['outputs']
+        self.assertEqual(result['nearest'], {'unit': 'ns', 'value': {'numerator': 132, 'denominator': 1}})
+        self.assertEqual(result['routed']['unit'], 'ns')
+        self.assertEqual(result['routed']['value']['denominator'], 1)
+        self.assertGreater(result['routed']['value']['numerator'], 132)
+
     def test_width_budget_enables_exact_multi_control_with_clean_ancillas(self):
         source = HEADER + """qubit[5] q; bit b;
 x q[0]; x q[1]; x q[2]; b = measure q[0];
