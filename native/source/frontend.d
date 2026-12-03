@@ -1932,14 +1932,14 @@ private class Frontend {
 
     static BigInt gateValue(Binding binding, Number* value) {
         if (floatingGateValue(binding)) {
-            // Flip the sign ordering of an IEEE representation to compare finite values.
+            // Order IEEE encodings, keeping the two signed zeros distinct.
             union DoubleBits {
                 double number;
                 ulong bits;
             }
             DoubleBits key;
             key.number = asDouble(value);
-            if (key.number == 0) key.bits = 0;
+            if (isNaN(key.number)) return BigInt(1) << 64;
             enum sign = 1UL << 63;
             return BigInt(key.bits & sign ? ~key.bits : key.bits | sign);
         }
@@ -1963,7 +1963,14 @@ private class Frontend {
     string gateLiteral(Binding binding, Number* number, BigInt ordered) {
         if (!floatingGateValue(binding)) return format!"%s"(ordered);
         if (number.inPi) return unshadowedPhase(number.value.piText());
+        if (!number.finite) return asDouble(number) < 0 ? "(-1.0/0.0)" : "(1.0/0.0)";
         return format!"%.17g"(asDouble(number));
+    }
+
+    string gateCutoff(Binding binding, string selector, Number* number, BigInt ordered) {
+        if (floatingGateValue(binding) && number.zero && signbit(asDouble(number)))
+            return format!"%s < 0.0 || (%s == 0.0 && 1.0/%s < 0.0)"(selector, selector, selector);
+        return format!"%s <= %s"(selector, gateLiteral(binding, number, ordered));
     }
 
     string unshadowedPhase(string phase) {
@@ -3405,10 +3412,10 @@ private class Frontend {
             struct Variant { BigInt order; string cutoff; string source; }
             Variant[] cases;
             Number*[BigInt] seen;
+            bool hasNaN;
+            string nanCase;
             foreach (i; 0 .. domain.length) {
                 auto number = gateNumber(domain, i, stmt.span);
-                if (!number.finite)
-                    throw new SynthesisError(stmt.span, "gate specialization needs finite classical selector values");
                 auto value = gateValue(binding, number);
                 if (auto prior = value in seen) {
                     if (!sameClassicalValue(*prior, number))
@@ -3419,18 +3426,25 @@ private class Frontend {
                 binding.value = number;
                 Bound[string] current;
                 auto text = compile(level + 1, current);
-                combined = cases.length == 0 ? current : join(combined, current);
-                cases ~= Variant(value, gateLiteral(binding, number, value), text);
+                combined = seen.length == 1 ? current : join(combined, current);
+                if (floatingGateValue(binding) && isNaN(asDouble(number))) {
+                    hasNaN = true;
+                    nanCase = text;
+                } else cases ~= Variant(value, gateCutoff(binding, domain.selector, number, value), text);
             }
+            if (!cases.length) return nanCase;
             cases.sort!((a, b) => a.order < b.order);
             string dispatch(Variant[] choices) {
                 if (choices.length == 1) return choices[0].source;
                 auto middle = choices.length / 2;
-                return format!"if (%s <= %s) {\n%s} else {\n%s}\n"(
-                    domain.selector, choices[middle - 1].cutoff,
+                return format!"if (%s) {\n%s} else {\n%s}\n"(
+                    choices[middle - 1].cutoff,
                     dispatch(choices[0 .. middle]), dispatch(choices[middle .. $]));
             }
-            return dispatch(cases);
+            auto numeric = dispatch(cases);
+            if (!hasNaN) return numeric;
+            return format!"if (%s != %s) {\n%s} else {\n%s}\n"(
+                domain.selector, domain.selector, nanCase, numeric);
         }
 
         try { return compile(0, counts); }

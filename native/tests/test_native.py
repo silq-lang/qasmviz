@@ -447,6 +447,26 @@ if (result) { t q; }
         integer = cli(HEADER + 'int invalid = 1/0;', '--run', check=False)
         self.assertIn('division by zero', integer.stderr)
 
+    def test_clifford_t_specialization_distinguishes_nan_infinity_and_signed_zeros(self):
+        for first, second, quarters in ((0, 0, 0), (1, 0, 1), (0, 1, 3), (1, 1, 2)):
+            with self.subTest(first=first, second=second):
+                source = HEADER + f"""qubit[3] q; x q[2];
+{'x q[0];' if first else ''} {'x q[1];' if second else ''}
+bit m0 = measure q[0]; bit m1 = measure q[1];
+float v = 0.0;
+if (m0) {{ v = -0.0; }}
+if (m1) {{ if (m0) {{ v = -1.0/0.0; }} else {{ v = sqrt(-1.0); }} }}
+p((2*int(v<0.0)+int(1.0/v<0.0)+3*int(v!=v))*pi/4) q[2];
+"""
+                result = json.loads(cli(source, '--clifford-t', '--dump', '--run', '--json').stdout)
+                self.assertIn('v != v', result['qasm3'])
+                self.assertIn('1.0/v < 0.0', result['qasm3'])
+                replay = json.loads(cli(result['qasm3'], '--run', '--json').stdout)
+                expected = [1+0j, complex(2**-0.5, 2**-0.5), 1j, complex(-2**-0.5, 2**-0.5)]
+                for output in (result['run'], replay):
+                    state, = output['statevector']
+                    self.assertAlmostEqual(complex(state['re'], state['im']), expected[quarters])
+
     def test_floating_point_feedback_respects_storage_precision_and_expected_cost(self):
         source = HEADER + """qubit[2] q; bit b;
 float[32] small = 16777216.0;
