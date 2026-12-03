@@ -228,6 +228,8 @@ Matrix withPhase(Matrix matrix, double phase) {
 
 bool eulerGate(string name) { return name == "U" || name == "u2" || name == "u3"; }
 
+bool poweredMatrixGate(string name) { return name == "dcx"; }
+
 /// Euler angles in the u3 convention, with an explicit scalar phase.
 struct Euler { double theta, phi, lambda, phase; }
 

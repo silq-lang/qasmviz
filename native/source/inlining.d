@@ -4,7 +4,7 @@ import syntax;
 import array_views : ArrayAxis, ArraySection, IndexSpan;
 import classical : integerLiteral, integerPower;
 import gates : Signature, canonicalName, signature;
-import unitary : eulerGate, fitsUnitary;
+import unitary : eulerGate, fitsUnitary, poweredMatrixGate;
 import std.algorithm : canFind, max, min, reverse, sort;
 import std.array : appender, join;
 import std.bigint : BigInt;
@@ -1230,7 +1230,7 @@ private class Expander {
                     } else if (name == "cu") {
                         writeEulerPower(name, arguments, targets[1 .. 2], selected ~ Control(targets[0]),
                                         modifiers, exponents_, inheritedInverse, stmt.span);
-                    } else if (eulerGate(name)) {
+                    } else if (eulerGate(name) || poweredMatrixGate(name)) {
                         writeEulerPower(name, arguments, targets, selected, modifiers, exponents_, inheritedInverse, stmt.span);
                     } else {
                         countExpansion(stmt.span, 1);

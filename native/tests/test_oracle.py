@@ -327,6 +327,22 @@ class OracleTests(unittest.TestCase):
                                            input=source, text=True)
         self.assertLessEqual(np.linalg.norm(Operator(parse(compiled)).data - expected, 2), 6e-6)
 
+    def test_dcx_fractional_power_uses_the_principal_spectrum_with_an_added_control(self):
+        from qiskit import QuantumCircuit, qasm2
+        from qiskit.circuit.library import DCXGate, UnitaryGate
+
+        eig, basis = np.linalg.eig(Operator(DCXGate()).data)
+        power = basis @ np.diag(np.exp(0.61j * np.angle(eig))) @ np.linalg.inv(basis)
+        expected = QuantumCircuit(3)
+        expected.append(UnitaryGate(power).control(ctrl_state=0), [2, 1, 0])
+        source = ('include "stdgates.inc"; qubit[3] q; '
+                  'negctrl @ inv @ pow(-0.61) @ dcx q[2],q[1],q[0];')
+        output = subprocess.check_output([BINARY, '--cx-rx', '--dump'], input=source, text=True)
+        np.testing.assert_allclose(Operator(parse(output)).data, Operator(expected).data, atol=1e-12, rtol=0)
+        output2 = subprocess.check_output([BINARY, '--dump2'], input=source, text=True)
+        np.testing.assert_allclose(Operator(qasm2.loads(output2, strict=True)).data,
+                                   Operator(expected).data, atol=1e-12, rtol=0)
+
     def test_fractional_three_qubit_definition_broadcasts_the_same_matrix_per_lane(self):
         import json
         from qiskit import QuantumCircuit, qasm2

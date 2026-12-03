@@ -22,7 +22,7 @@ import probability : AnalysisUnavailable, ExactVector, ProofBudget, Quadratic;
 import routing : FezLayout;
 import static_costs : staticCosts;
 import unitary : Complex64, EigenphaseError, Matrix, cis, controlled, euler, eulerGate, fitsUnitary,
-                 transformEigenphases, unitary, withPhase;
+                 poweredMatrixGate, transformEigenphases, unitary, withPhase;
 import std.complex : arg;
 import std.algorithm : canFind, max, min, sort;
 import std.array : appender, join, replace;
@@ -3041,7 +3041,7 @@ private class Frontend {
                 stmt.modifier = first.name;
                 stmt.modifiers = stmt.modifiers[1 .. $];
             }
-            if (!(eulerGate(stmt.name) || stmt.name == "cu" || stmt.name in poweredDefinitions) ||
+            if (!(eulerGate(stmt.name) || stmt.name == "cu" || poweredMatrixGate(stmt.name) || stmt.name in poweredDefinitions) ||
                 stmt.modifiers.canFind!(mod => mod.name != "pow" && mod.name != "inv"))
                 throw new Diagnostic(stmt.span, "unresolved gate modifier");
             if (stmt.name == "cu") {
@@ -3434,7 +3434,7 @@ private class Frontend {
             catch (AnalysisUnavailable) {
                 throw new SynthesisError(stmt.span, "powered gate needs finite iterations within --max-inline-statements");
             }
-        }
+        } else if (poweredMatrixGate(stmt.name)) base = unitary(stmt.name);
         auto transform = phaseTransform(stmt, shot);
         if (base.size > 2) {
             try {
