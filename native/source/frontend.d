@@ -167,6 +167,7 @@ private struct ExternalArray {
 }
 
 private struct CalibrationSignature {
+    Statement definition;
     Binding result;
     ExternalParameter[] parameters;
     Number*[] constants;
@@ -434,6 +435,7 @@ private class Frontend {
     Induction[Statement] inductions;
     ExternalSignature[string] externs;
     CalibrationSignature[][string] calibrated;
+    bool[Statement] pulseGates;
     Statement anyMeasureCalibration;
     Statement[size_t] physicalMeasureCalibrations;
     bool[Statement] calibratedMeasurements;
@@ -511,7 +513,7 @@ private class Frontend {
             if (name !in declaredInputs) throw new Exception("--input refers to undeclared input " ~ name);
         if (options.maxWidth && result.width > options.maxWidth)
             throw new Exception(format!"circuit uses %s qubits, exceeding --width %s"(result.width, options.maxWidth));
-        if (!options.noCancelSwaps && !physicalWidth && !canTerminate && !program.hasAnnotations) {
+        if (!options.noCancelSwaps && !physicalWidth && !canTerminate && !opaquePulses && !program.hasAnnotations) {
             auto optimized = cancelSwaps();
             if (optimized.length) {
                 auto next = options;
@@ -2195,6 +2197,7 @@ private class Frontend {
     void registerCalibration(Statement stmt) {
         if (scopes.length != 1) throw new Diagnostic(stmt.span, "calibration definitions require global scope");
         CalibrationSignature calibration;
+        calibration.definition = stmt;
         bool[string] declared;
         foreach (parameter; stmt.calibrationParameters) {
             if (parameter.pattern !is null) {
@@ -2238,11 +2241,11 @@ private class Frontend {
     }
 
     CalibrationSignature*[] matchingCalibrations(string name, Expr[] arguments, Reference[] wires, bool returnsValue,
-                                                  bool preferSpecific = false) {
+                                                  bool preferSpecific = false, Shot shot = null) {
         auto candidates = calibrated.get(name, []);
         if (!candidates.length) return [];
         Number*[] values;
-        foreach (arg; arguments) values ~= known(arg);
+        foreach (arg; arguments) values ~= known(arg, shot);
         size_t[] physical;
         foreach (wire; wires)
             physical ~= wire.name.isPhysical ? cast(size_t)integerLiteral(wire.name[1 .. $], wire.span).toLong() : size_t.max;
@@ -2272,7 +2275,7 @@ private class Frontend {
                 } else {
                     auto parameter = calibration.parameters[i];
                     try {
-                        if (parameter.access != ArrayAccess.none) externArray(argument, parameter, null);
+                        if (parameter.access != ArrayAccess.none) externArray(argument, parameter, shot);
                         else if (value !is null) scalarValue(value, parameter.type);
                     } catch (Diagnostic) { return false; }
                     catch (AnalysisUnavailable) {
@@ -4340,8 +4343,9 @@ private class Frontend {
         if (pulseOnly) {
             if (!matchingCalibrations(stmt.name, stmt.arguments, stmt.wires, false).length)
                 throw new Diagnostic(stmt.span, "no calibration matches " ~ stmt.name ~ " operands and parameters");
-            if (targeted || options.simulate)
+            if (targeted || options.simulate && (options.host is null || !options.host.supportsPulses()))
                 throw new Diagnostic(stmt.span, "gate " ~ stmt.name ~ " requires its pulse backend");
+            pulseGates[stmt] = true;
             if (!runtimeWires) validateBroadcast(stmt, cast(size_t)copies.upper);
             opaquePulses = true;
             addGate(counts, stmt.name, stmt.wires.length, copies);
@@ -7196,7 +7200,92 @@ private class Frontend {
         }
     }
 
+    JSONValue pulseArguments(Expr[] arguments, CalibrationSignature* calibration, Shot shot) {
+        JSONValue[] values;
+        foreach (i, argument; arguments) {
+            auto parameter = calibration.parameters[i];
+            if (parameter.access == ArrayAccess.mutable_)
+                throw new Diagnostic(argument.span, "pulse simulation requires a readonly array parameter");
+            if (parameter.access == ArrayAccess.readonly_) {
+                values ~= externArrayInput(argument, externArray(argument, parameter, shot), shot);
+                continue;
+            }
+            auto value = known(argument, shot);
+            if (value is null || value.initializedBits !is null)
+                throw new Diagnostic(argument.span, "pulse argument must have a runtime value");
+            if (parameter.type !is null) {
+                values ~= externScalar(parameter.type, scalarValue(value, parameter.type));
+                continue;
+            }
+            if (value.angleWidth) values ~= JSONValue(bitString(angleBits(value), value.angleWidth));
+            else {
+                auto type = value.complexValue ? Type.complex_ : value.bits ? Type.bit :
+                    value.inPi || value.fractional || value.floatWidth ? Type.float_ : Type.int_;
+                values ~= scalarOutput(type, value);
+            }
+        }
+        return JSONValue(values);
+    }
+
+    Matrix pulseUnitary(JSONValue reply, size_t wires, Span span) {
+        auto data = reply["unitary"];
+        if (data.isNull) return Matrix.init;
+        if (!fitsUnitary(wires, options.maxInlineStatements))
+            throw new Diagnostic(span, "pulse model matrix exceeds the matrix budget");
+        auto size = cast(size_t)1 << wires;
+        auto rows = data.array;
+        if (rows.length != size) throw new Diagnostic(span, "pulse model matrix has the wrong dimensions");
+        executionBudget.spend(size * size * size);
+        auto matrix = Matrix(size);
+        foreach (row, value; rows) {
+            if (value.array.length != size) throw new Diagnostic(span, "pulse model matrix has the wrong dimensions");
+            foreach (column, entry; value.array) {
+                auto re = externReal(entry["re"]), im = externReal(entry["im"]);
+                if (!isFinite(re) || !isFinite(im))
+                    throw new Diagnostic(span, "pulse model matrix must contain finite entries");
+                matrix.at(row, column) = Complex64(re, im);
+            }
+        }
+        auto gram = matrix.conjugateTranspose() * matrix;
+        foreach (row; 0 .. size)
+            foreach (column; 0 .. size) {
+                auto value = gram.at(row, column);
+                if (!isFinite(value.re) || !isFinite(value.im) ||
+                    abs(value.re - (row == column ? 1 : 0)) > 1e-8 || abs(value.im) > 1e-8)
+                    throw new Diagnostic(span, "pulse model matrix is not unitary");
+            }
+        return matrix;
+    }
+
+    void simulatePulseGate(Statement stmt, Shot shot) {
+        if (shot.simulation is null) throw new AnalysisUnavailable();
+        auto matches = matchingCalibrations(stmt.name, stmt.arguments, stmt.wires, false, true, shot);
+        if (!matches.length) throw new Diagnostic(stmt.span, "no runtime calibration matches " ~ stmt.name);
+        if (matches.length != 1) throw new Diagnostic(stmt.span, "ambiguous runtime calibration for " ~ stmt.name);
+        auto calibration = matches[0];
+        auto span = calibration.definition.span;
+        try {
+            auto context = [
+                "grammar": calibrationLanguage.length ? JSONValue(calibrationLanguage[1 .. $-1]) : JSONValue(null),
+                "definition": JSONValue(program.source[span.begin .. span.end]),
+                "arguments": pulseArguments(stmt.arguments, calibration, shot),
+                "duration": scalarOutput(Type.duration, known(stmt.size, shot)),
+            ];
+            visitGate(stmt, shot, (indices, wires) {
+                context["qubits"] = JSONValue(indices);
+                auto reply = options.host.callPulse(stmt.name, JSONValue(context));
+                auto matrix = pulseUnitary(reply, indices.length, stmt.span);
+                if (matrix.size) shot.simulation.gate(matrix, indices, "");
+            });
+        } catch (Diagnostic error) { throw error; }
+        catch (Exception error) { throw new Diagnostic(stmt.span, "pulse model " ~ stmt.name ~ ": " ~ error.msg); }
+    }
+
     void simulateGate(Statement stmt, Shot shot) {
+        if (stmt in pulseGates) {
+            simulatePulseGate(stmt, shot);
+            return;
+        }
         if (!stmt.wires.length && shot.exact !is null) return;
         auto arguments = gateArguments(stmt, shot);
         size_t[] dependencies;
@@ -7308,16 +7397,20 @@ private class Frontend {
     }
 
     static JSONValue scalarOutput(Binding binding, Number* value) {
+        return scalarOutput(binding.type, value);
+    }
+
+    static JSONValue scalarOutput(Type type, Number* value) {
         if (value is null || value.initializedBits !is null) return JSONValue(null);
         if (value.timing)
             return JSONValue(["unit": JSONValue(value.timing == TimingUnit.ns ? "ns" : "dt"),
                               "value": fraction(Quadratic(1) * value.value)]);
-        if (binding.type == Type.bool_) return JSONValue(!value.zero);
-        if (binding.type == Type.float_ || binding.type == Type.angle) return realOutput(asDouble(value));
-        if (binding.type == Type.complex_)
+        if (type == Type.bool_) return JSONValue(!value.zero);
+        if (type == Type.float_ || type == Type.angle) return realOutput(asDouble(value));
+        if (type == Type.complex_)
             return JSONValue(["re": realOutput(value.floating), "im": realOutput(value.imaginary)]);
         auto raw = value.value.numerator;
-        if (binding.type == Type.bit && value.bits) return JSONValue(bitString(raw, value.integerWidth));
+        if (type == Type.bit && value.bits) return JSONValue(bitString(raw, value.integerWidth));
         enum maxJsonInteger = 9007199254740991L;
         return raw < -maxJsonInteger || raw > maxJsonInteger ? JSONValue(format!"%s"(raw))
                                                             : JSONValue(raw.toLong());

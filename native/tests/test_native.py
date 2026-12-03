@@ -2695,6 +2695,43 @@ int[32] flags; flags[3] = sample(pi/2) $7;
             self.assertEqual(failed.returncode, 2)
             self.assertIn('must match its calibration return type', failed.stderr)
 
+    def test_host_pulse_models_simulate_the_selected_gate_calibration(self):
+        if not which('cc'):
+            self.skipTest('C compiler required for a test pulse library')
+        plugin = r'''
+#include "qasmviz_host.h"
+#include <string.h>
+int qasmviz_pulse_call_v1(const char *name, const char *context, const char **reply, size_t *size) {
+    static const char identity[] = "{\"unitary\":null}";
+    static const char flip[] = "{\"unitary\":[[{\"re\":0,\"im\":0},{\"re\":1,\"im\":0}],"
+                                "[{\"re\":1,\"im\":0},{\"re\":0,\"im\":0}]]}";
+    static const char invalid[] = "{\"unitary\":[[{\"re\":2,\"im\":0},{\"re\":0,\"im\":0}],"
+                                   "[{\"re\":0,\"im\":0},{\"re\":2,\"im\":0}]]}";
+    if (!strstr(context, "\"qubits\"") || !strstr(context, "\"arguments\"")) return 1;
+    *reply = !strcmp(name, "bad_gate") ? invalid : strstr(context, "special_case") ? flip : identity;
+    *size = strlen(*reply);
+    return 0;
+}
+'''
+        definitions = HEADER + """defcalgrammar "openpulse";
+defcal pulse_gate(angle amplitude) $0 { generic_case(); }
+defcal pulse_gate(pi/2) $0 { special_case(); }
+defcal bad_gate $0 {}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            host = host_option(directory, plugin)
+            source = definitions + """input float[64] turn;
+bit observed; pulse_gate(turn) $0; observed = measure $0;
+"""
+            for turn, expected in (('pi/4', '0'), ('pi/2', '1')):
+                reply = cli(source, host, '--input=turn=' + turn, '--run', '--json', check=False)
+                self.assertEqual(reply.returncode, 0, reply.stderr)
+                result = json.loads(reply.stdout)
+                self.assertEqual(result['clbits'], expected)
+                self.assertEqual(result['statevector'][0]['basis'], expected)
+            failed = cli(definitions + 'bad_gate $0;', host, '--run', check=False)
+            self.assertIn('pulse model matrix is not unitary', failed.stderr)
+
     def test_builtin_measure_preserves_calibrated_result_types_and_wire_addresses(self):
         calibrations = HEADER + """defcalgrammar "openpulse";
 defcal measure $3 -> complex[float[32]] { return capture_v2(drive); }
