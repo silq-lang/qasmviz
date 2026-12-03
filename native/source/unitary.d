@@ -1,7 +1,7 @@
 module unitary;
 
-import std.complex : Complex;
-import std.math : SQRT2, cos, sin;
+import std.complex : Complex, abs, arg;
+import std.math : SQRT2, atan2, cos, hypot, sin;
 import gates : canonicalName;
 
 alias Complex64 = Complex!double;
@@ -189,4 +189,45 @@ Matrix controlled(Matrix base, bool open = false) {
         foreach (col; 0 .. 2)
             m.at(2 * row + bit, 2 * col + bit) = base.at(row, col);
     return m;
+}
+
+bool eulerGate(string name) { return name == "U" || name == "u2" || name == "u3"; }
+
+/// Euler angles in the u3 convention, with an explicit scalar phase.
+struct Euler { double theta, phi, lambda, phase; }
+
+Euler euler(Matrix matrix) {
+    auto cosine = abs(matrix.at(0, 0)), sine = abs(matrix.at(1, 0));
+    auto theta = 2 * atan2(sine, cosine);
+    if (cosine < 1e-15) return Euler(theta, arg(matrix.at(1, 0)), arg(-matrix.at(0, 1)), 0);
+    auto phase = arg(matrix.at(0, 0));
+    if (sine < 1e-15) return Euler(theta, 0, arg(matrix.at(1, 1)) - phase, phase);
+    return Euler(theta, arg(matrix.at(1, 0)) - phase, arg(-matrix.at(0, 1)) - phase, phase);
+}
+
+/// Transform the two eigenphases of a U(2) matrix and retain its eigenvectors.
+Matrix transformEigenphases(Matrix matrix, scope double delegate(double) transform) {
+    assert(matrix.size == 2);
+    auto phase = arg(matrix.at(0, 0) * matrix.at(1, 1) - matrix.at(0, 1) * matrix.at(1, 0)) / 2;
+    auto scale = cis(-phase);
+    auto a = matrix.at(0, 0) * scale, b = matrix.at(0, 1) * scale;
+    auto c = matrix.at(1, 0) * scale, d = matrix.at(1, 1) * scale;
+    auto x = -(b.im + c.im) / 2, y = (c.re - b.re) / 2, z = (d.im - a.im) / 2;
+    auto axisLength = hypot(hypot(x, y), z);
+    // The norm of the skew part resolves small eigenphase separations
+    // more accurately than taking acos of the real trace alone.
+    auto angle = cast(double)atan2(axisLength, (a.re + d.re) / 2);
+    auto minus = cis(transform(phase - angle)), plus = cis(transform(phase + angle));
+    auto result = Matrix(2);
+    if (axisLength == 0) {
+        result.at(0, 0) = result.at(1, 1) = minus;
+        return result;
+    }
+    auto center = (minus + plus) / 2;
+    auto difference = (minus - plus) / 2;
+    result.at(0, 0) = center + difference * (z / axisLength);
+    result.at(1, 1) = center - difference * (z / axisLength);
+    result.at(0, 1) = difference * Complex64(x / axisLength, -y / axisLength);
+    result.at(1, 0) = difference * Complex64(x / axisLength, y / axisLength);
+    return result;
 }

@@ -827,6 +827,19 @@ pow(int(m)/2.0) @ x q[1];"""
         self.assertAlmostEqual(state['10'], (1+1j)/2)
         self.assertAlmostEqual(state['11'], (1-1j)/2)
 
+    def test_fractional_euler_powers_specialize_a_classical_exponent(self):
+        source = HEADER + """qubit[2] q; x q[0]; bit m = measure q[0];
+float[64] k = 0.25; if (m) { k = 0.5; }
+h q[1]; pow(k) @ U(0,0,pi) q[1];
+"""
+        for flags in ([], ['--clifford-t']):
+            result = json.loads(cli(source, *flags, '--run', '--dump', '--json').stdout)
+            state = {v['basis']: complex(v['re'], v['im']) for v in result['run']['statevector']}
+            self.assertEqual(set(state), {'10', '11'})
+            self.assertAlmostEqual(state['10'], 2 ** -0.5)
+            self.assertAlmostEqual(state['11'], 1j * 2 ** -0.5)
+            self.assertEqual('pow(' in result['qasm3'], not flags)
+
     def test_runtime_integer_powers_repeat_user_gates_and_preserve_phase(self):
         source = HEADER + """gate step c,a { cx c,a; s a; }
 qubit[2] q; x q[0]; bit b = measure q[0]; int n = 1 - 2*int(b);

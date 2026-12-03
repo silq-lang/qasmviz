@@ -3,10 +3,9 @@ module target;
 import gates : Angle, Primitive, Synthesis, SynthesisError, Wire;
 import routing : FezLayout;
 import syntax : Span;
-import unitary : Matrix, unitary;
-import std.complex : abs, arg;
+import unitary : Euler, euler, unitary;
 import std.format : format;
-import std.math : PI, abs, atan2, fmod, remainder;
+import std.math : PI, abs, fmod, remainder;
 import std.algorithm : canFind;
 private enum double pi = PI;
 
@@ -79,18 +78,6 @@ NativeTarget parseTarget(string flag) {
         default: throw new Exception("unknown native target " ~ flag);
     }
     return target;
-}
-
-/// Euler angles in the OpenQASM 3.0 U convention, plus its scalar phase.
-private struct Euler { double theta, phi, lambda, phase; }
-
-private Euler euler(Matrix matrix) {
-    auto cosine = abs(matrix.at(0, 0)), sine = abs(matrix.at(1, 0));
-    auto theta = 2 * atan2(sine, cosine);
-    if (cosine < 1e-15) return Euler(theta, arg(matrix.at(1, 0)), arg(-matrix.at(0, 1)), 0);
-    auto phase = arg(matrix.at(0, 0));
-    if (sine < 1e-15) return Euler(theta, 0, arg(matrix.at(1, 1)) - phase, phase);
-    return Euler(theta, arg(matrix.at(1, 0)) - phase, arg(-matrix.at(0, 1)) - phase, phase);
 }
 
 private struct Rebase {

@@ -4,6 +4,7 @@ import syntax;
 import array_views : ArrayAxis, ArraySection, IndexSpan;
 import classical : integerLiteral, integerPower;
 import gates : Signature, canonicalName, signature;
+import unitary : eulerGate;
 import std.algorithm : canFind, max, min, reverse;
 import std.array : appender, join;
 import std.bigint : BigInt;
@@ -944,8 +945,13 @@ private class Expander {
             if (variablePower && !repeatedPower) {
                 if (definition !is null) throw new Diagnostic(stmt.span, "real powers need a gate with a supported eigenspectrum");
                 countExpansion(stmt.span, 1);
-                poweredGate(canonicalName(gateName), arguments, wires(actual, scope_), selected,
-                            modifiers, parameters[0 .. exponents.length], inheritedInverse, stmt.span);
+                auto name = canonicalName(gateName);
+                auto exponents_ = parameters[0 .. exponents.length];
+                if (eulerGate(name))
+                    writeEulerPower(name, arguments, wires(actual, scope_), selected,
+                                    modifiers, exponents_, inheritedInverse, stmt.span);
+                else poweredGate(name, arguments, wires(actual, scope_), selected, modifiers,
+                                 exponents_, inheritedInverse, stmt.span);
             } else if (repeatedPower) {
                 repeatGate(parameters[0 .. exponents.length], inverse, stmt.span, (adjoint) {
                     if (definition !is null)
@@ -1128,6 +1134,24 @@ private class Expander {
         if (hadamards) foreach (wire; wires) writeGate("h", [], [wire]);
         if (yAxis) foreach (wire; wires) writeGate("s", [], [wire]);
         if (basis == Eigenbasis.h) writeGate("ry", [pi ~ "/4"], wires);
+    }
+
+    void writeEulerPower(string name, string[] args, string[] wires, Control[] controls,
+                         GateModifier[] modifiers, string[] exponents, bool inverse, Span span) {
+        if (controls.length > 1)
+            throw new Diagnostic(span, "real powers of Euler gates support at most one control");
+        string[] prefix;
+        if (controls.length) {
+            prefix ~= controls[0].negative ? "negctrl" : "ctrl";
+            wires = [controls[0].wire] ~ wires;
+        }
+        if (inverse) prefix ~= "inv";
+        size_t exponent;
+        foreach (modifier; modifiers) {
+            if (modifier.name == "inv") prefix ~= "inv";
+            else if (modifier.name == "pow") prefix ~= "pow(" ~ exponents[exponent++] ~ ")";
+        }
+        writeGate(name, args, wires, prefix.join(" @ "));
     }
 
     void writeGate(string name, string[] args, string[] operands, string modifier = "", string duration = "") {

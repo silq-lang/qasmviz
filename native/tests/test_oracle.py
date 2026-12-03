@@ -136,6 +136,34 @@ class OracleTests(unittest.TestCase):
                                      capture_output=True, check=True).stdout
                 np.testing.assert_allclose(Operator(parse(out)).data, expected, atol=1e-12, rtol=0)
 
+    def test_fractional_euler_powers_retain_matrix_and_controlled_phase(self):
+        import json
+        from qiskit import qasm2
+        from qiskit.circuit.library import UGate, UnitaryGate
+
+        base = np.exp(1.2j) * Operator(UGate(2.4, -0.2, 1.1)).data
+        phases, vectors = np.linalg.eig(base)
+        root = vectors @ np.diag(np.exp(-0.37j * np.angle(phases))) @ np.linalg.inv(vectors)
+        expected = Operator(UnitaryGate(root).control(ctrl_state=0)).data
+        header = 'OPENQASM 3.0; include "stdgates.inc"; qubit[2] q; '
+        source = header + 'negctrl @ inv @ pow(0.37) @ U(2.4,-0.2,1.1) q[0],q[1];'
+        for flags in ([], ['--cx-rx']):
+            report = json.loads(subprocess.check_output([BINARY, *flags, '--dump', '--dump2', '--run', '--json'],
+                                                        input=source, text=True))
+            np.testing.assert_allclose(Operator(qasm2.loads(report['qasm2'], strict=True)).data,
+                                       expected, atol=1e-12, rtol=0)
+            if flags:
+                np.testing.assert_allclose(Operator(parse(report['qasm3'])).data, expected, atol=1e-12, rtol=0)
+            actual = np.zeros(4, dtype=complex)
+            for entry in report['run']['statevector']:
+                actual[int(entry['basis'][::-1], 2)] = complex(entry['re'], entry['im'])
+            np.testing.assert_allclose(actual, expected[:, 0], atol=1e-12, rtol=0)
+
+        for modifier, phase in (('pow(0.5) @ inv @', 1j), ('inv @ pow(0.5) @', -1j)):
+            source = header + f'ctrl @ {modifier} u3(2*pi,0,0) q[0],q[1];'
+            compiled = subprocess.check_output([BINARY, '--clifford-t', '--dump'], input=source, text=True)
+            np.testing.assert_allclose(Operator(parse(compiled)).data, np.diag([1, phase, 1, phase]), atol=1e-12)
+
     def test_controlled_and_powered_register_gates_broadcast_per_lane(self):
         from qiskit import QuantumCircuit
 
