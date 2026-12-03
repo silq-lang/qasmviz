@@ -285,6 +285,25 @@ if (result[0] && result[1]) { x q[3]; }
         mismatch = HEADER + 'qubit[5] q; bit[2] b; int n=2; b=measure q[0:n];'
         self.assertIn('same width', cli(mismatch, '--run', check=False).stderr)
 
+    def test_scalar_runtime_aliases_capture_their_wire_and_storage(self):
+        source = HEADER + """qubit[4] q; bit[4] observed;
+def flip(qubit wire) { x wire; }
+x q[0]; bit b = measure q[0]; int i = int(b) + 1;
+let selected = q[i]; let cell = observed[i]; let same = selected;
+i = 3;
+flip(same);
+cell = measure selected;
+if (observed[2] && !observed[3]) { x q[1]; }
+"""
+        for flags in ([], ['--clifford-t']):
+            result = json.loads(cli(source, *flags, '--run', '--dump', '--json').stdout)
+            self.assertEqual([entry['basis'] for entry in result['run']['statevector']], ['1110'])
+            self.assertEqual(result['run']['clbits'], '10100')
+            self.assertEqual(json.loads(cli(result['qasm3'], '--run', '--json').stdout), result['run'])
+        standalone = HEADER + 'qubit[3] q; int i = 1; let wire = q[i]; i = 2; x wire;'
+        report = json.loads(cli(standalone, '--clifford-t', '--run', '--json').stdout)
+        self.assertEqual([entry['basis'] for entry in report['statevector']], ['010'])
+
     def test_classical_aliases_share_the_original_measurement_storage(self):
         preparation = HEADER + """qubit[3] q; bit[2] pair; bit separate;
 let flags = pair[1] ++ separate;

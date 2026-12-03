@@ -10,8 +10,14 @@ import std.array : appender, join;
 import std.bigint : BigInt;
 import std.format : format;
 
+private bool scalarIndex(Expr index) {
+    return index !is null && ![ExprKind.range, ExprKind.set, ExprKind.subscripts].canFind(index.kind);
+}
+
 private bool needsExpansion(Statement[] statements, bool legacyU) {
     foreach (stmt; statements) {
+        if (stmt.op == Op.alias_ && stmt.wires.length == 1 && scalarIndex(stmt.wires[0].index) &&
+            stmt.wires[0].index.kind != ExprKind.integer) return true;
         if (stmt.op == Op.subroutine || stmt.op == Op.gateDef || stmt.modifiers.length ||
             (legacyU && stmt.op == Op.gate && stmt.name == "U") ||
             needsExpansion(stmt.body, legacyU) || needsExpansion(stmt.alternative, legacyU)) return true;
@@ -60,6 +66,7 @@ private struct Name {
     size_t elementWidth;
     bool readonlyArray;
     QubitRegion[] qubits;
+    bool scalarSelection;
 }
 
 private struct QubitRegion {
@@ -304,7 +311,7 @@ private class Expander {
             bool group;
             if (stmt.annotations.length) {
                 group = [Op.assign, Op.gate, Op.expression_, Op.return_, Op.if_, Op.switch_, Op.for_, Op.while_].canFind(stmt.op);
-                if (![Op.declare, Op.subroutine, Op.gateDef].canFind(stmt.op)) annotate(stmt);
+                if (![Op.declare, Op.alias_, Op.subroutine, Op.gateDef].canFind(stmt.op)) annotate(stmt);
                 if (group) line("{");
             }
             scope(exit) if (group) line("}");
@@ -371,7 +378,9 @@ private class Expander {
                     if (stmt.name in locals || top && stmt.name in definitions)
                         throw new Diagnostic(stmt.span, "duplicate declaration of " ~ stmt.name);
                     locals[stmt.name] = true;
+                    if (captureScalarAlias(stmt, names)) break;
                     auto binding = top ? stmt.name : fresh();
+                    annotate(stmt);
                     line("let " ~ binding ~ " = " ~ wires(stmt.wires, names).join(" ++ ") ~ ";");
                     auto first = stmt.wires[0];
                     auto source = names.get(first.name, Name.init);
@@ -521,6 +530,39 @@ private class Expander {
         else if (stmt.returnsValue && !alwaysReturns(stmt.body)) {
             throw new Diagnostic(stmt.span, "a value-returning subroutine needs a return on every path");
         }
+    }
+
+    bool captureScalarAlias(Statement stmt, ref Name[string] names) {
+        if (stmt.wires.length != 1) return false;
+        auto operand = stmt.wires[0];
+        auto base = names.get(operand.name, Name.init);
+        if (operand.index is null && base.scalarSelection) {
+            if (stmt.annotations.length) {
+                annotate(stmt);
+                line("{}");
+            }
+            names[stmt.name] = base;
+            return true;
+        }
+        if ((base.type != Type.qubit && base.type != Type.bit) || !base.register ||
+            !scalarIndex(operand.index) || integerConstant(operand.index, names) !is null) return false;
+        // A reference must retain its selected element after the index variable changes.
+        auto snapshot = fresh();
+        if (stmt.annotations.length) {
+            line("int " ~ snapshot ~ ";");
+            annotate(stmt);
+            line("{");
+            auto index = value(operand.index, names);
+            line(snapshot ~ " = " ~ index ~ ";");
+            line("}");
+        } else {
+            auto index = value(operand.index, names);
+            line("int " ~ snapshot ~ " = " ~ index ~ ";");
+        }
+        auto alias_ = Name(base.text ~ "[" ~ snapshot ~ "]", base.type, false, true);
+        alias_.scalarSelection = true;
+        names[stmt.name] = alias_;
+        return true;
     }
 
     static void validateGateBody(Statement[] body) {
