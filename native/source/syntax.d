@@ -726,8 +726,8 @@ private struct Parser {
                 result.target = head;
             } else {
                 result = new Statement(Op.gate, span);
-                if (head.index !is null) throw new Diagnostic(head.span, "expected a gate name");
                 while (head.name == "inv" || head.name == "pow" || head.name == "ctrl" || head.name == "negctrl") {
+                    if (head.index !is null) throw new Diagnostic(head.span, "gate modifiers do not take a duration");
                     Expr parameter;
                     if (head.name != "inv" && accept("(")) {
                         parameter = expression();
@@ -738,7 +738,6 @@ private struct Parser {
                     require("@");
                     result.modifiers ~= GateModifier(head.span, head.name, parameter);
                     head = reference();
-                    if (head.index !is null) throw new Diagnostic(head.span, "expected a gate name");
                 }
                 if (result.modifiers.length == 1) {
                     auto first = result.modifiers[0];
@@ -749,9 +748,17 @@ private struct Parser {
                 }
                 result.name = head.name;
                 const hasArguments = next.text == "(";
-                if (hasArguments) result.arguments = arguments();
+                result.size = head.index;
+                if (hasArguments) {
+                    if (result.size !is null) throw new Diagnostic(result.size.span, "gate duration follows its arguments");
+                    result.arguments = arguments();
+                    result.size = width();
+                }
+                if (result.size !is null && (result.size.kind == ExprKind.subscripts ||
+                    result.size.kind == ExprKind.range || result.size.kind == ExprKind.set))
+                    throw new Diagnostic(result.size.span, "gate duration must be a single expression");
                 if (next.text != ";") result.wires = operands();
-                else if (hasArguments && !result.modifier.length && !result.modifiers.length && result.name != "gphase")
+                else if (hasArguments && result.size is null && !result.modifier.length && !result.modifiers.length && result.name != "gphase")
                     result.op = Op.call;
             }
         }

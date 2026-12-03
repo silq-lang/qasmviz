@@ -403,7 +403,8 @@ private class Frontend {
     }
 
     GateSite gateSite(Statement stmt, Shot statics) {
-        if (stmt.op != Op.gate || stmt.modifier.length || !stmt.wires.length || stmt.annotations.length) return GateSite.init;
+        if (stmt.op != Op.gate || stmt.modifier.length || !stmt.wires.length || stmt.annotations.length ||
+            stmt.size !is null) return GateSite.init;
         try {
             Wire[] wires;
             foreach (operand; stmt.wires) wires ~= scalarWire(operand, statics);
@@ -444,7 +445,7 @@ private class Frontend {
 
         try {
             foreach_reverse (stmt; program.statements) {
-                if (stmt.op == Op.gate && stmt.name == "swap" && !stmt.modifier.length) {
+                if (stmt.op == Op.gate && stmt.name == "swap" && !stmt.modifier.length && stmt.size is null) {
                     auto a = scalarWire(stmt.wires[0], statics), b = scalarWire(stmt.wires[1], statics);
                     auto left = permutation.get(a.id, a), right = permutation.get(b.id, b);
                     if (right.id == a.id) permutation.remove(a.id);
@@ -2561,9 +2562,10 @@ private class Frontend {
     }
 
     void gate(Statement stmt, ref Bound[string] counts) {
+        checkTiming(stmt.size);
         Signature spec;
         auto standard = signature(stmt.name, spec);
-        auto pulseOnly = !standard && (stmt.name in calibrated) !is null;
+        auto pulseOnly = (!standard || stmt.size !is null) && (stmt.name in calibrated) !is null;
         if (pulseOnly && (targeted || options.simulate))
             throw new Diagnostic(stmt.span, "gate " ~ stmt.name ~ " requires its pulse backend");
         if ((!standard && !pulseOnly) || lookup(stmt.name) !is null ||
@@ -2612,7 +2614,13 @@ private class Frontend {
         }
 
         if (targeted) {
-            if (stmt.needsBraces || stmt.annotations.length) replacement = "{\n" ~ replacement ~ "}";
+            if (stmt.size !is null) {
+                auto time = program.source[stmt.size.span.begin .. stmt.size.span.end];
+                string[] operands;
+                foreach (wire; stmt.wires) operands ~= program.source[wire.span.begin .. wire.span.end];
+                auto fence = operands.length ? "barrier " ~ operands.join(", ") ~ ";\n" : "";
+                replacement = "box[" ~ time ~ "] {\n" ~ fence ~ replacement ~ "}\n";
+            } else if (stmt.needsBraces || stmt.annotations.length) replacement = "{\n" ~ replacement ~ "}";
             // Indent generated lines relative to the beginning of the source line.
             auto start = stmt.span.begin - (stmt.span.column - 1);
             size_t indent;
@@ -4280,6 +4288,7 @@ private class Frontend {
                     }
                     break;
                 case Op.gate:
+                    if (stmt.size !is null) throw new Qasm2ExportError("OpenQASM 2 cannot represent timing constraints");
                     auto angles = anglesOf(stmt, statics);
                     visitGate(stmt, statics, (actual, wires) {
                         if (!targeted || !wires.length) {

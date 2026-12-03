@@ -56,6 +56,28 @@ result[0] = data[1]; result[1,0] = data[0,0] + 5;
         failed = cli(source, '--input=data={{1,2}}', '--dump', check=False)
         self.assertIn('initializer does not match its shape', failed.stderr)
 
+    def test_gate_duration_constraints_follow_inlined_and_lowered_gates(self):
+        source = HEADER + """const duration pause = 5ns;
+gate timed wire { delay[pause] wire; x wire; }
+qubit[2] q; timed[25ns] q[0]; x[10ns] q[1];
+"""
+        result = json.loads(cli(source, '--clifford-t', '--run', '--dump', '--json').stdout)
+        self.assertIn('box[25ns]', result['qasm3'])
+        self.assertIn('delay[pause]', result['qasm3'])
+        self.assertIn('box[10ns]', result['qasm3'])
+        self.assertEqual(result['run']['statevector'][0]['basis'], '11')
+        self.assertIn('timing constraints', cli(source, '--dump2', check=False).stderr)
+        self.assertIn('nonnegative duration', cli(HEADER + 'qubit q; x[-1ns] q;', check=False).stderr)
+
+    def test_calibration_call_retains_its_timing_parameter(self):
+        source = HEADER + """defcal rotary(angle theta) $0 { play(drive, wave); }
+stretch length;
+rotary(pi/4)[length] $0;
+"""
+        result = json.loads(cli(source, '--dump', '--json').stdout)
+        self.assertIn('rotary(pi/4)[length] $0;', result['qasm3'])
+        self.assertIn('requires its pulse backend', cli(source, '--run', check=False).stderr)
+
     def test_width_budget_enables_exact_multi_control_with_clean_ancillas(self):
         source = HEADER + """qubit[5] q; bit b;
 x q[0]; x q[1]; x q[2]; b = measure q[0];

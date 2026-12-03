@@ -515,7 +515,7 @@ private class Expander {
         }
         if (stmt.op == Op.gateDef) {
             foreach (item; stmt.body) {
-                if (item.op != Op.gate && item.op != Op.barrier)
+                if (![Op.gate, Op.barrier, Op.delay, Op.nop, Op.pragma_].canFind(item.op))
                     throw new Diagnostic(item.span, "a gate definition needs a unitary body");
                 foreach (wire; item.wires)
                     if (wire.name.isPhysical) throw new Diagnostic(wire.span, "a gate definition cannot use a physical qubit");
@@ -897,6 +897,16 @@ private class Expander {
             gateName = "cu";
             arguments ~= "0";
         }
+        auto duration = expr(stmt.size, names);
+        if (duration.length && definition is null && !modifiers.length && !controls.length && !inverse) {
+            writeGate(gateName, arguments, wires(operands, names), "", duration);
+            return;
+        }
+        if (duration.length) {
+            line("box[" ~ duration ~ "] {");
+            if (stmt.wires.length) line("barrier " ~ wires(stmt.wires, names).join(", ") ~ ";");
+        }
+        scope(exit) if (duration.length) line("}");
         if (definition is null && (stmt.modifiers.length || controls.length > 1 || inverse)) {
             Signature spec;
             if (!signature(gateName, spec) || spec.wires != operands.length || spec.arguments != arguments.length)
@@ -1092,11 +1102,12 @@ private class Expander {
         if (basis == Eigenbasis.h) writeGate("ry", [pi ~ "/4"], wires);
     }
 
-    void writeGate(string name, string[] args, string[] operands, string modifier = "") {
+    void writeGate(string name, string[] args, string[] operands, string modifier = "", string duration = "") {
         auto prefix = modifier.length ? modifier ~ " @ " : "";
         auto params = args.length ? "(" ~ args.join(", ") ~ ")" : "";
         auto suffix = operands.length ? " " ~ operands.join(", ") : "";
-        line(prefix ~ name ~ params ~ suffix ~ ";");
+        auto timing = duration.length ? "[" ~ duration ~ "]" : "";
+        line(prefix ~ name ~ params ~ timing ~ suffix ~ ";");
     }
 
     void builtinGate(string name, string[] args, string[] operands, Control[] controls, bool inverse, Span span) {
@@ -1343,8 +1354,17 @@ private class Expander {
         scope(exit) callStack.length -= 1;
         void emit(Statement item) {
             spend(item.span);
-            if (item.op == Op.barrier) line("barrier " ~ wires(item.wires, child).join(", ") ~ ";");
-            else emitGate(item, child, controls, inverse);
+            annotate(item);
+            if (item.op == Op.gate) {
+                if (item.annotations.length) line("{");
+                emitGate(item, child, controls, inverse);
+                if (item.annotations.length) line("}");
+            } else if (item.op == Op.pragma_) line(program.source[item.span.begin .. item.span.end]);
+            else {
+                auto prefix = item.op == Op.barrier ? "barrier" :
+                              item.op == Op.nop ? "nop" : "delay[" ~ expr(item.size, child) ~ "]";
+                line(prefix ~ " " ~ wires(item.wires, child).join(", ") ~ ";");
+            }
         }
         foreach (i; 0 .. copies) {
             if (copies > 1) countExpansion(stmt.span, 1);
