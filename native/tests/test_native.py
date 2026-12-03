@@ -487,6 +487,16 @@ for int j in {0,2,0} { t q[j]; }
         self.assertEqual(result.returncode, 2)
         self.assertIn('--width', result.stderr)
 
+    def test_expected_depth_of_a_long_parallel_feedback_loop_uses_a_work_budget(self):
+        source = HEADER + """qubit[129] q; h q[0]; bit m = measure q[0];
+for int i in [1:128] { if (m) { t q[i]; } }
+"""
+        report = json.loads(cli(source, '--clifford-t', '--cost', '--json').stdout)
+        self.assertEqual(report['t-count'], {'lower': 0, 'upper': 128})
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 64, 'denominator': 1})
+        self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 2})
+        self.assertEqual(report['depth-bounds']['depth'], {'lower': 2, 'upper': 3})
+
     def test_while_and_break_execute_their_guards_on_each_iteration(self):
         source = HEADER + """qubit q; bit m;
 x q; m = measure q;

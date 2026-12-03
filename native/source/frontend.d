@@ -3779,6 +3779,20 @@ private class Frontend {
         return wires;
     }
 
+    size_t[] scheduledWires(ScheduleNode[] first, ScheduleNode[] second = null) {
+        bool[size_t] touched;
+        void add(size_t[] wires) {
+            spendSchedule(wires.length);
+            foreach (wire; wires) touched[wire] = true;
+        }
+        foreach (branch; [first, second])
+            foreach (node; branch) {
+                add(node.wires);
+                foreach (layer; node.layers) add(layer.wires);
+            }
+        return touched.keys;
+    }
+
     struct BitRead {
         size_t key;
         bool positive = true;
@@ -3985,28 +3999,26 @@ private class Frontend {
                     if (arm) throw new AnalysisUnavailable();
                     auto keys = guardBits(stmt.value, statics);
                     if (!keys.length) throw new AnalysisUnavailable();
-                    auto wires = affected(stmt, true);
                     Binding test;
                     try { test = switchRegister(stmt, statics); }
                     catch (Qasm2ExportError) {}
                     if (test !is null && test.size == 1) {
                         node = new ScheduleNode(LayerKind.choice);
                         node.keys = keys;
-                        node.wires = wires;
                         node.positiveGuard = true;
                         node.yes = schedule(selectArm(stmt, BigInt(1)), statics, true);
                         node.no = schedule(selectArm(stmt, BigInt(0)), statics, true);
+                        node.wires = scheduledWires(node.yes, node.no);
                     } else {
                         if (stmt.cases.length > 128) throw new AnalysisUnavailable();
                         auto fallback = schedule(stmt.alternative, statics, true);
                         foreach_reverse (candidate; stmt.cases) {
-                            spendSchedule(wires.length);
                             node = new ScheduleNode(LayerKind.choice);
                             node.keys = keys;
-                            node.wires = wires;
                             node.complexGuard = true;
                             node.yes = schedule(candidate.body, statics, true);
                             node.no = fallback;
+                            node.wires = scheduledWires(node.yes, node.no);
                             fallback = [node];
                         }
                     }
@@ -4027,10 +4039,11 @@ private class Frontend {
                     node.counts["delays"] = 1;
                     break;
                 case Op.box:
+                    auto contents = schedule(stmt.body, statics, arm);
                     auto boundary = new ScheduleNode(LayerKind.fence);
-                    boundary.wires = affected(stmt, true);
+                    boundary.wires = scheduledWires(contents);
                     output ~= boundary;
-                    output ~= schedule(stmt.body, statics, arm);
+                    output ~= contents;
                     output ~= boundary;
                     break;
                 case Op.gate:
@@ -4107,15 +4120,17 @@ private class Frontend {
                             node.keys = [bit.key];
                             node.positiveGuard = bit.positive;
                         } else binaryGuard(stmt.value, statics, node);
-                        node.wires = affected(stmt, true);
                         node.yes = schedule(stmt.body, statics, true);
                         node.no = schedule(stmt.alternative, statics, true);
+                        node.wires = scheduledWires(node.yes, node.no);
                     }
                     break;
                 case Op.for_:
-                    auto space = domain(stmt, statics, 64);
-                    if (!space.known || !space.complete || space.length > 64 || mayExit(stmt.body, false))
+                    if (!scheduleWork) throw new AnalysisUnavailable();
+                    auto space = domain(stmt, statics, scheduleWork);
+                    if (!space.known || !space.complete || space.length > scheduleWork || mayExit(stmt.body, false))
                         throw new AnalysisUnavailable();
+                    spendSchedule(cast(size_t)space.length);
                     auto iterator = destinations.get(stmt, null);
                     if (iterator is null && space.length) throw new AnalysisUnavailable();
                     foreach (i; 0 .. space.length) {
@@ -4126,9 +4141,10 @@ private class Frontend {
                     break;
                 case Op.while_:
                     auto proof = stmt in inductions;
-                    if (proof is null || proof.iterations.length > 64) throw new AnalysisUnavailable();
+                    if (proof is null || proof.iterations.length > scheduleWork) throw new AnalysisUnavailable();
                     auto counter = proof.counter;
                     auto iterations = proof.iterations;
+                    spendSchedule(cast(size_t)iterations.length);
                     foreach (i; 0 .. iterations.length) {
                         setIteration(statics, counter, iterations, i, stmt.span);
                         output ~= schedule(stmt.body[0 .. $-1], statics, arm);
