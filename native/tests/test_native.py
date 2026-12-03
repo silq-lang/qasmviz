@@ -662,6 +662,33 @@ for bit b in reversed { total = total*2 + int(b); if (b) { t q[2]; } b=false; }
         self.assertIn(result['run']['outputs']['total'], (2, 3))
         self.assertEqual(result['expected-counts']['t-count'], {'numerator': 3, 'denominator': 2})
 
+    def test_transpilation_specializes_register_and_angle_feedback(self):
+        source = HEADER + """qubit[4] q;
+x q[1]; bit[2] observed = measure q[0:1];
+let reversed = observed[1:-1:0];
+angle[3] theta = angle[3](uint[3](uint(reversed)));
+x q[2 + int(reversed[0])];
+p(theta) q[3];
+"""
+        result = json.loads(cli(source, '--clifford-t', '--run', '--dump', '--json').stdout)
+        state = result['run']['statevector'][0]
+        self.assertEqual(state['basis'], '0101')
+        self.assertAlmostEqual(state['re'], 2 ** -0.5)
+        self.assertAlmostEqual(state['im'], 2 ** -0.5)
+        self.assertIn('uint(bit[3](theta))', result['qasm3'])
+        replay = json.loads(cli(result['qasm3'], '--run', '--json').stdout)['statevector'][0]
+        self.assertEqual(replay['basis'], state['basis'])
+        self.assertAlmostEqual(replay['re'], state['re'])
+
+    def test_multiple_feedback_values_share_the_variant_budget(self):
+        source = HEADER + """qubit[4] q; bit a; bit b;
+x q[0]; a = measure q[0]; b = measure q[1];
+t q[2*int(a) + int(b)];
+"""
+        self.assertEqual(cli(source, '--clifford-t', '--max-loop-variants=4', '--dump').returncode, 0)
+        failed = cli(source, '--clifford-t', '--max-loop-variants=3', '--dump', check=False)
+        self.assertIn('--max-loop-variants', failed.stderr)
+
     def test_local_cliffords_and_swap_cannot_generate_cx(self):
         reply = cli(HEADER + 'qubit q; h q;', '--clifford-t-ext=[h,s,swap]', '--dump', check=False)
         self.assertEqual(reply.returncode, 2)
@@ -980,7 +1007,7 @@ if(b){t q[2];} if(c){t q[3];}"""
 
     def test_unsupported_synthesis_and_malformed_inputs_have_locations(self):
         for body, message in [
-            ('qubit q; float a; rz(a) q;', 'finite loop domain or one scalar bit'),
+                       ('qubit q; float a; rz(a) q;', 'finite classical domain'),
             ('qubit[2] q; cx q[0],q[0];', 'overlapping'),
             ('qubit[2] q; cx q,q[1];', 'overlapping'),
             ('qubit[2] q; x q[2];', 'out of range'),

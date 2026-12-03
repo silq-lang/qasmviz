@@ -150,6 +150,13 @@ private struct Induction {
     Domain iterations;
 }
 
+private struct GateDomain {
+    Binding binding;
+    ulong length;
+    string selector;
+    bool loopValues, boolean;
+}
+
 private class ArrayValue {
     Number*[] elements;
     bool needsCopy;
@@ -1255,14 +1262,15 @@ private class Frontend {
     Number* readBits(Binding view, size_t[] offsets, bool vector, Shot shot) {
         if (offsets.length > 4096) return null;
         BigInt value = BigInt(0);
+        auto specialized = shot is null && view.bitView.length && view.value !is null;
         foreach (i, offset; offsets) {
             auto address = bitAddress(view, offset);
             auto source = address.register_;
-            auto number = shot is null || source.immutableValue ? source.value : shot.values.get(source, null);
+            auto number = specialized ? view.value : shot is null || source.immutableValue ? source.value : shot.values.get(source, null);
             if (number is null) return null;
             if (shot !is null && !source.immutableValue &&
                 ((shot.knownBits.get(source, BigInt(0)) >> address.offset) & 1) == 0) return null;
-            value |= ((number.value.numerator >> address.offset) & 1) << i;
+            value |= ((number.value.numerator >> (specialized ? offset : address.offset)) & 1) << i;
         }
         auto result = Rational(value, BigInt(1));
         return vector ? new Number(result, false, false, true, offsets.length, double.nan, true) : new Number(result);
@@ -2286,32 +2294,26 @@ private class Frontend {
     }
 
     string specialize(Statement stmt, size_t copies, Binding[] runtime, ref Bound[string] counts) {
-        bool finiteIterator(Binding binding) {
-            return binding.iterator && integerType(binding.type) && binding.domain.known && binding.domain.complete;
-        }
-        auto bitCount = 0;
-        auto total = BigInt(1);
+        GateDomain[] domains;
+        ulong total = 1;
+        auto allowed = min(options.maxLoopVariants, 1_000_000);
         foreach (binding; runtime) {
-            if (finiteIterator(binding)) {
-                total *= binding.domain.length;
-            } else if (!binding.array && (binding.type == Type.bit || binding.type == Type.bool_) && ++bitCount == 1) {
-                total *= 2;
-            } else {
-                throw new SynthesisError(stmt.span, "gate needs a finite loop domain or one scalar bit");
-            }
+            auto domain = gateDomain(binding, stmt.span);
+            if (!domain.length) return "";
+            if (!(runtime.length == 1 && domain.boolean) && (variants >= allowed || domain.length > (allowed - variants) / total))
+                throw new SynthesisError(stmt.span, "gate specialization exceeds --max-loop-variants or one million cases");
+            total *= domain.length;
+            domains ~= domain;
         }
-        if (total == 0) return "";
-        if (bitCount < runtime.length) {
-            if (total + variants > options.maxLoopVariants || total > 1_000_000)
-                throw new SynthesisError(stmt.span, "loop specialization exceeds --max-loop-variants or one million cases");
-            variants += cast(size_t) total.toLong();
-        }
+        if (!(domains.length == 1 && domains[0].boolean)) variants += cast(size_t)total;
 
         string compile(size_t level, ref Bound[string] combined) {
-            if (level == runtime.length) return lower(stmt, copies, combined);
-            auto binding = runtime[level];
-            scope(exit) binding.value = null;
-            if (!finiteIterator(binding)) {
+            if (level == domains.length) return lower(stmt, copies, combined);
+            auto domain = domains[level];
+            auto binding = domain.binding;
+            auto previous = binding.value;
+            scope(exit) binding.value = previous;
+            if (domain.boolean) {
                 Bound[string] yes, no;
                 binding.value = new Number(Rational(1));
                 auto on = compile(level + 1, yes);
@@ -2324,9 +2326,14 @@ private class Frontend {
             struct Variant { BigInt value; string source; }
             Variant[] cases;
             bool[BigInt] seen;
-            foreach (i; 0 .. binding.domain.length) {
-                auto number = iteratorValue(binding, binding.domain.at(i), stmt.span);
-                auto value = number.value.numerator;
+            foreach (i; 0 .. domain.length) {
+                auto value = BigInt(i) - (binding.type == Type.int_ && !domain.loopValues ? domain.length / 2 : 0);
+                Number* number;
+                if (domain.loopValues) {
+                    number = iteratorValue(binding, binding.domain.at(i), stmt.span);
+                    value = number.value.numerator;
+                } else if (binding.type == Type.angle) number = fromAngleBits(value, binding.valueWidth);
+                else number = stored(binding, new Number(Rational(value, BigInt(1))));
                 if (value in seen) continue;
                 seen[value] = true;
                 binding.value = number;
@@ -2340,13 +2347,28 @@ private class Frontend {
                 if (choices.length == 1) return choices[0].source;
                 auto middle = choices.length / 2;
                 return format!"if (%s <= %s) {\n%s} else {\n%s}\n"(
-                    binding.name, choices[middle - 1].value,
+                    domain.selector, choices[middle - 1].value,
                     dispatch(choices[0 .. middle]), dispatch(choices[middle .. $]));
             }
             return dispatch(cases);
         }
 
         return compile(0, counts);
+    }
+
+    static GateDomain gateDomain(Binding binding, Span span) {
+        if (binding.iterator && integerType(binding.type) && binding.domain.known && binding.domain.complete)
+            return GateDomain(binding, binding.domain.length, binding.name, true);
+        if (!binding.array && (binding.type == Type.bit || binding.type == Type.bool_))
+            return GateDomain(binding, 2, binding.name, false, true);
+        auto width = binding.type == Type.bit ? binding.size : binding.valueWidth;
+        if (binding.dimensions.length || !width || width > 20 ||
+            ![Type.int_, Type.uint_, Type.bit, Type.angle].canFind(binding.type))
+            throw new SynthesisError(span, "gate needs a finite classical domain");
+        auto selector = binding.name;
+        if (binding.type == Type.bit) selector = "uint(" ~ selector ~ ")";
+        if (binding.type == Type.angle) selector = format!"uint(bit[%s](%s))"(width, selector);
+        return GateDomain(binding, 1UL << width, selector);
     }
 
     void validateBroadcast(Statement stmt, size_t copies) {
