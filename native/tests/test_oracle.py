@@ -16,6 +16,38 @@ from run_port_corpus import MANIFEST, run_case
 
 
 class OracleTests(unittest.TestCase):
+    def test_dense_simulation_preserves_controls_wire_order_and_phase(self):
+        from qiskit import QuantumCircuit
+        from qiskit.quantum_info import Statevector
+
+        source = '''OPENQASM 3.0; include "stdgates.inc";
+qubit[11] q; h q; ry(0.31) q[8]; cx q[9], q[2];
+iswap q[10], q[1]; negctrl @ gphase(pi/7) q[5];
+rxx(pi/6) q[7], q[3]; cp(pi/5) q[5], q[4];
+h q[3]; sx q[2]; gphase(pi/11);
+'''
+        result = subprocess.run([BINARY, '--run', '--json'], input=source, text=True,
+                                capture_output=True, check=True)
+        import json
+        native = np.zeros(1 << 11, dtype=complex)
+        for entry in json.loads(result.stdout)['statevector']:
+            native[int(entry['basis'][::-1], 2)] = complex(entry['re'], entry['im'])
+
+        reference = QuantumCircuit(11)
+        reference.h(range(11))
+        reference.ry(0.31, 8)
+        reference.cx(9, 2)
+        reference.iswap(10, 1)
+        reference.x(5)
+        reference.p(np.pi / 7, 5)
+        reference.x(5)
+        reference.rxx(np.pi / 6, 7, 3)
+        reference.cp(np.pi / 5, 5, 4)
+        reference.h(3)
+        reference.sx(2)
+        reference.global_phase = np.pi / 11
+        np.testing.assert_allclose(native, Statevector.from_instruction(reference).data, atol=2e-13, rtol=0)
+
     def test_supported_shared_conformance_cases(self):
         names = {
             'logical-output-wires', 'negative-controlled-phase', 'conditional-execution-bounds',

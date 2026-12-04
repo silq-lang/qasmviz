@@ -60,6 +60,17 @@ bits[1] = measure q[1]; score = int(bits) - 1;
                      ('--run', '--seed=4294967296')):
             self.assertEqual(cli(source, *args, check=False).returncode, 2)
 
+    def test_dense_measurement_collapses_and_resets_all_wires(self):
+        source = HEADER + '''qubit[12] q; bit[12] before; bit[12] after;
+h q; before = measure q; reset q; after = measure q; gphase(pi/2);
+'''
+        report = json.loads(cli(source, '--run', '--seed=29', '--json').stdout)
+        self.assertEqual(report['clbits'][:12], '0' * 12)
+        self.assertGreater(report['clbits'][12:].count('1'), 0)
+        [state] = report['statevector']
+        self.assertEqual(state['basis'], '0' * 12)
+        self.assertAlmostEqual(complex(state['re'], state['im']), 1j)
+
     def test_inputs_specialize_rotations_and_simulation_returns_typed_outputs(self):
         source = HEADER + """input float[64] theta; input bool flip;
 output int[16] score; output bit[2] readout; output bool marked;
