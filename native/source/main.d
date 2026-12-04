@@ -144,6 +144,10 @@ int main(string[] args) {
         if (!paths.length) paths = ["-"];
         const selectedOutput = options.show || dump || options.dump2 || options.simulate || cost || json;
         options.defaultShow = !selectedOutput && paths.length == 1;
+        const withCosts = !noCost && (cost || !selectedOutput ||
+            (json ? !dump && !options.dump2 && !options.simulate && !options.show : options.show));
+        options.skipCosts = !withCosts;
+        options.skipQasm3 = !dump;
         if (options.folding == 0) {
             try { options.folding = to!long(environment.get("COLUMNS", "80")); }
             catch (Exception) { options.folding = 80; }
@@ -159,8 +163,6 @@ int main(string[] args) {
                 source = buffer.data;
             } else source = readText(path);
             auto result = analyze(resolveIncludes(parse(source), path), options);
-            const withCosts = !noCost && (cost || !selectedOutput ||
-                (json ? !dump && !options.dump2 && !options.simulate && !options.show : options.show));
             if (json) {
                 auto obj = result.json(withCosts, dump);
                 if (options.show) obj["diagram"] = JSONValue(result.diagram);

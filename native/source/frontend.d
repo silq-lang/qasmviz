@@ -375,6 +375,7 @@ private class Shot {
 
 struct Options {
     bool cliffordT, simulate, dump2, show, defaultShow, noCancelSwaps, legacyU;
+    bool skipCosts, skipQasm3;
     long folding = -1;
     CliffordBasis basis;
     NativeTarget hardware;
@@ -550,14 +551,24 @@ private class Frontend {
         }
         logicalWidth = result.width;
         if (options.hardware.layout !is null) result.width = options.hardware.layout.width;
-        if (result.width == 1 || canTerminate) countBasedDepthBounds(result.width == 1);
+        if (!options.skipCosts && (result.width == 1 || canTerminate)) countBasedDepthBounds(result.width == 1);
         analyzeDepth();
-        if (result.dynamic && !options.hardware.flag.length && !opaquePulses && needsExpectationProof()) {
+        if (!options.skipCosts && result.dynamic && !options.hardware.flag.length && !opaquePulses && needsExpectationProof()) {
             auto footprint = result.width <= ExactVector.maxQubits ? size_t.max : quantumFootprint();
             if (result.width <= ExactVector.maxQubits || footprint <= ExactVector.maxQubits)
                 analyzeExpectations(footprint);
         }
         if (options.simulate) result.run = simulate();
+        if (!options.skipQasm3) result.qasm = exportQasm3();
+        if (options.dump2) result.qasm2 = exportQasm2();
+        if (options.show || options.defaultShow) {
+            try { result.diagram = draw(); }
+            catch (DrawingUnavailable exc) { if (options.show) throw exc; }
+        }
+        return result;
+    }
+
+    string exportQasm3() {
         auto buffer = appender!string;
         if (!program.headerEnd) buffer.put(program.versionHeader());
         size_t cursor;
@@ -584,13 +595,7 @@ private class Frontend {
             cursor = edit.span.end;
         }
         buffer.put(program.source[cursor .. $]);
-        result.qasm = buffer.data;
-        if (options.dump2) result.qasm2 = exportQasm2();
-        if (options.show || options.defaultShow) {
-            try { result.diagram = draw(); }
-            catch (DrawingUnavailable exc) { if (options.show) throw exc; }
-        }
-        return result;
+        return buffer.data;
     }
 
     Wire scalarWire(Reference operand, Shot statics) {
@@ -6674,6 +6679,8 @@ private class Frontend {
         try {
             scheduleWork = sourceWork(4096, 16);
             auto nodes = schedule(program.statements, new Shot());
+            // The traversal also validates statically known loop operands.
+            if (options.skipCosts) return;
             Clock lower, upper;
             lower.visit(nodes, false);
             upper.visit(nodes, true);
