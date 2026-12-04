@@ -921,6 +921,26 @@ if (b) { ctrl(3) @ x q[0],q[1],q[2],q[3]; }"""
             failed = cli('', '--dump', str(source), check=False)
             self.assertIn('recursive include', failed.stderr)
 
+    def test_include_directories_follow_local_files_and_keep_nested_context(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first, second, sources = (root / name for name in ('first', 'second', 'sources'))
+            for folder in (first, second, sources):
+                folder.mkdir()
+            (first / 'shared.inc').write_text('include "local.inc"; gate prepare a { flip a; }')
+            (first / 'local.inc').write_text('gate flip a { x a; }')
+            (second / 'shared.inc').write_text('gate prepare a { id a; }')
+            source = HEADER + 'include "shared.inc"; qubit q; prepare q;'
+            path = sources / 'main.qasm'
+            path.write_text(source)
+            flags = ('-I' + str(first), '--include-dir', str(second), '--run', '--json')
+            result = json.loads(cli('', *flags, str(path)).stdout)
+            self.assertEqual(result['statevector'][0]['basis'], '1')
+            self.assertEqual(json.loads(cli(source, *flags).stdout), result)
+            (sources / 'shared.inc').write_text('gate prepare a { z a; }')
+            local = json.loads(cli('', *flags, str(path)).stdout)
+            self.assertEqual(local['statevector'][0]['basis'], '0')
+
     def test_integer_feedback_is_preserved_while_quantum_ops_are_lowered(self):
         source = (ROOT / 'tests/conformance/classical-dataflow.qasm').read_text()
         out = json.loads(cli(source, '--clifford-t', '--json', '--dump', '--cost').stdout)

@@ -2,14 +2,15 @@ module includes;
 
 import optimize : Edit, applyEdits;
 import syntax : Diagnostic, Op, Program, parse;
-import std.file : getcwd, readText;
-import std.path : absolutePath, buildNormalizedPath, dirName;
+import std.file : exists, getcwd, readText;
+import std.path : absolutePath, buildNormalizedPath, dirName, isAbsolute;
 import std.algorithm : canFind;
 
 /// Load the include tree once, then return a self-contained source program.
-Program resolveIncludes(Program root, string filename) {
+Program resolveIncludes(Program root, string filename, string[] directories = null) {
     IncludeLoader loader;
     loader.qasm2 = root.qasm2;
+    foreach (path; directories) loader.directories ~= buildNormalizedPath(path.absolutePath());
     auto directory = filename == "-" ? getcwd() : filename.absolutePath().dirName();
     if (filename != "-") loader.active ~= buildNormalizedPath(filename.absolutePath());
     auto source = loader.expand(root, directory);
@@ -19,6 +20,7 @@ Program resolveIncludes(Program root, string filename) {
 private struct IncludeLoader {
     bool qasm2;
     bool hasStandard;
+    string[] directories;
     string[] active;
     size_t bytesRead;
 
@@ -42,7 +44,7 @@ private struct IncludeLoader {
             }
             if (stmt.annotations.length)
                 throw new Diagnostic(stmt.span, "expanding a relative include cannot preserve its annotation");
-            auto path = buildNormalizedPath(name.absolutePath(directory));
+            auto path = locate(name, directory);
             if (active.canFind(path)) throw new Diagnostic(stmt.span, "recursive include of " ~ path);
             if (active.length >= 64) throw new Diagnostic(stmt.span, "includes exceed 64 levels");
             active ~= path;
@@ -60,5 +62,15 @@ private struct IncludeLoader {
             edits ~= Edit(stmt.span, "\n" ~ replacement ~ "\n");
         }
         return edits.length ? applyEdits(current.source, edits) : current.source;
+    }
+
+    string locate(string name, string relativeTo) {
+        auto local = buildNormalizedPath(name.absolutePath(relativeTo));
+        if (name.isAbsolute || !directories.length || local.exists) return local;
+        foreach (directory; directories) {
+            auto candidate = buildNormalizedPath(name.absolutePath(directory));
+            if (candidate.exists) return candidate;
+        }
+        return local;
     }
 }

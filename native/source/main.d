@@ -27,10 +27,14 @@ int main(string[] args) {
         Options options;
         string hostLibrary;
         bool loopLimit, epsilonSet;
-        string[] paths;
+        string[] paths, includeDirectories;
         for (size_t i = 1; i < args.length; ++i) {
             auto arg = args[i];
             if (!positional && arg.length > 1 && arg[0] == '-') {
+                if (arg.length > 2 && arg[0 .. 2] == "-I" && arg[2] != '=') {
+                    includeDirectories ~= arg[2 .. $];
+                    continue;
+                }
                 auto split = arg.indexOf('=');
                 auto flag = split < 0 ? arg : arg[0 .. split];
                 string value() {
@@ -53,6 +57,7 @@ int main(string[] args) {
                         writeln("--clifford-t lowers supported operations to Clifford+T.");
                         writeln("--eps sets the error budget per approximated Rz rotation (default 1e-10).");
                         writeln("--input NAME=VALUE binds an OpenQASM input for simulation or specialization.");
+                        writeln("-I DIR, --include-dir DIR add a directory to the OpenQASM include search.");
                         writeln("--run prints one trajectory. --shots N counts classical outcomes over N trajectories.");
                         writeln("--seed N sets the simulation seed (an unsigned 32-bit integer).");
                         writeln("--host-library FILE provides OpenQASM extern implementations and calibration models.");
@@ -93,6 +98,11 @@ int main(string[] args) {
                         break;
                     case "--width": options.maxWidth = positive(); break;
                     case "--max-inline-statements": options.maxInlineStatements = positive(); break;
+                    case "-I", "--include-dir":
+                        auto directory = value();
+                        if (!directory.length) throw new Exception(flag ~ " requires an include directory");
+                        includeDirectories ~= directory;
+                        break;
                     case "--input":
                         auto assignment = value();
                         auto equals = assignment.indexOf('=');
@@ -174,7 +184,7 @@ int main(string[] args) {
                 foreach (line; stdin.byLine(Yes.keepTerminator)) buffer.put(line);
                 source = buffer.data;
             } else source = readText(path);
-            auto result = analyze(resolveIncludes(parse(source), path), options);
+            auto result = analyze(resolveIncludes(parse(source), path, includeDirectories), options);
             if (json) {
                 auto obj = result.json(withCosts, dump);
                 if (options.show) obj["diagram"] = JSONValue(result.diagram);
