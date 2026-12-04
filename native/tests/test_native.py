@@ -2597,6 +2597,31 @@ h q[0]; b = measure q[0]; h q[0];"""
             self.assertIn('h q[0]; b = measure q[0]; h q[0];', result['qasm3'])
         self.assertEqual(counts, [(10, 2), (8, 2), (4, 2), (3, 0)])
 
+    def test_clifford_t_folds_phases_on_matching_parities(self):
+        gadget = """x q[1]; p(0.7853981633974483) q[1]; cx q[0],q[1]; p(-0.7853981633974483) q[1];
+x q[1]; p(0.7853981633974483) q[1]; cx q[0],q[1]; p(-0.7853981633974483) q[1];"""
+        cases = (
+            (gadget, 4, 0),
+            ('t q[1]; x q[1]; t q[1];', 2, 0),
+            ('t q[1]; cx q[0],q[1]; tdg q[1];', 2, 2),
+            ('t q[1]; x q[1]; barrier q[1]; t q[1];', 2, 2),
+        )
+        for gates, original, optimized in cases:
+            with self.subTest(gates=gates):
+                source = HEADER + 'qubit[2] q; h q; ' + gates
+                args = ('--clifford-t', '--cost', '--run', '--json')
+                before = json.loads(cli(source, *args, '--opt=0').stdout)
+                after = json.loads(cli(source, *args, '--opt=3').stdout)
+                for result, count in ((before, original), (after, optimized)):
+                    self.assertEqual(result['t-count'], {'lower': count, 'upper': count})
+                    self.assertEqual(result['t-depth'], count)
+                before_state = before['run']['statevector']
+                after_state = after['run']['statevector']
+                self.assertEqual([entry['basis'] for entry in before_state], [entry['basis'] for entry in after_state])
+                for expected, actual in zip(before_state, after_state):
+                    self.assertAlmostEqual(expected['re'], actual['re'], places=12)
+                    self.assertAlmostEqual(expected['im'], actual['im'], places=12)
+
     def test_swap_prepass_preserves_feedback_and_final_wire_order(self):
         source = HEADER + """qubit[3] q; bit b;
 x q[0]; b = measure q[0]; if (b) { x q[1]; }

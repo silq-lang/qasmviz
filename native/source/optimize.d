@@ -120,7 +120,52 @@ private bool merge(ref GateSite left, GateSite right, out bool identity) {
     return true;
 }
 
+private bool tPhase(GateSite site, out Rational angle) {
+    if (site.wires.length != 1 || !asPhase(site) || site.arguments.length != 1 || !site.arguments[0].exact)
+        return false;
+    angle = site.arguments[0].turnsOfPi;
+    return angle.denominator == 4;
+}
+
+private size_t foldTPhase(GateSite[] pending, GateSite current, out bool identity, out string scalar) {
+    Rational angle;
+    if (!tPhase(current, angle)) return pending.length;
+
+    // Track the later phase's qubit as a parity of the earlier qubits.
+    // On a complemented parity, P(a) becomes P(-a) with scalar exp(i*a).
+    bool[size_t] parity;
+    parity[current.wires[0].id] = true;
+    bool inverted;
+    foreach_reverse (i, ref previous; pending) {
+        if (previous.name == "cx") {
+            if (previous.wires[1].id in parity) {
+                auto control = previous.wires[0].id;
+                if (!parity.remove(control)) parity[control] = true;
+            }
+            continue;
+        }
+        if (!previous.wires.canFind!(wire => (wire.id in parity) !is null)) continue;
+        if (previous.name == "x") {
+            inverted = !inverted;
+            continue;
+        }
+        Rational earlier;
+        if (parity.length == 1 && tPhase(previous, earlier)) {
+            auto combined = Angle(earlier + (inverted ? -angle : angle)).reduced(2);
+            identity = combined.turnsOfPi.isZero();
+            previous.name = "p";
+            previous.arguments = [combined];
+            if (inverted) scalar = "gphase(" ~ angle.piText().replace("pi", piLiteral) ~ ");";
+            return i;
+        }
+        if (!["p", "u1", "z", "s", "sdg", "t", "tdg", "rz", "cz", "cp", "cu1", "crz", "rzz"].canFind(previous.name))
+            break;
+    }
+    return pending.length;
+}
+
 Edit[] simplifyGates(Program program, uint level, scope GateSite delegate(Statement) site,
+                     bool cliffordT,
                      scope bool delegate(ref GateSite, GateSite) rebase = null) {
     Edit[Statement] changes;
     const window = level == 1 ? 1 : 12;
@@ -139,26 +184,30 @@ Edit[] simplifyGates(Program program, uint level, scope GateSite delegate(Statem
                 changes[stmt] = Edit(stmt.span, stmt.needsBraces ? "{\n}" : "");
                 continue;
             }
-            bool handled;
+            size_t match = pending.length;
+            bool identity;
             foreach_reverse (i, ref previous; pending) {
                 if (!current.overlaps(previous)) continue;
                 if (current.sameOperands(previous)) {
-                    bool identity = inversePair(previous, current);
+                    identity = inversePair(previous, current);
                     if (identity || level == 3 && (merge(previous, current, identity) ||
-                        rebase !is null && current.wires.length == 1 && rebase(previous, current))) {
-                        changes[stmt] = Edit(stmt.span, "");
-                        auto earlier = previous.statement;
-                        changes[earlier] = Edit(earlier.span, identity ? "" : previous.source(program.source));
-                        if (identity) pending = pending[0 .. i] ~ pending[i+1 .. $];
-                        handled = true;
-                    }
+                        rebase !is null && current.wires.length == 1 && rebase(previous, current))) match = i;
                 }
                 break;
             }
-            if (!handled) {
-                if (pending.length == window) pending = pending[1 .. $];
-                pending ~= current;
+            string scalar;
+            if (match == pending.length && cliffordT && level == 3)
+                match = foldTPhase(pending, current, identity, scalar);
+            if (match < pending.length) {
+                auto previous = pending[match];
+                auto earlier = previous.statement;
+                changes[earlier] = Edit(earlier.span, identity ? "" : previous.source(program.source));
+                changes[stmt] = Edit(stmt.span, scalar);
+                if (identity) pending = pending[0 .. match] ~ pending[match+1 .. $];
+                continue;
             }
+            if (pending.length == window) pending = pending[1 .. $];
+            pending ~= current;
         }
     }
     block(program.statements);

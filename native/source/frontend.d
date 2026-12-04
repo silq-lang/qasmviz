@@ -545,7 +545,7 @@ private class Frontend {
         }
         if (!optimizedSource && targeted && options.optimization) {
             auto statics = new Shot();
-            auto changes = simplifyGates(program, options.optimization, (stmt) => gateSite(stmt, statics),
+            auto changes = simplifyGates(program, options.optimization, (stmt) => gateSite(stmt, statics), cliffordT,
                                          options.hardware.flag.length ? &mergeHardwareSingles : null);
             if (changes.length) {
                 auto next = options;
