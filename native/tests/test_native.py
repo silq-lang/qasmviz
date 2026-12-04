@@ -24,6 +24,42 @@ def host_option(directory, plugin):
 
 
 class NativeTests(unittest.TestCase):
+    def test_seeded_shots_report_correlated_bits_and_typed_results(self):
+        source = HEADER + """qubit[2] q; output bit[2] bits; output int[8] score;
+h q[0]; bits[0] = measure q[0];
+if (bits[0]) { x q[1]; }
+bits[1] = measure q[1]; score = int(bits) - 1;
+"""
+        args = ('--shots=256', '--seed=17', '--json')
+        reply = cli(source, *args)
+        self.assertEqual(cli(source, *args).stdout, reply.stdout)
+        report = json.loads(reply.stdout)
+        self.assertEqual(report['shots'], 256)
+        self.assertEqual(set(report['counts']), {'00', '11'})
+        self.assertEqual(sum(report['counts'].values()), 256)
+        self.assertTrue(96 < report['counts']['11'] < 160)
+        self.assertEqual(report['outcomes'], [
+            {'clbits': bits, 'outputs': {'bits': bits, 'score': score}, 'count': report['counts'][bits]}
+            for bits, score in (('00', -1), ('11', 2))
+        ])
+        single = json.loads(cli(source, '--run', '--seed=17', '--json').stdout)
+        first = json.loads(cli(source, '--shots=1', '--seed=17', '--json').stdout)
+        self.assertEqual(first['counts'], {single['clbits']: 1})
+        self.assertEqual(first['outcomes'][0]['outputs'], single['outputs'])
+        combined = json.loads(cli(source, '--shots=1', '--seed=17', '--json', '--dump', '--cost').stdout)
+        self.assertEqual(combined['run'], first)
+        self.assertEqual(combined['measurements'], {'lower': 2, 'upper': 2})
+        self.assertIn('OPENQASM 3.0', combined['qasm3'])
+
+    def test_sampling_without_bit_registers_and_seed_validation(self):
+        source = HEADER + 'qubit q; x q;'
+        self.assertEqual(json.loads(cli(source, '--shots', '3', '--json').stdout),
+                         {'shots': 3, 'counts': {'': 3}})
+        self.assertIn('(no classical bits): 3', cli(source, '--shots=3').stdout)
+        for args in (('--shots=0',), ('--seed=1',), ('--shots=1', '--seed=-1'),
+                     ('--run', '--seed=4294967296')):
+            self.assertEqual(cli(source, *args, check=False).returncode, 2)
+
     def test_inputs_specialize_rotations_and_simulation_returns_typed_outputs(self):
         source = HEADER + """input float[64] theta; input bool flip;
 output int[16] score; output bit[2] readout; output bool marked;

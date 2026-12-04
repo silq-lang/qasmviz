@@ -33,6 +33,8 @@ import std.conv : to;
 import std.format : format;
 import std.json : JSONType, JSONValue;
 import std.math : PI, abs, ceil, isFinite, isNaN, log2, round, signbit;
+import std.random : unpredictableSeed;
+import std.typecons : Nullable;
 
 struct Bound {
     ulong lower, upper;
@@ -383,6 +385,8 @@ struct Options {
     size_t maxInlineStatements = 10_000;
     size_t maxWidth;
     uint optimization = 3;
+    size_t shots;
+    Nullable!uint seed;
     double epsilon = 1e-10;
     string[string] inputs;
     HostLibrary host;
@@ -7941,23 +7945,79 @@ private class Frontend {
         if (includeT && (name == "t" || name == "tdg")) ++shot.counts["t-count"];
     }
 
-    JSONValue simulate() {
+    Shot executeShot(Statevector state) {
         auto shot = new Shot();
-        shot.simulation = newStatevector(logicalWidth);
+        shot.simulation = state;
         executionBudget = new ProofBudget(sourceWork(65_536, 16));
         try {
             execute(program.statements, [shot]);
         } catch (AnalysisUnavailable) {
             throw new Exception("--run reached an unsupported classical expression or exceeded its execution budget");
         }
+        return shot;
+    }
+
+    string shotBits(Shot shot) {
         auto bits = appender!string();
         foreach_reverse (binding; bitRegisters) bits.put(bitText(binding, shot));
-        auto report = JSONValue(["clbits": bits.data.length ? JSONValue(bits.data) : JSONValue(null),
-                                 "statevector": shot.simulation.json(result.width)]);
+        return bits.data;
+    }
+
+    JSONValue shotOutputs(Shot shot) {
+        JSONValue[string] outputs;
+        foreach (binding; outputRegisters) outputs[binding.name] = outputValue(binding, shot);
+        return JSONValue(outputs);
+    }
+
+    JSONValue simulate() {
+        auto state = newStatevector(logicalWidth, options.seed.isNull ? unpredictableSeed : options.seed.get);
+        if (options.shots) return sample(state);
+        auto shot = executeShot(state);
+        auto bits = shotBits(shot);
+        auto report = JSONValue(["clbits": bits.length ? JSONValue(bits) : JSONValue(null),
+                                 "statevector": state.json(result.width)]);
+        if (outputRegisters.length) report["outputs"] = shotOutputs(shot);
+        return report;
+    }
+
+    JSONValue sample(Statevector state) {
+        struct Outcome { JSONValue data; size_t count; }
+        Outcome[string] outcomes;
+        size_t[string] counts;
+        size_t outputBytes;
+        void account(size_t size) {
+            enum limit = 100_000_000;
+            if (size > limit - outputBytes) throw new Exception("sampled outcomes exceed the output size limit");
+            outputBytes += size;
+        }
+        foreach (i; 0 .. options.shots) {
+            if (i) state.restart();
+            auto shot = executeShot(state);
+            auto bits = shotBits(shot);
+            if (bits !in counts) account(bits.length + 1);
+            ++counts[bits];
+            if (outputRegisters.length) {
+                auto data = JSONValue(["clbits": bits.length ? JSONValue(bits) : JSONValue(null),
+                                       "outputs": shotOutputs(shot)]);
+                auto key = data.toString();
+                if (auto group = key in outcomes) ++group.count;
+                else {
+                    account(key.length);
+                    outcomes[key] = Outcome(data, 1);
+                }
+            }
+        }
+        auto report = JSONValue(["shots": JSONValue(options.shots), "counts": JSONValue(counts)]);
         if (outputRegisters.length) {
-            JSONValue[string] outputs;
-            foreach (binding; outputRegisters) outputs[binding.name] = outputValue(binding, shot);
-            report["outputs"] = JSONValue(outputs);
+            JSONValue[] groups;
+            auto keys = outcomes.keys;
+            keys.sort();
+            foreach (key; keys) {
+                auto group = outcomes[key];
+                group.data["count"] = JSONValue(group.count);
+                groups ~= group.data;
+            }
+            report["outcomes"] = JSONValue(groups);
         }
         return report;
     }

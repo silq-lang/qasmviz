@@ -6,19 +6,20 @@ import std.algorithm : sort;
 import std.bigint : BigInt;
 import std.json : JSONValue;
 import std.math : sqrt;
-import std.random : Random, uniform, unpredictableSeed;
+import std.random : Random, uniform;
 
 interface Statevector {
     void gate(string name, size_t[] wires, double[] args = null, string modifier = "");
     void gate(Matrix matrix, size_t[] wires, string modifier);
     bool measure(size_t wire);
     void reset(size_t wire);
+    void restart();
     JSONValue json(size_t outputWidth);
 }
 
-Statevector newStatevector(size_t width) {
-    if (width <= ulong.sizeof * 8) return new SparseState!ulong(width);
-    return new SparseState!BigInt(width);
+Statevector newStatevector(size_t width, uint seed) {
+    if (width <= ulong.sizeof * 8) return new SparseState!ulong(width, seed);
+    return new SparseState!BigInt(width, seed);
 }
 
 private final class SparseState(Word) : Statevector {
@@ -26,9 +27,15 @@ private final class SparseState(Word) : Statevector {
     private size_t width, work;
     private Random random;
 
-    this(size_t width) {
+    this(size_t width, uint seed) {
         this.width = width;
-        random.seed(unpredictableSeed);
+        random.seed(seed);
+        restart();
+    }
+
+    void restart() {
+        work = 0;
+        amplitudes = null;
         amplitudes[integer(0)] = Complex64(1, 0);
     }
 

@@ -48,11 +48,13 @@ int main(string[] args) {
                 switch (flag) {
                     case "--": positional = true; break;
                     case "-h", "--help":
-                        writeln("Usage: qasmviz [TARGET] [--show] [--dump] [--dump2] [--cost] [--run] [--json] [FILE ...]");
+                        writeln("Usage: qasmviz [TARGET] [--show] [--dump] [--dump2] [--cost] [--run | --shots N] [--json] [FILE ...]");
                         writeln("Read OpenQASM 3 from FILE or stdin and report execution-count bounds.");
                         writeln("--clifford-t lowers supported operations to Clifford+T.");
                         writeln("--eps sets the error budget per approximated Rz rotation (default 1e-10).");
                         writeln("--input NAME=VALUE binds an OpenQASM input for simulation or specialization.");
+                        writeln("--run prints one trajectory. --shots N counts classical outcomes over N trajectories.");
+                        writeln("--seed N sets the simulation seed (an unsigned 32-bit integer).");
                         writeln("--host-library FILE provides OpenQASM extern implementations and calibration models.");
                         writeln("--legacy-u interprets OpenQASM 3 U with the OpenQASM 2 and Qiskit phase convention.");
                         writeln("Approximate synthesis: ", hasGridSynth ? "available" : "build with GRIDSYNTH=1");
@@ -128,6 +130,15 @@ int main(string[] args) {
                     case "--dump": dump = true; break;
                     case "--dump2": options.dump2 = true; break;
                     case "--run": options.simulate = true; break;
+                    case "--shots":
+                        options.shots = positive();
+                        options.simulate = true;
+                        break;
+                    case "--seed":
+                        auto seed = value();
+                        try { options.seed = to!uint(seed); }
+                        catch (Exception) { throw new Exception("--seed requires an unsigned 32-bit integer"); }
+                        break;
                     case "--cost": cost = true; break;
                     case "--no-cost": noCost = true; break;
                     case "--json": json = true; break;
@@ -139,6 +150,7 @@ int main(string[] args) {
         }
         if (epsilonSet && !options.cliffordT) throw new Exception("--eps requires --clifford-t");
         if (loopLimit && !options.cliffordT) throw new Exception("--max-loop-variants requires --clifford-t");
+        if (!options.seed.isNull && !options.simulate) throw new Exception("--seed requires --run or --shots");
         if (hostLibrary.length) options.host = new HostLibrary(hostLibrary);
         scope(exit) if (options.host !is null) options.host.close();
         if (!paths.length) paths = ["-"];
@@ -183,14 +195,7 @@ int main(string[] args) {
             }
             if (options.dump2) write(result.qasm2);
             if (withCosts) printCosts(result);
-            if (options.simulate) {
-                if (result.run["clbits"].type == JSONType.string)
-                    writeln("classical bits: ", result.run["clbits"].str);
-                foreach (entry; result.run["statevector"].array)
-                    writeln(format!"%.12g %+.12gi |%s⟩"(entry["re"].floating,
-                                                           entry["im"].floating, entry["basis"].str));
-                if (auto outputs = "outputs" in result.run) writeln(outputs.toPrettyString());
-            }
+            if (options.simulate) printSimulation(result.run);
         }
         if (json) writeln((paths.length == 1 ? results[0] : JSONValue(results)).toPrettyString());
         return 0;
@@ -198,6 +203,23 @@ int main(string[] args) {
         stderr.writeln(filename, ":", exc.msg);
         return 2;
     }
+}
+
+private void printSimulation(JSONValue result) {
+    if (auto shots = "shots" in result) {
+        writeln("shots: ", shots.uinteger);
+        auto counts = result["counts"].object;
+        auto outcomes = counts.keys;
+        outcomes.sort();
+        foreach (bits; outcomes) writeln(bits.length ? bits : "(no classical bits)", ": ", counts[bits].uinteger);
+        if (auto outputs = "outcomes" in result) writeln(outputs.toPrettyString());
+        return;
+    }
+    if (result["clbits"].type == JSONType.string)
+        writeln("classical bits: ", result["clbits"].str);
+    foreach (entry; result["statevector"].array)
+        writeln(format!"%.12g %+.12gi |%s⟩"(entry["re"].floating, entry["im"].floating, entry["basis"].str));
+    if (auto outputs = "outputs" in result) writeln(outputs.toPrettyString());
 }
 
 private string interval(Bound bounds) {
