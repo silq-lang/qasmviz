@@ -2974,6 +2974,69 @@ shift(int(m)) $1;
                     self.assertEqual(a['basis'], b['basis'])
                     self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']))
 
+    def test_host_models_lower_named_typed_readouts(self):
+        if not which('cc'):
+            self.skipTest('C compiler required for a test pulse library')
+        plugin = r'''
+#include "qasmviz_host.h"
+#include <string.h>
+int qasmviz_pulse_call_v1(const char *name, const char *context, const char **reply, size_t *size) {
+    if (!strstr(context, "\"kind\":\"readout\"") && !strstr(context, "\"kind\":\"readout-lowering\"")) return 1;
+    if (!strcmp(name, "score_readout")) {
+        *reply = "{\"unitary\":[[{\"re\":0,\"im\":0},{\"re\":1,\"im\":0}],"
+                 "[{\"re\":1,\"im\":0},{\"re\":0,\"im\":0}]],"
+                 "\"measurement\":{\"operand\":0,\"zero\":-5,\"one\":3}}";
+    } else if (!strcmp(name, "signal_readout")) {
+        *reply = "{\"unitary\":null,\"measurement\":{\"operand\":1,"
+                 "\"zero\":{\"re\":1,\"im\":-0.5},\"one\":{\"re\":-3,\"im\":0.25}}}";
+    } else if (!strcmp(name, "flag_readout")) {
+        *reply = "{\"unitary\":null,\"result\":true}";
+    } else {
+        *reply = "{\"unitary\":null,\"measurement\":{\"operand\":0,\"zero\":\"01\",\"one\":\"10\"}}";
+    }
+    *size = strlen(*reply);
+    return 0;
+}
+'''
+        source = HEADER + """defcalgrammar "device";
+defcal score_readout $0 -> int[8] {}
+defcal signal_readout $2, $1 -> complex[float[32]] {}
+defcal flag_readout $0 -> bool {}
+input bool flip;
+output int[16] score;
+output complex[float[32]] signal;
+output bool flag;
+if (flip) { x $0; x $1; }
+int[8] sampled = score_readout $0;
+score = sampled + 2;
+signal_readout $2, $1 -> signal;
+flag = flag_readout $0;
+if (flag && (score < 0 || imag(signal) < 0.0)) { t $2; x $2; }
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            host = host_option(directory, plugin)
+            for target in ('--clifford-t', '--cx-u'):
+                report = json.loads(cli(source, host, target, '--dump', '--cost', '--json').stdout)
+                self.assertEqual(report['measurements'], {'lower': 2, 'upper': 2})
+                self.assertIn('measure $1', report['qasm3'])
+                self.assertNotIn('sampled = score_readout', report['qasm3'])
+                for flip in ('true', 'false'):
+                    args = ('--input=flip=' + flip, '--run', '--json')
+                    expected = json.loads(cli(source, host, *args).stdout)
+                    lowered = json.loads(cli(report['qasm3'], *args).stdout)
+                    self.assertEqual(lowered['outputs'], expected['outputs'])
+                    for a, b in zip(expected['statevector'], lowered['statevector'], strict=True):
+                        self.assertEqual(a['basis'], b['basis'])
+                        self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']))
+            broadcast = HEADER + '''defcal read_pair q -> bit[2] {}
+qubit[2] q; output bit[4] b; x q[1]; b = read_pair q;
+'''
+            expected = json.loads(cli(broadcast, host, '--run', '--json').stdout)
+            lowered = cli(broadcast, host, '--clifford-t', '--dump').stdout
+            actual = json.loads(cli(lowered, '--run', '--json').stdout)
+            self.assertEqual(actual['outputs'], expected['outputs'])
+            self.assertEqual(actual['outputs'], {'b': '1001'})
+
     def test_host_pulse_models_return_typed_readouts_and_feed_back(self):
         if not which('cc'):
             self.skipTest('C compiler required for a test pulse library')

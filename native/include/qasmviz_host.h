@@ -52,6 +52,9 @@ int qasmviz_host_call_v1(const char *name, const char *arguments,
  * A compile-time lowering query uses kind "unitary". This query has no
  * execution effects and returns the unitary for static arguments, operands,
  * and duration.
+ * A compile-time named readout query uses kind "readout-lowering" with static
+ * arguments and operands. It uses the readout reply format above. Return
+ * the model without sampling a measurement or mutating host state.
  * The status and reply buffer follow the extern convention.
  */
 int qasmviz_pulse_call_v1(const char *name, const char *context,

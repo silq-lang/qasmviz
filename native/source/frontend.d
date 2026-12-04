@@ -2351,6 +2351,10 @@ private class Frontend {
         foreach (match; matches)
             if (type != match.result.type)
                 throw new Diagnostic(call.span, "assignment target must match its calibration return type");
+        if (targeted && hasPulseModel()) {
+            rotationEdits ~= Edit(stmt.span, compilePulseReadout(stmt));
+            return;
+        }
         if (targeted || options.simulate && !hasPulseModel())
             throw new Diagnostic(call.span, "calibration " ~ call.text ~ " requires its pulse backend");
         opaquePulses = result.dynamic = true;
@@ -7588,12 +7592,39 @@ private class Frontend {
         return value;
     }
 
+    void beginPulseLowering() {
+        if (pulseLoweringBudget is null) pulseLoweringBudget = new ProofBudget(sourceWork(65_536, 16));
+    }
+
+    void appendPulseUnitary(ref typeof(appender!string()) source, JSONValue reply, Wire[] wires, Span span) {
+        auto matrix = pulseUnitary(reply, wires.length, span, pulseLoweringBudget);
+        if (!matrix.size) return;
+        lowerMatrix(matrix, "", wires, options.maxInlineStatements, span, (name, modifier, angles, selected) {
+            pulseLoweringBudget.spend(1);
+            if (modifier.length) source.put(modifier ~ " @ ");
+            source.put(name);
+            if (angles.length) {
+                string[] values;
+                foreach (angle; angles)
+                    values ~= angle.exact ? unshadowedPhase(angle.turnsOfPi.piText()) :
+                              format!"%.17g"(angle.radians);
+                source.put("(" ~ values.join(", ") ~ ")");
+            }
+            if (selected.length) {
+                string[] operands_;
+                foreach (wire; selected) operands_ ~= wire.text;
+                source.put(" " ~ operands_.join(", "));
+            }
+            source.put(";\n");
+        });
+    }
+
     string compilePulseUnitary(Statement stmt) {
         auto requested = known(stmt.size);
         if (stmt.size !is null && requested is null)
             throw new Diagnostic(stmt.span, "pulse unitary lowering requires a static duration");
         auto calibration = runtimeCalibration(stmt.name, stmt.arguments, stmt, null, false);
-        if (pulseLoweringBudget is null) pulseLoweringBudget = new ProofBudget(sourceWork(65_536, 16));
+        beginPulseLowering();
         auto replacement = appender!string;
         openRotationBlock(replacement, stmt);
         size_t[] temporary;
@@ -7611,27 +7642,7 @@ private class Frontend {
                     ids ~= wire.id;
                 }
                 auto reply = requestPulse(stmt.name, calibration, arguments, ids, requested, "unitary");
-                auto matrix = pulseUnitary(reply, ids.length, stmt.span, pulseLoweringBudget);
-                if (!matrix.size) continue;
-                lowerMatrix(matrix, "", wires, options.maxInlineStatements, stmt.span,
-                    (name, modifier, angles, selected) {
-                        pulseLoweringBudget.spend(1);
-                        if (modifier.length) replacement.put(modifier ~ " @ ");
-                        replacement.put(name);
-                        if (angles.length) {
-                            string[] values;
-                            foreach (angle; angles)
-                                values ~= angle.exact ? unshadowedPhase(angle.turnsOfPi.piText()) :
-                                          format!"%.17g"(angle.radians);
-                            replacement.put("(" ~ values.join(", ") ~ ")");
-                        }
-                        if (selected.length) {
-                            string[] operands_;
-                            foreach (wire; selected) operands_ ~= wire.text;
-                            replacement.put(" " ~ operands_.join(", "));
-                        }
-                        replacement.put(";\n");
-                    });
+                appendPulseUnitary(replacement, reply, wires, stmt.span);
             }
         } catch (AnalysisUnavailable) {
             throw new Diagnostic(stmt.span, "pulse unitary lowering exceeded its work budget or needs static values");
@@ -7641,6 +7652,110 @@ private class Frontend {
             throw new Diagnostic(stmt.span, "pulse model " ~ stmt.name ~ ": " ~ error.msg);
         }
         replacement.put("}");
+        return replacement.data;
+    }
+
+    string pulseLiteral(Binding type, Number* value, Span span) {
+        string realLiteral(double number) {
+            if (isNaN(number)) return "(0.0/0.0)";
+            if (!isFinite(number)) return number < 0 ? "(-1.0/0.0)" : "(1.0/0.0)";
+            return format!"%.17e"(number);
+        }
+        final switch (type.type) {
+            case Type.bool_: return value.zero ? "false" : "true";
+            case Type.bit:
+                return type.array ? "\"" ~ bitString(value.value.numerator, type.size) ~ "\"" :
+                       value.zero ? "0" : "1";
+            case Type.int_, Type.uint_: return value.value.numerator.to!string;
+            case Type.float_: return realLiteral(asDouble(value));
+            case Type.angle:
+                return type.valueWidth ? "\"" ~ bitString(angleBits(value), type.valueWidth) ~ "\"" :
+                       realLiteral(asDouble(value));
+            case Type.complex_:
+                if (!value.finite) throw new Diagnostic(span, "a lowered complex pulse result must be finite");
+                return format!"(%.17e + (%.17eim))"(value.floating, value.imaginary);
+            case Type.duration, Type.stretch:
+                auto unit = value.timing == TimingUnit.ns ? "ns" : "dt";
+                return format!"(%s%s / %s)"(value.value.numerator, unit, value.value.denominator);
+            case Type.qubit: assert(0);
+        }
+    }
+
+    string compilePulseReadout(Statement stmt) {
+        auto call = stmt.quantumCall;
+        auto calibration = runtimeCalibration(call.text, call.arguments, stmt, null, true);
+        auto type = calibration.result;
+        const declaring = stmt.op == Op.declare;
+        auto target = declaring ? scalarType(stmt.type, stmt.size, stmt.span) : destinations[stmt];
+        auto bits = type.type == Type.bit ? type.size : 0;
+        auto name = rotationTemporary() ~ "readout";
+        auto replacement = appender!string;
+        if (!declaring || stmt.needsBraces) replacement.put("{\n");
+        size_t[] temporary;
+        scope(exit) foreach (offset; temporary) selections.remove(offset);
+        beginPulseLowering();
+        try {
+            auto arguments = pulseArguments(call.arguments, calibration, null);
+            auto operands = planGateOperands(stmt, false, temporary);
+            const copies = operands.copies;
+            pulseLoweringBudget.spend(copies * (1 + stmt.wires.length + bits));
+            if (!bits && copies != 1)
+                throw new Diagnostic(stmt.span, "non-bit calibration results require one set of operands");
+            const packed = bits && (type.array || copies > 1);
+            const width = copies * bits;
+            if (bits) {
+                auto writable = declaring ? Bound(target.size, target.size) : measurementTargetWidth(stmt.target, target);
+                if (width < writable.lower || width > writable.upper)
+                    throw new Diagnostic(stmt.span, "calibration readout needs a writable bit target of the same width");
+            }
+            auto extent = packed ? width.to!string : type.valueWidth ? type.valueWidth.to!string : "";
+            replacement.put(sizedTypeName(type.type, extent) ~ " " ~ name ~ ";\n");
+            foreach (lane; 0 .. copies) {
+                Wire[] wires;
+                size_t[] ids;
+                foreach (operand; stmt.wires) {
+                    auto wire = wireAt(operand, lane);
+                    wires ~= wire;
+                    ids ~= wire.id;
+                }
+                auto reply = requestPulse(call.text, calibration, arguments, ids, null, "readout-lowering");
+                appendPulseUnitary(replacement, reply, wires, stmt.span);
+                auto field = name;
+                if (bits && copies > 1)
+                    field ~= bits == 1 ? format!"[%s]"(lane) : format!"[%s:%s]"(lane * bits, (lane + 1) * bits - 1);
+                string literal(JSONValue raw) {
+                    return pulseLiteral(type, externResult(type, raw, stmt.span), stmt.span);
+                }
+                if (auto readout = "measurement" in reply.object) {
+                    auto index = externInteger((*readout)["operand"]);
+                    if (index < 0 || index >= wires.length)
+                        throw new Diagnostic(stmt.span, "pulse measurement operand is out of range");
+                    auto wire = wires[cast(size_t)index.toLong()];
+                    if (anyMeasureCalibration !is null ||
+                        wire.text.isPhysical && (wire.id in physicalMeasureCalibrations) !is null)
+                        throw new Diagnostic(stmt.span, "lowered pulse readout needs an uncalibrated measure instruction");
+                    auto outcome = rotationTemporary() ~ "outcome";
+                    replacement.put(format!"bit %s = measure %s;\nif (%s) { %s = %s; } else { %s = %s; }\n"(
+                        outcome, wire.text, outcome, field, literal((*readout)["one"]),
+                        field, literal((*readout)["zero"])));
+                } else replacement.put(format!"%s = %s;\n"(field, literal(reply["result"])));
+            }
+        } catch (AnalysisUnavailable) {
+            throw new Diagnostic(stmt.span, "pulse readout lowering exceeded its work budget or needs static values");
+        } catch (Diagnostic error) {
+            throw error;
+        } catch (Exception error) {
+            throw new Diagnostic(stmt.span, "pulse model " ~ call.text ~ ": " ~ error.msg);
+        }
+        if (declaring) {
+            if (stmt.direction == Direction.output) replacement.put("output ");
+            auto width = stmt.size is null ? "" : program.source[stmt.size.span.begin .. stmt.size.span.end];
+            replacement.put(sizedTypeName(stmt.type, width) ~ " " ~ stmt.name ~ " = " ~ name ~ ";");
+        } else {
+            auto span = stmt.target.span;
+            replacement.put(program.source[span.begin .. span.end] ~ " " ~ stmt.name ~ " " ~ name ~ ";");
+        }
+        if (!declaring || stmt.needsBraces) replacement.put("\n}");
         return replacement.data;
     }
 
