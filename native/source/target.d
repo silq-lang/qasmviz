@@ -6,7 +6,7 @@ import syntax : Span;
 import unitary : Euler, euler, piLiteral, unitary;
 import std.format : format;
 import std.math : PI, abs, fmod, remainder;
-import std.algorithm : canFind;
+import std.algorithm : canFind, count;
 private enum double pi = PI;
 
 private enum Single { u, u3, rzRx, rzSx, phxz, phasedX, prx, r, ion }
@@ -54,7 +54,7 @@ struct NativeTarget {
         compiler.logical(name, modifier, args, wires);
         if (layout is null) return compiler.operations;
         auto routed = Rebase(this, span);
-        foreach (operation; compiler.operations) routed.route(operation);
+        routed.route(compiler.operations, wires);
         return routed.operations;
     }
 
@@ -294,6 +294,36 @@ private struct Rebase {
     Span span;
     Primitive[] operations;
 
+    void route(Primitive[] decomposition, Wire[] wires) {
+        auto layout = target.layout;
+        if (wires.length == 2 && !layout.adjacent(wires[0].id, wires[1].id) &&
+            decomposition.count!(op => op.wires.length == 2) > 1) {
+            auto path = layout.path(wires[0].id, wires[1].id);
+            if (!path.length) throw new SynthesisError(span, "no FakeFez path between gate operands");
+            // Every primitive belongs to the same source gate, so the first
+            // operand can stay adjacent until the decomposition is complete.
+            auto moves = path[0 .. $-1];
+            moveAlong(moves);
+            auto moved = layout.wire(moves[$-1]);
+            foreach (operation; decomposition) {
+                operation.wires = operation.wires.dup;
+                foreach (ref wire; operation.wires)
+                    if (wire.id == wires[0].id) wire = moved;
+                operations ~= operation;
+            }
+            moveAlong(moves, true);
+            return;
+        }
+        foreach (operation; decomposition) route(operation);
+    }
+
+    void moveAlong(size_t[] path, bool reverse = false) {
+        foreach (step; 1 .. path.length) {
+            auto i = reverse ? path.length - step : step;
+            logical("swap", "", [], [target.layout.wire(path[i-1]), target.layout.wire(path[i])]);
+        }
+    }
+
     void route(Primitive operation) {
         auto layout = target.layout;
         if (operation.wires.length != 2) {
@@ -309,12 +339,10 @@ private struct Rebase {
         assert(operation.name == "cz");
         auto route = layout.path(a, b);
         if (!route.length) throw new SynthesisError(span, "no FakeFez path between gate operands");
-        auto moved = route.length - 2;
-        foreach (i; 0 .. moved)
-            logical("swap", "", [], [layout.wire(route[i]), layout.wire(route[i+1])]);
-        emit("cz", [layout.wire(route[moved]), operation.wires[1]]);
-        foreach_reverse (i; 0 .. moved)
-            logical("swap", "", [], [layout.wire(route[i]), layout.wire(route[i+1])]);
+        auto moves = route[0 .. $-1];
+        moveAlong(moves);
+        emit("cz", [layout.wire(moves[$-1]), operation.wires[1]]);
+        moveAlong(moves, true);
     }
 
     void emit(string name, Wire[] wires, double[] arguments = []) {

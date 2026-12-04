@@ -630,6 +630,28 @@ h q[3]; sx q[2]; gphase(pi/11);
         reference.cx(local[0], local[16])
         np.testing.assert_allclose(Operator(reduced).data, Operator(reference).data, atol=1e-12, rtol=0)
 
+    def test_fez_reuses_one_route_for_a_two_qubit_decomposition(self):
+        from qiskit import QuantumCircuit
+
+        help_text = subprocess.check_output([BINARY, '--help'], text=True)
+        if 'FakeFez routing: available' not in help_text:
+            self.skipTest('FakeFez submodule build is disabled')
+        source = ('OPENQASM 3.0; include "stdgates.inc"; qubit[5] q; '
+                  'rzz(pi/7) q[0], q[4];')
+        result = subprocess.run([BINARY, '--fez', '--dump'], input=source, text=True,
+                                capture_output=True, check=True)
+        compiled = parse(result.stdout)
+        self.assertEqual(compiled.count_ops()['cz'], 20)
+        reduced = QuantumCircuit(5, global_phase=compiled.global_phase)
+        for instruction in compiled.data:
+            addresses = [compiled.find_bit(q).index for q in instruction.qubits]
+            if instruction.operation.name == 'cz':
+                self.assertEqual(abs(addresses[0] - addresses[1]), 1)
+            reduced.append(instruction.operation, addresses)
+        reference = QuantumCircuit(5)
+        reference.rzz(np.pi / 7, 0, 4)
+        np.testing.assert_allclose(Operator(reduced).data, Operator(reference).data, atol=1e-12, rtol=0)
+
     def test_exact_unitaries_including_global_phase(self):
         gates = ['h q[0]', 'x q[0]', 'y q[0]', 'z q[0]', 'sx q[0]', 'cy q[0],q[1]',
                  'ccx q[0],q[1],q[2]', 'swap q[2],q[0]', 'negctrl @ gphase(pi/4) q[0]',
