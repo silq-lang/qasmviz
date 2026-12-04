@@ -52,18 +52,7 @@ int main(string[] args) {
                 switch (flag) {
                     case "--": positional = true; break;
                     case "-h", "--help":
-                        writeln("Usage: qasmviz [TARGET] [--show] [--dump] [--dump2] [--cost] [--run | --shots N] [--json] [FILE ...]");
-                        writeln("Read OpenQASM 3 from FILE or stdin and report execution-count bounds.");
-                        writeln("--clifford-t lowers supported operations to Clifford+T.");
-                        writeln("--eps sets the error budget per approximated Rz rotation (default 1e-10).");
-                        writeln("--input NAME=VALUE binds an OpenQASM input for simulation or specialization.");
-                        writeln("-I DIR, --include-dir DIR add a directory to the OpenQASM include search.");
-                        writeln("--run prints one trajectory. --shots N counts classical outcomes over N trajectories.");
-                        writeln("--seed N sets the simulation seed (an unsigned 32-bit integer).");
-                        writeln("--host-library FILE provides OpenQASM extern implementations and calibration models.");
-                        writeln("--legacy-u interprets OpenQASM 3 U with the OpenQASM 2 and Qiskit phase convention.");
-                        writeln("Approximate synthesis: ", hasGridSynth ? "available" : "build with GRIDSYNTH=1");
-                        writeln("FakeFez routing: ", hasFakeFez ? "available" : "build with FEZ=1");
+                        printHelp();
                         return 0;
                     case "--clifford-t":
                     case "--clifford-t-ext":
@@ -213,6 +202,42 @@ int main(string[] args) {
         stderr.writeln(filename, ":", exc.msg);
         return 2;
     }
+}
+
+private void printHelp() {
+    writeln("Usage: qasmviz [OPTIONS] [FILE ...]");
+    writeln("Read OpenQASM 2 or 3. Omit FILE or use - to read from stdin.");
+    writeln();
+    writeln("Select at most one target");
+    writeln("  --clifford-t  --clifford-t-ext[=GATES]  --cx-u  --tk2");
+    writeln("  --cx-sx  --cz-sx  --ecr-sx  --iswap-rx  --rzz-rx  --rxx-rx  --cx-rx  --cz-rx");
+    writeln("  --xxphase-rx  --sqrtiswap-phxz  --ibm-eagle  --ibm-heron  --ibm-heron-frac");
+    writeln("  --rigetti  --aqt  --iqm  --quantinuum-h  --quera-gemini  --ionq-aria  --ionq-forte");
+    writeln("  --google-sycamore  --google-sqrtiswap  --fez");
+    writeln();
+    writeln("Select output");
+    writeln("  --show [--fold[=N]]    Draw the circuit, optionally folded to N columns.");
+    writeln("  --dump / --dump2      Emit OpenQASM 3 or strict OpenQASM 2.");
+    writeln("  --cost / --no-cost    Include or suppress resource estimates.");
+    writeln("  --run                 Simulate one trajectory and print its final state.");
+    writeln("  --shots N             Count classical outcomes over N trajectories.");
+    writeln("  --seed N              Use an unsigned 32-bit simulation seed.");
+    writeln("  --json                Emit the selected results as JSON.");
+    writeln();
+    writeln("Configure input and lowering");
+    writeln("  -I DIR, --include-dir DIR    Add an OpenQASM include search directory.");
+    writeln("  --input NAME=VALUE           Bind an OpenQASM input.");
+    writeln("  --host-library FILE          Load extern implementations and ideal calibration models.");
+    writeln("  --legacy-u                   Use the OpenQASM 2 phase convention for U.");
+    writeln("  --eps E                      Per-rotation approximation budget (default 1e-10).");
+    writeln("  --opt N                      Optimization level from 0 through 3 (default 3).");
+    writeln("  --width N                    Limit circuit width including ancillas.");
+    writeln("  --max-loop-variants N        Limit generated specialization cases (default 256).");
+    writeln("  --max-inline-statements N    Set the inlining work limit (default 10000).");
+    writeln("  --no-cancel-swaps            Keep swaps in the all-zero initialization pre-pass.");
+    writeln();
+    writeln("Approximate synthesis: ", hasGridSynth ? "available" : "build with GRIDSYNTH=1");
+    writeln("FakeFez routing: ", hasFakeFez ? "available" : "build with FEZ=1");
 }
 
 private void printSimulation(JSONValue result) {

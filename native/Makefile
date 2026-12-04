@@ -2,6 +2,10 @@ DC = ldc2
 DFLAGS = -O2
 PYTHON = python3
 CARGO = cargo
+INSTALL = install
+PREFIX ?= /usr/local
+BINDIR ?= $(PREFIX)/bin
+INCLUDEDIR ?= $(PREFIX)/include
 GRIDSYNTH ?= $(if $(wildcard vendor/rsgridsynth/Cargo.toml),1,0)
 FEZ_DATA_DIR = vendor/qiskit-ibm-runtime/qiskit_ibm_runtime/fake_provider/backends/fez
 FEZ ?= $(if $(wildcard $(FEZ_DATA_DIR)/conf_fez.json),1,0)
@@ -20,7 +24,7 @@ FEZ_DATA = $(FEZ_DATA_DIR)/conf_fez.json $(FEZ_DATA_DIR)/props_fez.json
 FEZ_FLAGS = -d-version=FakeFez -J$(FEZ_DATA_DIR)
 endif
 
-.PHONY: all test test-oracle test-reference clean $(PROGRAM)
+.PHONY: all install test test-oracle test-reference clean $(PROGRAM)
 all: $(PROGRAM)
 
 $(PROGRAM): $(BINARY)
@@ -33,6 +37,11 @@ $(BINARY): $(SOURCES) Makefile $(GRID_LIBRARY) $(FEZ_DATA)
 $(GRID_LIBRARY): gridsynth/Cargo.toml gridsynth/Cargo.lock gridsynth/src/lib.rs $(wildcard vendor/rsgridsynth/Cargo.toml vendor/rsgridsynth/src/*.rs)
 	@test -f vendor/rsgridsynth/Cargo.toml || { echo 'Run git submodule update --init before building with GRIDSYNTH=1' >&2; exit 1; }
 	$(CARGO) build --locked --release --manifest-path gridsynth/Cargo.toml --target-dir build/cargo
+
+install: $(BINARY)
+	$(INSTALL) -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(INCLUDEDIR)"
+	$(INSTALL) -m 0755 $(BINARY) "$(DESTDIR)$(BINDIR)/qasmviz"
+	$(INSTALL) -m 0644 include/qasmviz_host.h "$(DESTDIR)$(INCLUDEDIR)/qasmviz_host.h"
 
 test: $(PROGRAM)
 	$(PYTHON) tests/test_native.py $(PROGRAM)
