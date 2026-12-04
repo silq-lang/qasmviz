@@ -3104,6 +3104,49 @@ qubit[2] q; output bit[4] b; x q[1]; b = read_pair q;
             self.assertEqual(actual['outputs'], expected['outputs'])
             self.assertEqual(actual['outputs'], {'b': '1001'})
 
+    def test_host_readout_lowering_specializes_bounded_feedback_arguments(self):
+        if not which('cc'):
+            self.skipTest('C compiler required for a test pulse library')
+        plugin = r'''
+#include "qasmviz_host.h"
+#include <string.h>
+int qasmviz_pulse_call_v1(const char *name, const char *context, const char **reply, size_t *size) {
+    if (strstr(context, "offset_zero")) *reply = "{\"unitary\":null,\"result\":4}";
+    else if (strstr(context, "offset_three")) *reply = "{\"unitary\":null,\"result\":-3}";
+    else return 1;
+    *size = strlen(*reply);
+    return 0;
+}
+'''
+        source = HEADER + """defcal read_offset(0) $1 -> int[8] { offset_zero(); }
+defcal read_offset(3) $1 -> int[8] { offset_three(); }
+input bool flip;
+output int[8] result;
+if (flip) { x $0; }
+bit m = measure $0;
+int[64] selector = 3 * int(m);
+@native.test retained
+int[8] sample = read_offset(selector) $1;
+result = sample;
+if (result < 0) { t $1; x $1; }
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            host = host_option(directory, plugin)
+            args = (host, '--clifford-t', '--dump')
+            lowered = cli(source, *args, '--max-loop-variants=2').stdout
+            self.assertIn('@native.test retained\nint[8] sample = ', lowered)
+            self.assertNotIn('read_offset(selector)', lowered)
+            limited = cli(source, *args, '--max-loop-variants=1', check=False)
+            self.assertIn('exceeds --max-loop-variants', limited.stderr)
+            for flip in ('true', 'false'):
+                run = ('--input=flip=' + flip, '--run', '--json')
+                expected = json.loads(cli(source, host, *run).stdout)
+                actual = json.loads(cli(lowered, *run).stdout)
+                self.assertEqual(actual['outputs'], expected['outputs'])
+                for a, b in zip(actual['statevector'], expected['statevector'], strict=True):
+                    self.assertEqual(a['basis'], b['basis'])
+                    self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']))
+
     def test_host_pulse_models_return_typed_readouts_and_feed_back(self):
         if not which('cc'):
             self.skipTest('C compiler required for a test pulse library')

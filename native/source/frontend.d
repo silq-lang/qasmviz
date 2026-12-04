@@ -478,8 +478,9 @@ private class Frontend {
             return false;
         }
         foreach (stmt; body) {
-            if (stmt.op == Op.gate) {
-                foreach (arg; stmt.arguments) if (reference(arg)) return true;
+            if (stmt.op == Op.gate || stmt.quantumCall !is null) {
+                auto arguments = stmt.quantumCall is null ? stmt.arguments : stmt.quantumCall.arguments;
+                foreach (arg; arguments) if (reference(arg)) return true;
                 foreach (mod; stmt.modifiers) if (reference(mod.parameter)) return true;
                 foreach (wire; stmt.wires) if (reference(wire.index)) return true;
             }
@@ -2341,13 +2342,16 @@ private class Frontend {
 
     void checkCalibrationResult(Statement stmt, ref Bound[string] counts) {
         auto call = stmt.quantumCall;
+        const lowering = targeted && hasPulseModel();
+        Binding[] runtime;
         Bound copies = Bound(1, 1);
         foreach (operand; stmt.wires) {
             auto width = operandWidth(operand, Type.qubit);
             copies.lower = max(copies.lower, width.lower);
             copies.upper = max(copies.upper, width.upper);
+            if (lowering) checkExpr(operand.index, &runtime);
         }
-        foreach (argument; call.arguments) checkExpr(argument);
+        foreach (argument; call.arguments) checkExpr(argument, lowering ? &runtime : null);
         auto matches = matchingCalibrations(call.text, call.arguments, stmt.wires, true, true);
         if (!matches.length)
             throw new Diagnostic(call.span, "undefined value-returning calibration " ~ call.text);
@@ -2360,8 +2364,10 @@ private class Frontend {
         foreach (match; matches)
             if (type != match.result.type)
                 throw new Diagnostic(call.span, "assignment target must match its calibration return type");
-        if (targeted && hasPulseModel()) {
-            rotationEdits ~= Edit(stmt.span, compilePulseReadout(stmt));
+        if (lowering) {
+            auto span = stmt.span;
+            if (stmt.op == Op.declare && stmt.annotations.length) span.begin = stmt.annotations[0].begin;
+            rotationEdits ~= Edit(span, compilePulseReadout(stmt, runtime));
             return;
         }
         if (targeted || options.simulate && !hasPulseModel())
@@ -4119,7 +4125,7 @@ private class Frontend {
         if (stmt.direction != Direction.local && (scopes.length != 1 || stmt.type == Type.qubit))
             throw new Diagnostic(stmt.span, "input and output require global classical declarations");
         if (stmt.quantumCall !is null) {
-            if (stmt.constant || stmt.dimensions.length || stmt.type == Type.qubit)
+            if (stmt.constant || stmt.direction == Direction.input || stmt.dimensions.length || stmt.type == Type.qubit)
                 throw new Diagnostic(stmt.span, "a calibration result requires a mutable scalar or bit target");
             checkCalibrationResult(stmt, counts);
         }
@@ -7692,16 +7698,48 @@ private class Frontend {
         }
     }
 
-    string compilePulseReadout(Statement stmt) {
+    string compilePulseReadout(Statement stmt, Binding[] runtime) {
+        const declaring = stmt.op == Op.declare;
+        auto target = declaring ? scalarType(stmt.type, stmt.size, stmt.span) : destinations[stmt];
+        auto name = rotationTemporary() ~ "readout";
+        auto replacement = appender!string;
+        const wrap = declaring ? stmt.needsBraces : runtime.length && (stmt.needsBraces || stmt.annotations.length);
+        if (wrap) replacement.put("{\n");
+        string declaration;
+        if (declaring) {
+            auto width = stmt.size is null ? "" : program.source[stmt.size.span.begin .. stmt.size.span.end];
+            declaration = sizedTypeName(stmt.type, width);
+            replacement.put(declaration ~ " " ~ name ~ ";\n");
+        }
+        auto destination = name;
+        auto assignment = "=";
+        if (!declaring) {
+            destination = program.source[stmt.target.span.begin .. stmt.target.span.end];
+            assignment = stmt.name;
+        }
+        string lowerVariant() {
+            return lowerPulseReadout(stmt, target, destination, assignment);
+        }
+        Bound[string] ignored;
+        replacement.put(runtime.length ? specialize(stmt, runtime, runtime, ignored, &lowerVariant) : lowerVariant());
+        if (declaring) {
+            foreach (annotation; stmt.annotations)
+                replacement.put(program.source[annotation.begin .. annotation.end] ~ "\n");
+            if (stmt.direction == Direction.output) replacement.put("output ");
+            replacement.put(declaration ~ " " ~ stmt.name ~ " = " ~ name ~ ";");
+        }
+        if (wrap) replacement.put("\n}");
+        return replacement.data;
+    }
+
+    string lowerPulseReadout(Statement stmt, Binding target, string destination, string assignment) {
         auto call = stmt.quantumCall;
         auto calibration = runtimeCalibration(call.text, call.arguments, stmt, null, true);
         auto type = calibration.result;
-        const declaring = stmt.op == Op.declare;
-        auto target = declaring ? scalarType(stmt.type, stmt.size, stmt.span) : destinations[stmt];
         auto bits = type.type == Type.bit ? type.size : 0;
-        auto name = rotationTemporary() ~ "readout";
+        auto name = rotationTemporary() ~ "result";
         auto replacement = appender!string;
-        if (!declaring || stmt.needsBraces) replacement.put("{\n");
+        replacement.put("{\n");
         size_t[] temporary;
         scope(exit) foreach (offset; temporary) selections.remove(offset);
         beginPulseLowering();
@@ -7709,19 +7747,21 @@ private class Frontend {
             auto arguments = pulseArguments(call.arguments, calibration, null);
             auto operands = planGateOperands(stmt, false, temporary);
             const copies = operands.copies;
-            pulseLoweringBudget.spend(copies * (1 + stmt.wires.length + bits));
+            pulseLoweringBudget.spend(copies);
             if (!bits && copies != 1)
                 throw new Diagnostic(stmt.span, "non-bit calibration results require one set of operands");
             const packed = bits && (type.array || copies > 1);
             const width = copies * bits;
             if (bits) {
-                auto writable = declaring ? Bound(target.size, target.size) : measurementTargetWidth(stmt.target, target);
+                auto writable = stmt.op == Op.declare ? Bound(target.size, target.size) :
+                                measurementTargetWidth(stmt.target, target);
                 if (width < writable.lower || width > writable.upper)
                     throw new Diagnostic(stmt.span, "calibration readout needs a writable bit target of the same width");
             }
             auto extent = packed ? width.to!string : type.valueWidth ? type.valueWidth.to!string : "";
             replacement.put(sizedTypeName(type.type, extent) ~ " " ~ name ~ ";\n");
             foreach (lane; 0 .. copies) {
+                pulseLoweringBudget.spend(stmt.wires.length + bits);
                 Wire[] wires;
                 size_t[] ids;
                 foreach (operand; stmt.wires) {
@@ -7758,15 +7798,7 @@ private class Frontend {
         } catch (Exception error) {
             throw new Diagnostic(stmt.span, "pulse model " ~ call.text ~ ": " ~ error.msg);
         }
-        if (declaring) {
-            if (stmt.direction == Direction.output) replacement.put("output ");
-            auto width = stmt.size is null ? "" : program.source[stmt.size.span.begin .. stmt.size.span.end];
-            replacement.put(sizedTypeName(stmt.type, width) ~ " " ~ stmt.name ~ " = " ~ name ~ ";");
-        } else {
-            auto span = stmt.target.span;
-            replacement.put(program.source[span.begin .. span.end] ~ " " ~ stmt.name ~ " " ~ name ~ ";");
-        }
-        if (!declaring || stmt.needsBraces) replacement.put("\n}");
+        replacement.put(destination ~ " " ~ assignment ~ " " ~ name ~ ";\n}\n");
         return replacement.data;
     }
 
