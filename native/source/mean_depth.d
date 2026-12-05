@@ -68,25 +68,36 @@ private final class DepthExpressions {
         predicates[sample] = predicate;
     }
 
-    private bool joint(size_t first, size_t second, out Rational[4] masses) {
-        auto firstP = probabilities.get(first, null), secondP = probabilities.get(second, null);
-        if (firstP is null || secondP is null) return false;
-        if (max(first, second) in independent) {
-            Rational[2] a = [Rational(1) - *firstP, *firstP], b = [Rational(1) - *secondP, *secondP];
-            foreach (i; 0 .. masses.length) masses[i] = a[i & 1] * b[i >> 1];
+    private bool joint(scope const(size_t)[] samples, out Rational[1U << guardWidthLimit] masses) {
+        auto earliest = size_t.max;
+        foreach (sample; samples) earliest = min(earliest, sample);
+        Rational[2][guardWidthLimit] direct;
+        bool product = true;
+        foreach (i, sample; samples) {
+            auto marginal = probabilities.get(sample, null);
+            if (marginal is null || sample != earliest && sample !in independent) {
+                product = false;
+                break;
+            }
+            direct[i] = [Rational(1) - *marginal, *marginal];
+        }
+        auto assignments = 1U << samples.length;
+        if (product) {
+            foreach (assignment, ref mass; masses[0 .. assignments]) {
+                mass = Rational(1);
+                foreach (i; 0 .. samples.length) mass = mass * direct[i][assignment >> i & 1];
+            }
             return true;
         }
-        if (first !in predicates && second !in predicates) return false;
-        Predicate readoutEvent(size_t sample) {
-            Predicate predicate;
-            predicate.inputs[0] = sample;
-            predicate.trueCases = 0b10;
-            return predicates.get(sample, predicate);
+        Predicate[guardWidthLimit] events;
+        foreach (i, sample; samples) {
+            events[i].inputs[0] = sample;
+            events[i].trueCases = 0b10;
+            if (auto event = sample in predicates) events[i] = *event;
         }
-        Predicate[2] events = [readoutEvent(first), readoutEvent(second)];
         size_t[guardWidthLimit] inputs;
         size_t count;
-        foreach (event; events) foreach (key; event.inputs) {
+        foreach (event; events[0 .. samples.length]) foreach (key; event.inputs) {
             if (!key) continue;
             size_t i;
             while (i < count && inputs[i] != key) ++i;
@@ -102,17 +113,17 @@ private final class DepthExpressions {
             if (p is null || i && key !in independent) return false;
             weights[i] = [Rational(1) - *p, *p];
         }
-        size_t[guardWidthLimit][2] positions;
-        foreach (i, event; events)
+        size_t[guardWidthLimit][guardWidthLimit] positions;
+        foreach (i, event; events[0 .. samples.length])
             foreach (j, input; event.inputs)
                 foreach (k, key; inputs[0 .. count])
                     if (input == key) positions[i][j] = 1U << k;
-        masses[] = Rational(0);
+        masses[0 .. assignments] = Rational(0);
         foreach (assignment; 0 .. (1U << count)) {
             auto weight = Rational(1);
             foreach (i; 0 .. count) weight = weight * weights[i][assignment >> i & 1];
             size_t outcome;
-            foreach (i, event; events) {
+            foreach (i, event; events[0 .. samples.length]) {
                 size_t slot;
                 foreach (j, bit; positions[i]) if (assignment & bit) slot |= 1U << j;
                 if (event.trueCases & (1U << slot)) outcome |= 1U << i;
@@ -148,7 +159,7 @@ private final class DepthExpressions {
         if (x != y) return false;
         auto gap = a.offset - b.offset;
         auto low = gap, high = gap;
-        size_t[2] changes;
+        size_t[guardWidthLimit] changes;
         size_t differing;
         foreach (i, change; deltas[0 .. terms]) {
             low += min(0, change);
@@ -171,13 +182,16 @@ private final class DepthExpressions {
             result.high = min(result.high, max(a.high, b.high));
             return true;
         }
-        if (differing != 2 || a.mean is null) return false;
-        Rational[4] weights;
-        if (!joint(samples[changes[0]], samples[changes[1]], weights)) return false;
+        if (differing > changes.length || a.mean is null) return false;
+        size_t[guardWidthLimit] relevant;
+        foreach (i, change; changes[0 .. differing]) relevant[i] = samples[change];
+        Rational[1U << guardWidthLimit] weights;
+        if (!joint(relevant[0 .. differing], weights)) return false;
         auto mean = *a.mean;
-        foreach (outcome, weight; weights) {
-            auto difference = gap + (outcome & 1 ? deltas[changes[0]] : 0) +
-                                    (outcome & 2 ? deltas[changes[1]] : 0);
+        foreach (outcome, weight; weights[0 .. 1U << differing]) {
+            auto difference = gap;
+            foreach (i, change; changes[0 .. differing])
+                if (outcome & (1U << i)) difference += deltas[change];
             if (difference < 0) mean = mean + weight * Rational(-difference);
         }
         result = Depth(max(a.low, b.low), max(a.high, b.high), 0, next++, mean.boxed());
@@ -361,6 +375,7 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
             final switch (node.kind) {
                 case LayerKind.gates:
                     if (!update(state, node.layers)) return false;
+                    if (node.diagonalEffect) break;
                     foreach (gate; node.events) {
                         if (diagonal(gate.name)) continue;
                         if (unconditional && (gate.name == "x" || gate.name == "y")) {

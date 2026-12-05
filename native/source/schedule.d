@@ -27,6 +27,7 @@ final class ScheduleNode {
     string instruction;
     ulong[string] counts;
     bool unknownT, positiveGuard, complexGuard;
+    bool diagonalEffect; // Exact diagonal operation whose basis decomposition may change intermediate bits.
     bool[] guardOutcomes; // Truth table, indexed by the bits in keys.
     size_t[] wires; // Includes both fields for a measurement, or all possible wires of a branch.
     size_t[] keys;  // Physical classical bit addresses.

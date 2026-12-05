@@ -53,7 +53,7 @@ private Arm summarize(ScheduleNode[] nodes, ProofBudget budget) {
         budget.spend(1);
         final switch (node.kind) {
             case LayerKind.gates:
-                foreach (gate; node.events) {
+                if (!node.diagonalEffect) foreach (gate; node.events) {
                     if (diagonal(gate.name)) continue;
                     if (gate.name == "x" || gate.name == "y") {
                         auto wire = gate.wires[0].id;
@@ -78,7 +78,7 @@ private Arm summarize(ScheduleNode[] nodes, ProofBudget budget) {
 struct ReadoutTrace {
     private BitValue[guardWidthLimit][ScheduleNode] guards;
     private bool[Readout] observed;
-    private size_t lastMeasurement;
+    private size_t lastObservedReadout;
     private bool supported = true;
     size_t activeCount;
 }
@@ -89,7 +89,6 @@ ReadoutTrace traceReadouts(ScheduleNode[] nodes, ProofBudget budget) {
     foreach (i, node; nodes) {
         budget.spend(1);
         if (node.kind == LayerKind.measure) {
-            trace.lastMeasurement = i;
             foreach (index, key; node.keys) values[key] = BitValue(Readout(node, index, i));
         } else if (node.kind == LayerKind.copy) {
             auto value = values.get(node.sourceBit, BitValue.init);
@@ -106,6 +105,7 @@ ReadoutTrace traceReadouts(ScheduleNode[] nodes, ProofBudget budget) {
                 auto measurement = value.source.measurement;
                 if (measurement !is null) {
                     trace.observed[value.source] = true;
+                    if (value.source.position > trace.lastObservedReadout) trace.lastObservedReadout = value.source.position;
                     if (node.wires.length) {
                         if (!measurement.activeReadouts.length) measurement.activeReadouts.length = measurement.wires.length;
                         if (!measurement.activeReadouts[value.source.index]) {
@@ -272,7 +272,7 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
             }
             auto a = summarize(yes, budget), b = summarize(no, budget);
             foreach (wire; node.wires) facts.loseIsolation(wire);
-            if (i < trace.lastMeasurement) {
+            if (i < trace.lastObservedReadout) {
                 // A guarded bit flip XORs the latched measurement's basis
                 // expression with the target, even after the bit is copied.
                 if (!a.basisEffectsKnown || !b.basisEffectsKnown) throw new AnalysisUnavailable();

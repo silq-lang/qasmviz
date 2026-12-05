@@ -3645,6 +3645,44 @@ h q[8:15];
                     self.assertEqual(report['expected-depths']['depth'],
                                      {'numerator': numerator + denominator * t_cost, 'denominator': denominator})
 
+    def test_streamed_feedback_tracks_exact_controlled_phase_effects(self):
+        source = HEADER + """qubit[24] q; bit b; bit c;
+h q[0]; b = measure q[0]; h q[1]; h q[2];
+if (b) { cp(pi) q[1],q[2]; }
+c = measure q[1]; if (c) { t q[3]; }
+h q[8:15];
+"""
+        report = json.loads(cli(source, '--clifford-t', '--json').stdout)
+        self.assertEqual(report['expected-counts']['status'], 'exact')
+        for metric in ('t-count', 'cx-count'):
+            self.assertEqual(report['expected-counts'][metric], {'numerator': 1, 'denominator': 2})
+
+    def test_terminal_readouts_do_not_require_proving_feedback_effects(self):
+        source = HEADER + """qubit[24] q; bit b; bit terminal;
+h q[0]; b = measure q[0];
+if (b) { h q[1]; }
+terminal = measure q[1];
+h q[8:15];
+"""
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['expected-counts']['status'], 'exact')
+        self.assertEqual(report['expected-counts']['gate-counts']['h'], {'numerator': 19, 'denominator': 2})
+        self.assertEqual(report['expected-depths']['depth'], {'numerator': 7, 'denominator': 2})
+        observed = json.loads(cli(source + 'if (terminal) { t q[2]; }', '--json').stdout)
+        self.assertNotIn('expected-counts', observed)
+
+    def test_competing_depth_paths_can_depend_on_four_readouts(self):
+        source = HEADER + """qubit[24] q; bit[4] m;
+h q[0:3]; m = measure q[0:3];
+if (m[0]) { t q[4]; } if (m[1]) { t q[4]; }
+if (m[2]) { t q[5]; } if (m[3]) { t q[5]; }
+h q[8:15];
+"""
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 2, 'denominator': 1})
+        self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 11, 'denominator': 8})
+        self.assertEqual(report['expected-depths']['depth'], {'numerator': 27, 'denominator': 8})
+
     def test_streamed_depth_uses_readout_versions_and_certified_independence(self):
         header = HEADER + 'qubit[31] q; bit b; '
         repeated = header + (

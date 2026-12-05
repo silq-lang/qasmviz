@@ -6457,6 +6457,16 @@ private class Frontend {
         return node;
     }
 
+    static bool exactControlledPhase(Statement stmt, Angle[] angles) {
+        if (stmt.modifier.length || stmt.modifiers.length) return false;
+        auto name = canonicalName(stmt.name);
+        if (name == "cz") return true;
+        if (name != "cp" && name != "cu1" || angles.length != 1 || !angles[0].exact) return false;
+        auto denominator = angles[0].turnsOfPi.denominator;
+        // The compiled phase ladder uses half the controlled angle.
+        return denominator == 1 || denominator == 2;
+    }
+
     ScheduleNode[] schedule(Statement[] statements, Shot statics, bool arm = false, bool[size_t]* boxNops = null) {
         ScheduleNode[] output;
         foreach (stmt; statements) {
@@ -6608,6 +6618,7 @@ private class Frontend {
                                 else node.counts["t-count"] += cast(ulong) cost;
                             }
                             if (cliffordT) {
+                                node.diagonalEffect = exactControlledPhase(stmt, arguments.angles);
                                 if (!stmt.modifier.length && !stmt.modifiers.length && ["x", "y"].canFind(stmt.name))
                                     node.events ~= Primitive(stmt.name, operandList);
                                 else node.events ~= lowered;
