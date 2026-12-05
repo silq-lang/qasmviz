@@ -2,6 +2,7 @@ module feedback;
 
 import basis_facts : BasisFacts, diagonal;
 import exact : Rational;
+import gates : Primitive, Wire;
 import probability : AnalysisUnavailable, ProofBudget;
 import schedule : LayerKind, ScheduleNode, guardWidthLimit;
 
@@ -36,8 +37,14 @@ private struct BitValue {
 
 private struct Arm {
     ulong[string] counts;
-    bool diagonalOnly = true;
+    bool[size_t] flips;
+    bool basisEffectsKnown = true;
     bool unknownT;
+}
+
+private struct BasisReadout {
+    const(uint)[] parity;
+    bool inverted;
 }
 
 private Arm summarize(ScheduleNode[] nodes, ProofBudget budget) {
@@ -46,14 +53,20 @@ private Arm summarize(ScheduleNode[] nodes, ProofBudget budget) {
         budget.spend(1);
         final switch (node.kind) {
             case LayerKind.gates:
-                foreach (gate; node.events) result.diagonalOnly &= diagonal(gate.name);
+                foreach (gate; node.events) {
+                    if (diagonal(gate.name)) continue;
+                    if (gate.name == "x" || gate.name == "y") {
+                        auto wire = gate.wires[0].id;
+                        if (!result.flips.remove(wire)) result.flips[wire] = true;
+                    } else result.basisEffectsKnown = false;
+                }
                 foreach (name, value; node.counts) result.counts[name] += value;
                 result.unknownT |= node.unknownT;
                 break;
             case LayerKind.fence: break;
             case LayerKind.reset:
                 result.counts["resets"] += node.wires.length;
-                result.diagonalOnly = false;
+                result.basisEffectsKnown = false;
                 break;
             case LayerKind.measure, LayerKind.choice, LayerKind.copy:
                 throw new AnalysisUnavailable();
@@ -196,6 +209,7 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
     FeedbackResult result;
     auto facts = new BasisFacts(budget);
     ReadoutAlias[const(uint)[]] previousParities;
+    BasisReadout[Readout] basisReadouts;
 
     void add(string name, Rational* cost) {
         if (auto earlier = name in result.counts) {
@@ -231,6 +245,7 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
                 auto probability = facts.probability(wire);
                 bool inverted;
                 auto parity = facts.readoutParity(wire, inverted);
+                basisReadouts[readout] = BasisReadout(parity, inverted);
                 if (parity.length && parity in previousParities) {
                     auto earlier = previousParities[parity];
                     earlier.inverted ^= inverted;
@@ -256,11 +271,24 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
                 continue;
             }
             auto a = summarize(yes, budget), b = summarize(no, budget);
-            // Diagonal feedback and unobserved Z readouts preserve every
-            // basis-support fact, regardless of outcome correlations. A
-            // non-diagonal correction could affect subsequent probabilities.
-            if (i < trace.lastMeasurement && (!a.diagonalOnly || !b.diagonalOnly))
-                throw new AnalysisUnavailable();
+            foreach (wire; node.wires) facts.loseIsolation(wire);
+            if (i < trace.lastMeasurement) {
+                // A guarded bit flip XORs the latched measurement's basis
+                // expression with the target, even after the bit is copied.
+                if (!a.basisEffectsKnown || !b.basisEffectsKnown) throw new AnalysisUnavailable();
+                foreach (wire; a.flips.keys) if (b.flips.remove(wire)) {
+                    a.flips.remove(wire);
+                    facts.gate(Primitive("x", [Wire(wire)]));
+                }
+                if (a.flips.length || b.flips.length) {
+                    auto bit = trace.guards[node][0];
+                    auto sample = bit.source in basisReadouts;
+                    if (node.guardOutcomes.length || sample is null) throw new AnalysisUnavailable();
+                    auto inverted = sample.inverted ^ bit.inverted ^ !node.positiveGuard;
+                    foreach (wire; a.flips.keys) facts.flipByReadout(wire, sample.parity, inverted);
+                    foreach (wire; b.flips.keys) facts.flipByReadout(wire, sample.parity, !inverted);
+                }
+            }
             bool[string] names;
             foreach (name; a.counts.keys) names[name] = true;
             foreach (name; b.counts.keys) names[name] = true;
@@ -271,7 +299,6 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
                 else if (p is null) add(name, null);
                 else add(name, (*p * Rational(cast(long) u) + (Rational(1) - *p) * Rational(cast(long) v)).boxed());
             }
-            foreach (wire; node.wires) facts.loseIsolation(wire);
             facts.boundary();
         } else quantum([node]);
     }

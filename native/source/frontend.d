@@ -6606,8 +6606,11 @@ private class Frontend {
                                 if (cost < 0) node.unknownT = true;
                                 else node.counts["t-count"] += cast(ulong) cost;
                             }
-                            if (cliffordT) node.events ~= lowered;
-                            else {
+                            if (cliffordT) {
+                                if (!stmt.modifier.length && !stmt.modifiers.length && ["x", "y"].canFind(stmt.name))
+                                    node.events ~= Primitive(stmt.name, operandList);
+                                else node.events ~= lowered;
+                            } else {
                                 try { node.events ~= decompose(stmt, arguments, operandList, true); }
                                 catch (SynthesisError) { node.events ~= Primitive("unsupported", operandList); }
                             }

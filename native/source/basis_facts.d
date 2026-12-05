@@ -211,7 +211,15 @@ final class BasisFacts {
 
     private uint[] fresh() { return [++nextVariable]; }
 
-    private static uint[] parity(uint[] a, uint[] b) {
+    void flipByReadout(size_t wire, const(uint)[] sample, bool inverted) {
+        auto expression = parity(wires.get(wire, WireFacts.init).expression, sample);
+        if (inverted) expression = parity(expression, [0]);
+        change(wire, expression, false, []);
+        // A known basis value factors out even when the readout was entangled.
+        wires[wire].isolated = wires[wire].basisValue != 2;
+    }
+
+    private static uint[] parity(const(uint)[] a, const(uint)[] b) {
         size_t i, j;
         uint[] result;
         while (i < a.length && j < b.length) {
@@ -219,7 +227,9 @@ final class BasisFacts {
             else if (b[j] < a[i]) result ~= b[j++];
             else { ++i; ++j; }
         }
-        return result ~ a[i .. $] ~ b[j .. $];
+        result ~= a[i .. $];
+        result ~= b[j .. $];
+        return result;
     }
 
     private void forget(size_t wire) {

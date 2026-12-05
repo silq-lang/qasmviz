@@ -3628,6 +3628,23 @@ terminal = measure q[3];"""
         self.assertEqual(result['mcm-count'], {'lower': 2, 'upper': 2})
         self.assertEqual(result['mcm-depth'], 2)
 
+    def test_streamed_feedback_corrections_update_later_readouts(self):
+        source = HEADER + """qubit[24] q; bit b; bit saved; bit c;
+h q[0]; cx q[0],q[1]; b = measure q[0]; saved = b;
+b = measure q[3];
+if (%s) { x q[1]; }
+c = measure q[1]; if (c) { t q[2]; }
+h q[8:15];
+"""
+        for target, (numerator, denominator) in (((), (9, 2)), (('--clifford-t',), (6, 1))):
+            for guard, t_cost in (('saved', 0), ('!saved', 1)):
+                with self.subTest(target=target, guard=guard):
+                    report = json.loads(cli(source % guard, *target, '--cost', '--json').stdout)
+                    self.assertEqual(report['expected-counts']['status'], 'exact')
+                    self.assertEqual(report['expected-counts']['t-count'], {'numerator': t_cost, 'denominator': 1})
+                    self.assertEqual(report['expected-depths']['depth'],
+                                     {'numerator': numerator + denominator * t_cost, 'denominator': denominator})
+
     def test_streamed_depth_uses_readout_versions_and_certified_independence(self):
         header = HEADER + 'qubit[31] q; bit b; '
         repeated = header + (
