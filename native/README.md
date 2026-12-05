@@ -43,6 +43,9 @@ qasmviz --shots=1000 --seed=7 --json circuit.qasm
 - Use `--input NAME=VALUE` to bind an OpenQASM input. `--eps` sets the
   approximation budget per synthesized rotation. `--legacy-u` selects
   the OpenQASM 2 phase convention for uppercase `U` in OpenQASM 3 input.
+- `--show` draws gates and measurement wires in the Python CLI's text layout.
+  Use `--compact` for the single-line-per-qubit layout. `--fold` sets the
+  display width.
 - `--run` reports one trajectory with its final statevector. `--shots N`
   restarts the circuit for each trajectory and counts classical bit strings.
   It also groups typed `output` values when present. `--seed` accepts

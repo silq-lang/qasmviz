@@ -22,6 +22,7 @@ import optimize : Edit, GateSite, applyEdits, before, simplifyGates;
 import probability : AnalysisUnavailable, ExactVector, ProofBudget, Quadratic;
 import routing : FezLayout;
 import static_costs : staticCosts;
+import text_drawing : TextDrawing;
 import timing_constraints : Constraint, minimize;
 import unitary : Complex64, EigenphaseError, Matrix, cis, controlled, denseEigenbasis, euler, eulerGate, fitsUnitary, qubitEigenbasis,
                  piLiteral, poweredMatrixGate, transformEigenphases, unitary, withPhase;
@@ -377,7 +378,7 @@ private class Shot {
 
 struct Options {
     bool cliffordT, simulate, dump2, show, defaultShow, noCancelSwaps, legacyU;
-    bool skipCosts, skipQasm3;
+    bool skipCosts, skipQasm3, compact;
     long folding = -1;
     CliffordBasis basis;
     NativeTarget hardware;
@@ -8118,8 +8119,31 @@ private class Frontend {
 
     string draw() {
         auto addressed = physicalWidth && options.hardware.isFez ? result.width : physicalWidth;
-        auto diagram = new Drawing(result.width, options.folding, addressed);
-        size_t labels;
+        Drawing compact;
+        TextDrawing diagram;
+        size_t[Binding] classicalWires;
+        if (options.compact) compact = new Drawing(result.width, options.folding, addressed);
+        else {
+            if (result.width > 4096 || bitRegisters.length > 4096 - result.width)
+                throw new DrawingUnavailable("diagram exceeds 4096 wires");
+            string[] names;
+            foreach (wire; 0 .. result.width)
+                names ~= wire < addressed ? format!"$%s: "(wire) : format!"%s: "(wire);
+            if (options.hardware.layout is null)
+                foreach (stmt; program.statements) {
+                    auto binding = destinations.get(stmt, null);
+                    if (binding is null || binding.type != Type.qubit || !binding.array) continue;
+                    foreach (index; 0 .. binding.size)
+                        names[binding.first + index] = format!"%s_%s: "(binding.name, index);
+                }
+            foreach (binding; bitRegisters) {
+                classicalWires[binding] = names.length;
+                names ~= binding.array ? format!"%s: %s/"(binding.name, binding.size) :
+                                         format!"%s: "(binding.first);
+            }
+            diagram = new TextDrawing(names, result.width, options.folding, options.hardware.flag.length != 0);
+        }
+        size_t labels, nesting;
         auto statics = new Shot();
 
         string text(Span span) {
@@ -8127,49 +8151,124 @@ private class Frontend {
             return program.source[span.begin .. span.end].replace("\n", " ").strip();
         }
 
+        void gate(string name, size_t[] wires, string modifier = "", double[] parameters = null) {
+            if (compact !is null) compact.gate(name, wires, modifier);
+            else diagram.gate(name, wires, modifier, parameters);
+        }
+
+        void note(string caption, size_t[] wires = []) {
+            if (compact !is null) compact.note(caption, wires);
+            else diagram.note(caption, wires);
+        }
+
+        string labelId() {
+            return to!string(compact !is null ? labels++ : nesting);
+        }
+
+        void startFlow(string caption, Statement stmt, size_t[] wires, bool conditional = false) {
+            if (compact !is null) {
+                note(conditional ? caption ~ " " ~ text(stmt.value.span) : caption, wires);
+                return;
+            }
+            size_t[] keys;
+            size_t row = size_t.max;
+            string indicator;
+            bool positive = true;
+            if (conditional) {
+                try {
+                    keys = guardBits(stmt.value, statics);
+                    auto test = scalarBit(stmt.value, statics);
+                    if (test.valid) {
+                        foreach (binding, line; classicalWires) {
+                            if (test.key < binding.readySlot || test.key - binding.readySlot >= binding.size) continue;
+                            row = line;
+                            positive = test.positive;
+                            if (binding.array)
+                                indicator = format!"%s_%s=0x%s"(binding.name, test.key - binding.readySlot, cast(int) positive);
+                            break;
+                        }
+                    } else {
+                        auto condition = qasm2Condition(stmt.value, statics);
+                        row = classicalWires.get(condition.binding, size_t.max);
+                        if (row != size_t.max)
+                            indicator = format!"%s0x%x"(condition.inverted ? "!" : "", condition.value);
+                    }
+                } catch (Qasm2ExportError) {
+                } catch (AnalysisUnavailable) {
+                }
+                if (row == size_t.max) caption ~= " " ~ text(stmt.value.span);
+            }
+            ++nesting;
+            diagram.begin(caption, wires, keys, row, indicator, positive);
+        }
+
+        void nextArm(string caption, size_t[] wires) {
+            if (compact !is null) note(caption, wires);
+            else diagram.nextArm(caption);
+        }
+
+        void endFlow(string caption, size_t[] wires) {
+            if (compact !is null) note(caption, wires);
+            else {
+                diagram.end(caption);
+                --nesting;
+            }
+        }
+
         void block(Statement[] statements) {
             foreach (stmt; statements) {
                 if (stmt.quantumCall !is null || stmt in calibratedMeasurements) {
-                    diagram.note(text(stmt.span), affected(stmt));
+                    note(text(stmt.span), affected(stmt));
                     continue;
                 }
                 switch (stmt.op) {
                     case Op.if_:
-                        auto label = format!"%s"(labels++);
-                        diagram.note("If-" ~ label ~ " " ~ text(stmt.value.span), affected(stmt));
+                        auto label = labelId();
+                        auto wires = affected(stmt);
+                        startFlow("If-" ~ label, stmt, wires, true);
                         block(stmt.body);
                         if (stmt.alternative.length) {
-                            diagram.note("Else-" ~ label, affected(stmt));
+                            nextArm("Else-" ~ label, wires);
                             block(stmt.alternative);
                         }
-                        diagram.note("End-" ~ label, affected(stmt));
+                        endFlow("End-" ~ label, wires);
                         break;
                     case Op.switch_:
+                        auto label = compact is null ? labelId() : "";
                         auto wires = affected(stmt);
-                        diagram.note("Switch " ~ text(stmt.value.span), wires);
+                        startFlow((label.length ? "Switch-" ~ label : "Switch") ~ " " ~ text(stmt.value.span), stmt, wires);
                         foreach (arm; stmt.cases) {
                             string[] values;
                             foreach (value; arm.labels) values ~= text(value.span);
-                            diagram.note("Case " ~ values.join(", "), wires);
+                            nextArm(label.length ? "Case-" ~ label ~ " (" ~ values.join(", ") ~ ")" :
+                                                   "Case " ~ values.join(", "), wires);
                             block(arm.body);
                         }
                         if (stmt.hasDefault) {
-                            diagram.note("Default", wires);
+                            nextArm(label.length ? "Case-" ~ label ~ " default" : "Default", wires);
                             block(stmt.alternative);
                         }
-                        diagram.note("End switch", wires);
+                        endFlow(label.length ? "End-" ~ label : "End switch", wires);
                         break;
                     case Op.for_, Op.while_:
-                        auto id = format!"%s"(labels++);
-                        auto caption = stmt.op == Op.while_ ? "While-" ~ id ~ " " ~ text(stmt.value.span) :
-                                      "For-" ~ id ~ " " ~ stmt.name;
-                        diagram.note(caption, affected(stmt));
+                        auto id = labelId();
+                        auto wires = affected(stmt);
+                        auto caption = stmt.op == Op.while_ ? "While-" ~ id : "For-" ~ id ~ " " ~ stmt.name;
+                        if (stmt.op == Op.for_ && compact is null) {
+                            auto values = domain(stmt, statics, 4);
+                            if (values.known && values.complete && !values.values.length) {
+                                auto stop = values.first + values.length * values.step;
+                                caption = values.step == 1 ? format!"For-%s range(%s, %s)"(id, values.first, stop) :
+                                          format!"For-%s range(%s, %s, %s)"(id, values.first, stop, values.step);
+                            }
+                        }
+                        startFlow(caption, stmt, wires, stmt.op == Op.while_);
                         auto binding = destinations.get(stmt, null);
                         auto iteration = stmt.op == Op.for_ ? domain(stmt, statics, 1) : Domain.init;
                         if (binding !is null && iteration.known && iteration.complete && iteration.length == 1)
                             setIteration(statics, binding, iteration, 0, stmt.span);
                         block(stmt.body);
-                        diagram.note("End-" ~ id, affected(stmt));
+                        endFlow("End-" ~ id, wires);
                         break;
                     case Op.block:
                         block(stmt.body);
@@ -8183,18 +8282,31 @@ private class Frontend {
                             auto wires = runtimeWires(stmt.wires[0], statics);
                             auto selection = measurementLanes(stmt, target, statics, wires.length);
                             foreach (i, wire; wires) {
+                                if (diagram !is null && target !is null && !target.dimensions.length) {
+                                    auto bit = bitAddress(target, selection[i].bit, statics);
+                                    if (auto row = bit.register_ in classicalWires) {
+                                        diagram.measure(wire, *row, bit.key, bit.register_.array ? to!string(bit.offset) : "");
+                                        continue;
+                                    }
+                                }
                                 auto label = target is null ? "M" : target.dimensions.length ?
                                              "M→" ~ (stmt.target.name.length ? text(stmt.target.span) : target.name) :
                                              target.size == 1 ? "M→" ~ target.name :
                                              format!"M→%s[%s]"(target.name, selection[i].bit);
-                                diagram.gate(label, [wire]);
+                                gate(label, [wire]);
                             }
                         } catch (AnalysisUnavailable) {
-                            diagram.note(text(stmt.span), affected(stmt));
+                            note(text(stmt.span), affected(stmt));
                         }
                         break;
                     case Op.gate:
-                        if (!stmt.wires.length) break;
+                        if (!stmt.wires.length) {
+                            if (diagram !is null && stmt.name == "gphase")
+                                try { diagram.addPhase(gateAngles(stmt, statics)[0].numeric()); }
+                                catch (SynthesisError) {}
+                                catch (AnalysisUnavailable) {}
+                            break;
+                        }
                         try {
                             visitGate(stmt, statics, (ids, wireList) {
                                 if (!targeted) {
@@ -8203,53 +8315,62 @@ private class Frontend {
                                     auto label = stmt.name ~ (angles.length ? "(" ~ angles.join(", ") ~ ")" : "");
                                     foreach_reverse (mod; stmt.modifiers)
                                         label = (mod.parameter is null ? mod.name : "pow(" ~ text(mod.parameter.span) ~ ")") ~ " @ " ~ label;
-                                    diagram.gate(label, ids, stmt.modifier);
+                                    double[] parameters;
+                                    if (diagram !is null && !stmt.modifiers.length)
+                                        try { foreach (angle; gateAngles(stmt, statics)) parameters ~= angle.numeric(); }
+                                        catch (SynthesisError) {}
+                                        catch (AnalysisUnavailable) {}
+                                    gate(label, ids, stmt.modifier, parameters);
                                 } else if (auto recipe = stmt in parametricGates) {
                                     visitParametric(*recipe, wireList, stmt.span, (name, label, wires, cost) {
                                         if (name == "gphase") return;
                                         size_t[] actual;
                                         foreach (wire; wires) actual ~= wire.id;
-                                        diagram.gate(label, actual);
+                                        gate(label, actual);
                                     });
-                                } else foreach (gate; decompose(stmt, gateArguments(stmt, statics), wireList)) {
-                                    if (gate.name == "gphase") continue;
+                                } else foreach (operation; decompose(stmt, gateArguments(stmt, statics), wireList)) {
+                                    if (operation.name == "gphase") {
+                                        if (diagram !is null && operation.parameters.length)
+                                            diagram.addPhase(operation.parameters[0]);
+                                        continue;
+                                    }
                                     size_t[] wires;
-                                    foreach (wire; gate.wires) wires ~= wire.id;
-                                    diagram.gate(primitiveLabel(gate), wires);
+                                    foreach (wire; operation.wires) wires ~= wire.id;
+                                    gate(primitiveLabel(operation), wires, "", operation.parameters);
                                 }
                             });
                         } catch (AnalysisUnavailable) {
-                            diagram.note(text(stmt.span), affected(stmt));
+                            note(text(stmt.span), affected(stmt));
                         } catch (SynthesisError) {
-                            diagram.note(text(stmt.span), affected(stmt));
+                            note(text(stmt.span), affected(stmt));
                         }
                         break;
                     case Op.reset:
                         try {
-                            foreach (wire; runtimeWires(stmt.wires[0], statics)) diagram.gate("|0⟩", [wire]);
-                        } catch (AnalysisUnavailable) { diagram.note(text(stmt.span), affected(stmt)); }
+                            foreach (wire; runtimeWires(stmt.wires[0], statics)) gate("|0⟩", [wire]);
+                        } catch (AnalysisUnavailable) { note(text(stmt.span), affected(stmt)); }
                         break;
                     case Op.barrier:
-                        diagram.gate("barrier", affected(stmt));
+                        gate("barrier", affected(stmt));
                         break;
                     case Op.delay:
-                        diagram.gate("Delay(" ~ text(stmt.size.span) ~ ")", affected(stmt));
+                        gate("Delay(" ~ text(stmt.size.span) ~ ")", affected(stmt));
                         break;
                     case Op.box:
                         auto wires = affected(stmt);
-                        diagram.note(stmt.size is null ? "Box" : "Box " ~ text(stmt.size.span), wires);
+                        note(stmt.size is null ? "Box" : "Box " ~ text(stmt.size.span), wires);
                         block(stmt.body);
-                        diagram.note("End box", wires);
+                        note("End box", wires);
                         break;
                     case Op.assign, Op.break_, Op.continue_, Op.end_:
-                        diagram.note(text(stmt.span));
+                        note(text(stmt.span));
                         break;
                     default: break;
                 }
             }
         }
         block(program.statements);
-        return diagram.finish();
+        return compact !is null ? compact.finish() : diagram.finish();
     }
 
     string exportQasm2() {

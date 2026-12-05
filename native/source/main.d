@@ -118,6 +118,7 @@ int main(string[] args) {
                         loopLimit = true;
                         break;
                     case "--show": options.show = true; break;
+                    case "--compact": options.compact = true; break;
                     case "--fold":
                         if (split >= 0) options.folding = to!long(value());
                         else if (i + 1 < args.length) {
@@ -187,7 +188,10 @@ int main(string[] args) {
                 continue;
             }
             if (paths.length > 1) writeln("### ", filename);
-            if (result.diagram.length) write(result.diagram);
+            if (result.diagram.length) {
+                write(result.diagram);
+                if (result.diagram[$-1] != '\n') writeln();
+            }
             if (dump) {
                 write(result.qasm);
                 if (!result.qasm.length || result.qasm[$-1] != '\n') writeln();
@@ -217,6 +221,7 @@ private void printHelp() {
     writeln();
     writeln("Select output");
     writeln("  --show [--fold[=N]]    Draw the circuit, optionally folded to N columns.");
+    writeln("  --compact             Use the one-line-per-qubit circuit drawing.");
     writeln("  --dump / --dump2      Emit OpenQASM 3 or strict OpenQASM 2.");
     writeln("  --cost / --no-cost    Include or suppress resource estimates.");
     writeln("  --run                 Simulate one trajectory and print its final state.");

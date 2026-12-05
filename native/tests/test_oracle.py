@@ -1,5 +1,6 @@
 """Check native output against the existing Python conformance oracle."""
 
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -16,6 +17,26 @@ from run_port_corpus import MANIFEST, run_case
 
 
 class OracleTests(unittest.TestCase):
+    def test_text_diagrams_match_python(self):
+        header = 'OPENQASM 3.0; include "stdgates.inc"; '
+        cases = (
+            ('qubit[3] r; bit[2] c; h r[0]; x r[1]; cx r[0],r[2]; c[1]=measure r[2]; reset r[1];', -1),
+            ('qubit[2] q; h q[0]; s q[0]; h q[1]; x q[0]; cx q[0],q[1]; t q[1];', 18),
+            ('qubit[4] q; bit[3] c; reset q[0]; c[1]=measure q[2]; p(pi/4) q[0]; '
+             'h q[3]; h q[1]; y q[3]; c[0]=measure q[0];', -1),
+            ('qubit[3] q; bit[2] c; h q[0]; c[1]=measure q[0]; '
+             'if(c[1]) { x q[1]; } else { h q[2]; } t q[1];', -1),
+            ('qubit[3] q; for int i in [0:2] { x q[0]; cx q[0],q[1]; } h q[2];', -1),
+            ('qubit[3] q; gphase(pi/4); cp(pi/2) q[0],q[2]; cry(pi/2) q[2],q[0]; barrier q;', -1),
+        )
+        for body, fold in cases:
+            with self.subTest(body=body, fold=fold):
+                source = header + body
+                expected = str(parse(source).draw(fold=fold)).replace('|0>', '|0⟩')
+                result = subprocess.run([BINARY, '--show', '--no-cost', f'--fold={fold}', '--json'],
+                                        input=source, text=True, capture_output=True, check=True)
+                self.assertEqual(json.loads(result.stdout)['diagram'], expected)
+
     def test_dense_simulation_preserves_controls_wire_order_and_phase(self):
         from qiskit import QuantumCircuit
         from qiskit.quantum_info import Statevector
@@ -28,7 +49,6 @@ h q[3]; sx q[2]; gphase(pi/11);
 '''
         result = subprocess.run([BINARY, '--run', '--json'], input=source, text=True,
                                 capture_output=True, check=True)
-        import json
         native = np.zeros(1 << 11, dtype=complex)
         for entry in json.loads(result.stdout)['statevector']:
             native[int(entry['basis'][::-1], 2)] = complex(entry['re'], entry['im'])

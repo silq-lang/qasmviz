@@ -3729,8 +3729,11 @@ if (n == 16) { s q[2]; }
         source = HEADER + 'qubit[2] q; bit m; x q[0]; m=measure q[0]; if(m){cx q[0],q[1]; x q[1];}'
         output = cli(source).stdout
         self.assertIn('If-0', output)
-        self.assertIn('M→m', output)
+        self.assertIn('┤M├', output)
         self.assertIn('depth:', output)
+        compact = cli(source, '--compact', '--show', '--no-cost').stdout
+        self.assertIn('M→m', compact)
+        self.assertEqual(len(compact.splitlines()), 2)
         result = json.loads(cli(source, '--clifford-t', '--show', '--fold=24',
                                 '--dump', '--dump2', '--run', '--cost', '--json').stdout)
         self.assertGreater(result['diagram'].count('q_0:'), 1)
