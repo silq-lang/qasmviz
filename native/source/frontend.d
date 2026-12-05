@@ -8145,7 +8145,8 @@ private class Frontend {
                     auto binding = destinations.get(stmt, null);
                     if (binding is null || binding.type != Type.qubit || !binding.array) continue;
                     foreach (index; 0 .. binding.size)
-                        names[binding.first + index] = format!"%s_%s: "(binding.name, index);
+                        names[binding.first + index] = binding.size == 1 ? binding.name ~ ": " :
+                                                                            format!"%s_%s: "(binding.name, index);
                 }
             foreach (binding; bitRegisters) {
                 classicalWires[binding] = names.length;
@@ -8267,10 +8268,18 @@ private class Frontend {
                         auto caption = stmt.op == Op.while_ ? "While-" ~ id : "For-" ~ id ~ " " ~ stmt.name;
                         if (stmt.op == Op.for_ && compact is null) {
                             auto values = domain(stmt, statics, 4);
-                            if (values.known && values.complete && !values.values.length) {
-                                auto stop = values.first + values.length * values.step;
-                                caption = values.step == 1 ? format!"For-%s range(%s, %s)"(id, values.first, stop) :
-                                          format!"For-%s range(%s, %s, %s)"(id, values.first, stop, values.step);
+                            if (values.known && values.complete) {
+                                if (stmt.last !is null) {
+                                    auto stop = known(stmt.last, statics).value.numerator + (values.step < 0 ? -1 : 1);
+                                    caption = values.step == 1 ? format!"For-%s range(%s, %s)"(id, values.first, stop) :
+                                              format!"For-%s range(%s, %s, %s)"(id, values.first, stop, values.step);
+                                } else {
+                                    string[] indexes;
+                                    foreach (value; values.values[0 .. min(4, values.values.length)])
+                                        indexes ~= format!"%s"(value.value.numerator);
+                                    if (values.values.length > 4) indexes ~= "...";
+                                    caption = "For-" ~ id ~ " (" ~ indexes.join(", ") ~ (indexes.length == 1 ? ",)" : ")");
+                                }
                             }
                         }
                         startFlow(caption, stmt, wires, stmt.op == Op.while_);
@@ -8328,9 +8337,14 @@ private class Frontend {
                                         label = (mod.parameter is null ? mod.name : "pow(" ~ text(mod.parameter.span) ~ ")") ~ " @ " ~ label;
                                     double[] parameters;
                                     if (diagram !is null && !stmt.modifiers.length)
-                                        try { foreach (angle; gateAngles(stmt, statics)) parameters ~= angle.numeric(); }
-                                        catch (SynthesisError) {}
-                                        catch (AnalysisUnavailable) {}
+                                        foreach (arg; stmt.arguments) {
+                                            auto value = known(arg, statics);
+                                            if (value is null || !value.finite || value.timing || value.complexValue) {
+                                                parameters = null;
+                                                break;
+                                            }
+                                            parameters ~= asDouble(value);
+                                        }
                                     gate(label, ids, stmt.modifier, parameters);
                                 } else if (auto recipe = stmt in parametricGates) {
                                     visitParametric(*recipe, wireList, stmt.span, (name, label, wires, cost) {

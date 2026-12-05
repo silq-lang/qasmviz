@@ -72,16 +72,34 @@ private Cell onWire(dstring label, dchar up = ' ', dchar down = ' ') {
 }
 
 private string angleText(double angle) {
-    if (angle == 0) return "0";
-    auto turns = angle / cast(double) PI;
-    if (isFinite(turns) && abs(turns) < 1000) {
+    enum epsilon = 1e-9;
+    enum pi = cast(double) PI;
+    if (!isFinite(angle)) return format!"%.5g"(angle);
+    auto magnitude = abs(angle);
+    if (magnitude < epsilon) return "0";
+    auto sign = angle < 0 ? "-" : "";
+    auto turns = magnitude / pi;
+    auto whole = round(turns);
+    if (whole >= 1 && abs(turns - whole) < epsilon)
+        return sign ~ (whole == 1 ? "" : format!"%.0f"(whole)) ~ "π";
+    double power = pi;
+    foreach (exponent; 2 .. 5) {
+        power *= pi;
+        if (abs(magnitude - power) < epsilon) return format!"%sπ**%s"(sign, exponent);
+    }
+    if (turns < 16) {
+        auto reciprocal = cast(long) round(1 / turns);
+        if (reciprocal > 1 && reciprocal <= 99 && abs(magnitude - pi / reciprocal) < epsilon)
+            return format!"%sπ/%s"(sign, reciprocal);
         foreach (long denominator; 1 .. 17) {
             auto numerator = cast(long) round(turns * denominator);
-            if (!numerator || abs(turns - cast(double) numerator / denominator) > 1e-12) continue;
-            auto sign = numerator < 0 ? "-" : "";
-            auto count = abs(numerator);
-            return sign ~ (count == 1 ? "" : to!string(count)) ~ "π" ~
-                   (denominator == 1 ? "" : format!"/%s"(denominator));
+            if (numerator < 1 || numerator > 16 || abs(magnitude - pi * numerator / denominator) >= epsilon) continue;
+            return sign ~ (numerator == 1 ? "" : to!string(numerator)) ~ "π" ~ format!"/%s"(denominator);
+        }
+        foreach (long denominator; 1 .. 17) {
+            auto numerator = cast(long) round(magnitude * pi * denominator);
+            if (numerator < 1 || numerator > 16 || abs(magnitude - numerator / (denominator * pi)) >= epsilon) continue;
+            return sign ~ to!string(numerator) ~ "/" ~ (denominator == 1 ? "" : to!string(denominator)) ~ "π";
         }
     }
     return format!"%.5g"(angle);

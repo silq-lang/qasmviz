@@ -27,7 +27,9 @@ class OracleTests(unittest.TestCase):
             ('qubit[3] q; bit[2] c; h q[0]; c[1]=measure q[0]; '
              'if(c[1]) { x q[1]; } else { h q[2]; } t q[1];', -1),
             ('qubit[3] q; for int i in [0:2] { x q[0]; cx q[0],q[1]; } h q[2];', -1),
+            ('qubit[2] q; for int i in {1,3,7,9,11} { h q[0]; }', -1),
             ('qubit[3] q; gphase(pi/4); cp(pi/2) q[0],q[2]; cry(pi/2) q[2],q[0]; barrier q;', -1),
+            ('qubit[1] data; p(pi/32) data[0]; rz(10*pi) data[0];', -1),
         )
         for body, fold in cases:
             with self.subTest(body=body, fold=fold):
