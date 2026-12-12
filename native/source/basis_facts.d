@@ -209,6 +209,21 @@ final class BasisFacts {
         wires[wire].isolated = true;
     }
 
+    void invalidate(size_t wire) {
+        change(wire, fresh(), false, []);
+        wires[wire].isolated = false;
+    }
+
+    BasisFacts armInput(size_t[] selected) {
+        auto entry = new BasisFacts(budget);
+        foreach (wire; selected) {
+            auto basis = wires.get(wire, WireFacts.init).basisValue;
+            if (basis == 1) entry.gate(Primitive("x", [Wire(wire)]));
+            if (basis == 2) entry.invalidate(wire);
+        }
+        return entry;
+    }
+
     private uint[] fresh() { return [++nextVariable]; }
 
     void flipByReadout(size_t wire, const(uint)[] sample, bool inverted) {

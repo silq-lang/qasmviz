@@ -6487,6 +6487,29 @@ private class Frontend {
         return denominator == 1 || denominator == 2;
     }
 
+    void completeChoice(ScheduleNode node) {
+        node.wires = scheduledWires(node.yes, node.no);
+        bool[size_t] touched, written;
+        foreach (arm; [node.yes, node.no]) foreach (child; arm) {
+            switch (child.kind) {
+                case LayerKind.measure:
+                    node.nestedFlow = true;
+                    foreach (key; child.keys) touched[key] = written[key] = true;
+                    break;
+                case LayerKind.choice:
+                    node.nestedFlow = true;
+                    foreach (key; child.keys) touched[key] = true;
+                    foreach (key; child.branchKeys) touched[key] = true;
+                    foreach (key; child.writtenKeys) written[key] = true;
+                    break;
+                default: break;
+            }
+        }
+        spendSchedule(touched.length + written.length);
+        node.branchKeys = touched.keys;
+        node.writtenKeys = written.keys;
+    }
+
     ScheduleNode[] schedule(Statement[] statements, Shot statics, bool arm = false, bool[size_t]* boxNops = null) {
         ScheduleNode[] output;
         foreach (stmt; statements) {
@@ -6508,7 +6531,7 @@ private class Frontend {
                 case Op.declare:
                     if (!stmt.wires.length) {
                         auto binding = destinations.get(stmt, null);
-                        if (binding !is null && binding.dimensions.length && stmt.value is null) break;
+                        if (stmt.value is null && (arm || binding !is null && binding.dimensions.length)) break;
                         if (!stmt.constant && (stmt.type == Type.bit || stmt.type == Type.bool_ ||
                             stmt.type == Type.duration || stmt.type == Type.stretch || integerType(stmt.type))) {
                             try { node = classicalCopy(stmt, statics, arm); }
@@ -6521,11 +6544,11 @@ private class Frontend {
                     node = classicalCopy(stmt, statics, arm);
                     break;
                 case Op.measure:
-                    if (arm) throw new AnalysisUnavailable();
                     node = new ScheduleNode(LayerKind.measure);
                     node.wires = runtimeWires(stmt.wires[0], statics, true);
                     auto target = destinations.get(stmt, null);
                     if (target !is null) {
+                        if (arm && target in statics.values) throw new AnalysisUnavailable();
                         if (target.type != Type.bit || target.dimensions.length && target.valueWidth)
                             throw new AnalysisUnavailable();
                         foreach (lane; measurementLanes(stmt, target, statics, node.wires.length))
@@ -6550,7 +6573,7 @@ private class Frontend {
                         node.positiveGuard = true;
                         node.yes = schedule(selectArm(stmt, BigInt(1)), statics, true, boxNops);
                         node.no = schedule(selectArm(stmt, BigInt(0)), statics, true, boxNops);
-                        node.wires = scheduledWires(node.yes, node.no);
+                        completeChoice(node);
                     } else {
                         if (stmt.cases.length > 128) throw new AnalysisUnavailable();
                         auto fallback = schedule(stmt.alternative, statics, true, boxNops);
@@ -6560,7 +6583,7 @@ private class Frontend {
                             node.complexGuard = true;
                             node.yes = schedule(candidate.body, statics, true, boxNops);
                             node.no = fallback;
-                            node.wires = scheduledWires(node.yes, node.no);
+                            completeChoice(node);
                             fallback = [node];
                         }
                     }
@@ -6671,7 +6694,6 @@ private class Frontend {
                     if (guard !is null) {
                         output ~= schedule(guard.zero ? stmt.alternative : stmt.body, statics, arm, boxNops);
                     } else {
-                        if (arm) throw new AnalysisUnavailable();
                         node = new ScheduleNode(LayerKind.choice);
                         node.keys = guardBits(stmt.value, statics);
                         if (!node.keys.length) throw new AnalysisUnavailable();
@@ -6683,7 +6705,7 @@ private class Frontend {
                         } else guardTable(stmt.value, statics, node);
                         node.yes = schedule(stmt.body, statics, true, boxNops);
                         node.no = schedule(stmt.alternative, statics, true, boxNops);
-                        node.wires = scheduledWires(node.yes, node.no);
+                        completeChoice(node);
                     }
                     break;
                 case Op.for_:
@@ -6742,8 +6764,8 @@ private class Frontend {
             if (result.dynamic && !opaquePulses && !mutableExternCalls) {
                 auto budget = new ProofBudget(sourceWork(2048, 24));
                 auto trace = traceReadouts(nodes, budget);
-                if (trace.activeCount) {
-                    result.counts["mcm-count"] = Bound(trace.activeCount, trace.activeCount);
+                if (trace.activeUpper && trace.activeReadoutsKnown) {
+                    result.counts["mcm-count"] = Bound(trace.activeLower, trace.activeUpper);
                     Clock before, after;
                     before.visit(nodes, false, true);
                     after.visit(nodes, true, true);

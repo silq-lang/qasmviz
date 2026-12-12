@@ -5,6 +5,7 @@ import exact : Rational;
 import gates : Primitive, Wire;
 import probability : AnalysisUnavailable, ProofBudget;
 import schedule : LayerKind, ScheduleNode, guardWidthLimit;
+import std.algorithm : max, min;
 
 /// An additive cost may be unknown while independent metrics are exact.
 struct FeedbackResult {
@@ -75,12 +76,19 @@ private Arm summarize(ScheduleNode[] nodes, ProofBudget budget) {
     return result;
 }
 
+private struct ArmTraces {
+    ReadoutTrace* yes, no;
+}
+
 struct ReadoutTrace {
     private BitValue[guardWidthLimit][ScheduleNode] guards;
     private bool[Readout] observed;
-    private size_t lastObservedReadout;
+    private size_t lastBasisQuery;
     private bool supported = true;
-    size_t activeCount;
+    private ArmTraces[ScheduleNode] branches;
+    size_t activeLower, activeUpper;
+
+    bool activeReadoutsKnown() const { return supported || !branches.length; }
 }
 
 ReadoutTrace traceReadouts(ScheduleNode[] nodes, ProofBudget budget) {
@@ -108,18 +116,33 @@ ReadoutTrace traceReadouts(ScheduleNode[] nodes, ProofBudget budget) {
                 auto measurement = value.source.measurement;
                 if (measurement !is null) {
                     trace.observed[value.source] = true;
-                    if (value.source.position > trace.lastObservedReadout) trace.lastObservedReadout = value.source.position;
+                    trace.lastBasisQuery = max(trace.lastBasisQuery, value.source.position);
                     if (node.wires.length) {
                         if (!measurement.activeReadouts.length) measurement.activeReadouts.length = measurement.wires.length;
                         if (!measurement.activeReadouts[value.source.index]) {
                             measurement.activeReadouts[value.source.index] = true;
-                            ++trace.activeCount;
+                            ++trace.activeLower;
+                            ++trace.activeUpper;
                         }
                     }
                 }
                 if (index < operands.length) operands[index] = value;
             }
             trace.guards[node] = operands;
+            if (node.nestedFlow) {
+                // An arm starts with its own readout versions. A write that
+                // escapes the arm requires a path-dependent value at the join.
+                auto yes = new ReadoutTrace;
+                auto no = new ReadoutTrace;
+                *yes = traceReadouts(node.yes, budget);
+                *no = traceReadouts(node.no, budget);
+                trace.branches[node] = ArmTraces(yes, no);
+                trace.lastBasisQuery = i;
+                trace.supported &= yes.supported && no.supported;
+                trace.activeLower += min(yes.activeLower, no.activeLower);
+                trace.activeUpper += max(yes.activeUpper, no.activeUpper);
+                foreach (key; node.writtenKeys) values.remove(key);
+            }
         }
     }
     return trace;
@@ -207,10 +230,10 @@ private Rational* branchProbability(ScheduleNode node, BitValue[guardWidthLimit]
     return total.boxed();
 }
 
-FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBudget budget) {
+FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBudget budget, BasisFacts facts = null) {
     if (!trace.supported) throw new AnalysisUnavailable();
     FeedbackResult result;
-    auto facts = new BasisFacts(budget);
+    if (facts is null) facts = new BasisFacts(budget);
     ReadoutAlias[const(uint)[]] previousParities;
     BasisReadout[Readout] basisReadouts;
 
@@ -269,13 +292,39 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
             auto p = branchProbability(node, trace.guards[node], result);
             if (node.guardOutcomes.length) result.branchProbabilities[node] = p;
             auto yes = node.yes, no = node.no;
+            if (auto arms = node in trace.branches) {
+                FeedbackResult local(ScheduleNode[] block, ReadoutTrace* readouts) {
+                    if (!block.length) return FeedbackResult.init;
+                    return analyzeFeedback(block, *readouts, budget, facts.armInput(node.wires));
+                }
+                auto one = Rational(1);
+                if (p !is null && (p.isZero() || *p == one)) {
+                    auto chosen = p.isZero() ? local(no, arms.no) : local(yes, arms.yes);
+                    foreach (name, value; chosen.counts) add(name, value);
+                } else {
+                    auto a = local(yes, arms.yes), b = local(no, arms.no);
+                    bool[string] names;
+                    foreach (name; a.counts.keys) names[name] = true;
+                    foreach (name; b.counts.keys) names[name] = true;
+                    auto zero = new Rational(0);
+                    foreach (name; names.keys) {
+                        auto u = a.counts.get(name, zero), v = b.counts.get(name, zero);
+                        if (u is null || v is null) add(name, null);
+                        else if (*u == *v) add(name, u);
+                        else add(name, p is null ? null : (*p * *u + (one - *p) * *v).boxed());
+                    }
+                }
+                foreach (wire; node.wires) facts.invalidate(wire);
+                facts.boundary();
+                continue;
+            }
             if (p !is null && (*p == Rational(0) || *p == Rational(1))) {
                 quantum(p.isZero() ? no : yes);
                 continue;
             }
             auto a = summarize(yes, budget), b = summarize(no, budget);
             foreach (wire; node.wires) facts.loseIsolation(wire);
-            if (i < trace.lastObservedReadout) {
+            if (i < trace.lastBasisQuery) {
                 // A guarded bit flip XORs the latched measurement's basis
                 // expression with the target, even after the bit is copied.
                 if (!a.basisEffectsKnown || !b.basisEffectsKnown) throw new AnalysisUnavailable();

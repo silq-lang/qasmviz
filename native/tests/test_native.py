@@ -3672,6 +3672,37 @@ h q[8:15];
         observed = json.loads(cli(source + 'if (terminal) { t q[2]; }', '--json').stdout)
         self.assertNotIn('expected-counts', observed)
 
+    def test_streamed_counts_summarize_branch_local_measurements(self):
+        source = HEADER + """qubit[24] q; bit outer;
+h q[0]; outer = measure q[0];
+if (outer) {
+    %s
+    h q[1]; bit inner = measure q[1];
+    if (inner) { t q[2]; }
+}
+h q[8:15];
+"""
+        for reset in ('', 'reset q[1];'):
+            for flags in ((), ('--clifford-t',)):
+                with self.subTest(reset=reset, flags=flags):
+                    report = json.loads(cli(source % reset, *flags, '--json').stdout)
+                    expected = report['expected-counts']
+                    self.assertEqual(expected['status'], 'exact')
+                    self.assertEqual(expected['t-count'], {'numerator': 1, 'denominator': 4})
+                    self.assertEqual(expected['measurements'], {'numerator': 3, 'denominator': 2})
+                    self.assertEqual(report['mcm-count'], {'lower': 1, 'upper': 2})
+                    self.assertEqual(report['depth-bounds']['t-depth'], {'lower': 0, 'upper': 1})
+
+        unknown_entry = (source % '').replace('h q[0];', 'h q[1]; h q[0];')
+        report = json.loads(cli(unknown_entry, '--json').stdout)
+        self.assertEqual(report['expected-counts']['status'], 'partial')
+        self.assertIsNone(report['expected-counts']['t-count'])
+
+        corrected = (source % '').replace('if (outer) {', 'if (outer) { x q[1]; }\nif (outer) {', 1)
+        corrected = corrected.replace('h q[1]; bit inner', 'bit inner')
+        report = json.loads(cli(corrected, '--json').stdout)
+        self.assertIsNone(report['expected-counts']['t-count'])
+
     def test_competing_depth_paths_can_depend_on_four_readouts(self):
         source = HEADER + """qubit[24] q; bit[4] m;
 h q[0:3]; m = measure q[0:3];

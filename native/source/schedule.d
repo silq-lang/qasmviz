@@ -1,7 +1,7 @@
 module schedule;
 
 import gates : Primitive;
-import std.algorithm : max;
+import std.algorithm : max, min;
 
 enum Metric : size_t { logical, t, two }
 enum LayerKind { gates, measure, reset, fence, choice, copy }
@@ -36,6 +36,8 @@ final class ScheduleNode {
     bool invertedCopy, constantKnown, constantBit;
     bool[] activeReadouts;
     ScheduleNode[] yes, no;
+    bool nestedFlow;
+    size_t[] branchKeys, writtenKeys;
 
     this(LayerKind kind) { this.kind = kind; }
 }
@@ -136,20 +138,25 @@ struct Clock {
                 case LayerKind.choice:
                     if (!node.wires.length) break;
                     sync(node.wires, node.keys);
-                    // Branch operations touch only the precomputed set. Copy
-                    // those clocks without walking unrelated wires.
+                    // Preserve the entry clocks for both arms.
                     Clock alternative;
                     foreach (wire; node.wires) alternative.qubits[wire] = qubits[wire];
-                    // The stream builder currently accepts quantum-only arms.
+                    foreach (key; node.branchKeys)
+                        alternative.bits[key] = bits.get(key, ulong[3].init);
                     alternative.visit(node.no, upper, measurementDepth);
                     visit(node.yes, upper, measurementDepth);
                     unknownT |= alternative.unknownT;
-                    foreach (wire; node.wires) {
-                        auto other = alternative.qubits[wire];
-                        foreach (i; 0 .. 3) {
-                            if ((qubits[wire][i] < other[i]) == upper) qubits[wire][i] = other[i];
+                    void merge(ref ulong[3][size_t] state, ulong[3][size_t] other, size_t[] keys) {
+                        foreach (key; keys) {
+                            auto selected = state.get(key, ulong[3].init);
+                            auto competing = other.get(key, ulong[3].init);
+                            foreach (i; 0 .. 3)
+                                selected[i] = upper ? max(selected[i], competing[i]) : min(selected[i], competing[i]);
+                            state[key] = selected;
                         }
                     }
+                    merge(qubits, alternative.qubits, node.wires);
+                    merge(bits, alternative.bits, node.writtenKeys);
                     break;
             }
         }
