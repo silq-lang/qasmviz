@@ -27,7 +27,7 @@ import timing_constraints : Constraint, minimize;
 import unitary : Complex64, EigenphaseError, Matrix, cis, controlled, denseEigenbasis, euler, eulerGate, fitsUnitary, qubitEigenbasis,
                  piLiteral, poweredMatrixGate, transformEigenphases, unitary, withPhase;
 import std.complex : arg;
-import std.algorithm : canFind, max, min, sort;
+import std.algorithm : canFind, countUntil, max, min, sort;
 import std.array : appender, join, replace;
 import std.bigint : BigInt;
 import std.conv : to;
@@ -338,10 +338,20 @@ private struct ArrayPart {
 }
 
 private struct ScalarOutcomes {
-    Number* whenZero, whenOne;
-    size_t key = size_t.max;
+    size_t[] keys;
+    Number*[] values;
 
-    bool valid() const { return whenZero !is null && whenOne !is null; }
+    bool valid() const { return values.length != 0; }
+
+    Number* at(scope const(size_t)[] inputs, size_t assignment) {
+        size_t index;
+        foreach (i, key; keys) {
+            auto position = inputs.countUntil(key);
+            if (position < 0) return null;
+            index |= ((assignment >> position) & 1) << i;
+        }
+        return values[index];
+    }
 }
 
 private class Shot {
@@ -419,6 +429,7 @@ private class Frontend {
     ProofBudget pulseLoweringBudget;
     size_t logicalWidth;
     size_t physicalWidth;
+    size_t projectionSlots;
     Binding[string] physicalBindings;
     size_t lastQubitDeclaration;
     string fezDeclarations;
@@ -6142,6 +6153,8 @@ private class Frontend {
             if (shot !is null && shot.exact is null && binding.iterator && binding.domain.known &&
                 binding.domain.complete && shot.values.get(binding, null) !is null)
                 return result; // A statically enumerated iterator has no readout dependency.
+            if (shot !is null && expression.kind == ExprKind.name)
+                if (auto projection = binding in shot.integerOutcomes) return projection.keys;
             if (binding.bitView.length || binding.type == Type.bit && binding.runtimeAliasParts.length) {
                 auto operand = expression.kind == ExprKind.name ? Reference.init :
                     Reference(expression.span, expression.text, expression.right);
@@ -6282,41 +6295,32 @@ private class Frontend {
         bool valid;
     }
 
-    ScalarOutcomes scalarOutcomes(Expr expression, Shot statics, ref size_t remaining,
-                                  scope const(size_t)[] keys = null, size_t sample = 0) {
+    ScalarOutcomes scalarOutcomes(Expr expression, Shot statics, ref size_t remaining) {
         if (!remaining || expression is null) return ScalarOutcomes.init;
         --remaining;
         if (expression.kind == ExprKind.binary) {
-            auto left = scalarOutcomes(expression.left, statics, remaining, keys, sample);
+            auto left = scalarOutcomes(expression.left, statics, remaining);
             if (!left.valid()) return ScalarOutcomes.init;
             return combineOutcomes(expression.span, expression.text, left,
-                                   scalarOutcomes(expression.right, statics, remaining, keys, sample));
+                                   scalarOutcomes(expression.right, statics, remaining));
         }
-        if (expression.kind == ExprKind.unary && expression.text == "!") {
-            auto operand = scalarOutcomes(expression.left, statics, remaining, keys, sample);
-            if (!operand.valid()) return operand;
-            return ScalarOutcomes(new Number(Rational(operand.whenZero.zero)),
-                                  new Number(Rational(operand.whenOne.zero)), operand.key);
-        }
-        if (expression.kind == ExprKind.cast_) {
-            auto operand = scalarOutcomes(expression.left, statics, remaining, keys, sample);
+        const negate = expression.kind == ExprKind.unary && expression.text == "!";
+        if (negate || expression.kind == ExprKind.cast_) {
+            auto operand = scalarOutcomes(expression.left, statics, remaining);
             if (!operand.valid()) return operand;
             auto width = castWidths.get(expression, 0);
-            return ScalarOutcomes(castNumber(operand.whenZero, expression.castType, width),
-                                  castNumber(operand.whenOne, expression.castType, width), operand.key);
+            operand.values = operand.values.dup;
+            foreach (ref value; operand.values) {
+                value = negate ? new Number(Rational(value.zero)) : castNumber(value, expression.castType, width);
+                if (value is null) return ScalarOutcomes.init;
+            }
+            return operand;
         }
-        if (auto constant = known(expression, statics)) return ScalarOutcomes(constant, constant);
+        if (auto constant = known(expression, statics)) return ScalarOutcomes([], [constant]);
         auto binding = reads.get(expression.kind == ExprKind.index ? expression.left : expression, null);
         if (binding is null || binding.immutableValue) return ScalarOutcomes.init;
-        ScalarOutcomes select(ScalarOutcomes values) {
-            foreach (i, key; keys) if (key == values.key) {
-                auto selected = sample & (1U << i) ? values.whenOne : values.whenZero;
-                return ScalarOutcomes(selected, selected);
-            }
-            return values;
-        }
         if (integerType(binding.type) && expression.kind == ExprKind.name)
-            return select(statics.integerOutcomes.get(binding, ScalarOutcomes.init));
+            return statics.integerOutcomes.get(binding, ScalarOutcomes.init);
         if (binding.type != Type.bit && binding.type != Type.bool_) return ScalarOutcomes.init;
         auto zero = new Number(Rational(0)), one = new Number(Rational(1));
         if (binding.dimensions.length) {
@@ -6324,7 +6328,7 @@ private class Frontend {
             if (binding.type != Type.bit || binding.valueWidth || position.length != binding.dimensions.length ||
                 arraySlice(position, binding.dimensions.length)) return ScalarOutcomes.init;
             auto offset = elementAddress(position, binding, statics);
-            return select(ScalarOutcomes(zero, one, binding.readySlot + offset));
+            return ScalarOutcomes([binding.readySlot + offset], [zero, one]);
         }
         size_t index;
         if (expression.kind == ExprKind.index) {
@@ -6335,12 +6339,16 @@ private class Frontend {
             zero = stored(binding, zero);
             one = stored(binding, one);
         }
-        return select(ScalarOutcomes(zero, one, bitAddress(binding, index).key));
+        return ScalarOutcomes([bitAddress(binding, index).key], [zero, one]);
     }
 
     static ScalarOutcomes combineOutcomes(Span span, string operation, ScalarOutcomes lhs, ScalarOutcomes rhs) {
-        if (!rhs.valid() || lhs.key != size_t.max && rhs.key != size_t.max && lhs.key != rhs.key)
-            return ScalarOutcomes.init;
+        if (!lhs.valid() || !rhs.valid()) return ScalarOutcomes.init;
+        auto keys = lhs.keys.dup;
+        foreach (key; rhs.keys) if (!keys.canFind(key)) {
+            if (keys.length == guardWidthLimit) return ScalarOutcomes.init;
+            keys ~= key;
+        }
         Number* evaluate(Number* left, Number* right) {
             // The expression evaluator normally short-circuits these before
             // calling binary(), separately for each known left operand.
@@ -6348,20 +6356,24 @@ private class Frontend {
             if (operation == "||") return new Number(Rational(!left.zero || !right.zero));
             return binary(span, operation, left, right);
         }
+        auto values = new Number*[1U << keys.length];
         try {
-            return ScalarOutcomes(evaluate(lhs.whenZero, rhs.whenZero),
-                                  evaluate(lhs.whenOne, rhs.whenOne), min(lhs.key, rhs.key));
+            foreach (assignment, ref value; values) {
+                value = evaluate(lhs.at(keys, assignment), rhs.at(keys, assignment));
+                if (value is null) return ScalarOutcomes.init;
+            }
         } catch (Diagnostic) {
             return ScalarOutcomes.init;
         }
+        return ScalarOutcomes(keys, values);
     }
 
     BitRead scalarBit(Expr expression, Shot statics) {
         size_t remaining = 64;
         auto values = scalarOutcomes(expression, statics, remaining);
-        if (!values.valid() || values.key == size_t.max || values.whenZero.zero == values.whenOne.zero)
+        if (values.keys.length != 1 || values.values[0].zero == values.values[1].zero)
             return BitRead.init;
-        return BitRead(values.key, !values.whenOne.zero, true);
+        return BitRead(values.keys[0], !values.values[1].zero, true);
     }
 
     void guardTable(Expr expression, Shot statics, ScheduleNode node) {
@@ -6372,13 +6384,15 @@ private class Frontend {
             if (count == keys.length) return;
             keys[count++] = key;
         }
-        if (count < 2) return;
+        if (!count) return;
+        size_t remaining = 64;
+        auto values = scalarOutcomes(expression, statics, remaining);
+        if (!values.valid()) return;
         auto table = new bool[1U << count];
-        size_t remaining = 256;
         foreach (sample; 0 .. table.length) {
-            auto value = scalarOutcomes(expression, statics, remaining, keys[0 .. count], sample);
-            if (!value.valid() || value.key != size_t.max) return;
-            table[sample] = !value.whenZero.zero;
+            auto value = values.at(keys[0 .. count], sample);
+            if (value is null) return;
+            table[sample] = !value.zero;
         }
         node.keys = keys[0 .. count].dup;
         node.guardOutcomes = table;
@@ -6389,9 +6403,10 @@ private class Frontend {
         if (stmt.op == Op.declare && (arm || binding.dimensions.length)) return null;
         if (arm || binding.dimensions.length || stmt.target.index !is null) throw new AnalysisUnavailable();
         auto old = statics.values.get(binding, null);
-        auto previous = old !is null ? ScalarOutcomes(old, old) : statics.integerOutcomes.get(binding, ScalarOutcomes.init);
+        auto previous = old !is null ? ScalarOutcomes([], [old]) : statics.integerOutcomes.get(binding, ScalarOutcomes.init);
         size_t remaining = 64;
         auto next = scalarOutcomes(stmt.value, statics, remaining);
+        auto dependencies = guardBits(stmt.value, statics);
         statics.values.remove(binding);
         statics.integerOutcomes.remove(binding);
         if (stmt.value is null) return null;
@@ -6400,17 +6415,22 @@ private class Frontend {
             next = combineOutcomes(stmt.span, stmt.name[0 .. $-1], previous, next);
         }
         if (!next.valid()) throw new AnalysisUnavailable();
-        next.whenZero = stored(binding, next.whenZero);
-        next.whenOne = stored(binding, next.whenOne);
+        spendSchedule(next.values.length);
+        next.values = next.values.dup;
+        foreach (ref value; next.values) value = stored(binding, value);
 
         auto node = new ScheduleNode(LayerKind.copy);
         node.keys = [binding.readySlot];
-        if (next.key == size_t.max) {
-            statics.values[binding] = next.whenZero;
+        node.copyDependencies = dependencies;
+        if (!next.keys.length) {
+            statics.values[binding] = next.values[0];
             node.constantKnown = true;
         } else {
-            node.sourceBit = next.key;
-            next.key = binding.readySlot;
+            node.sources = next.keys;
+            // Each assignment captures its inputs before any source is
+            // overwritten. The storage slot still orders successive writes.
+            foreach (_; 1 .. next.keys.length) node.keys ~= projectionSlots++;
+            next.keys = node.keys;
             statics.integerOutcomes[binding] = next;
         }
         return node;
@@ -6451,7 +6471,7 @@ private class Frontend {
         } else {
             auto source = scalarBit(stmt.value, statics);
             if (!source.valid) throw new AnalysisUnavailable();
-            node.sourceBit = source.key;
+            node.sources = [source.key];
             node.invertedCopy = !source.positive;
         }
         return node;
@@ -6703,6 +6723,7 @@ private class Frontend {
     void analyzeDepth() {
         try {
             scheduleWork = sourceWork(4096, 16);
+            projectionSlots = readySlots;
             auto nodes = schedule(program.statements, new Shot());
             // The traversal also validates statically known loop operands.
             if (options.skipCosts) return;

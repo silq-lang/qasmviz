@@ -30,8 +30,9 @@ final class ScheduleNode {
     bool diagonalEffect; // Exact diagonal operation whose basis decomposition may change intermediate bits.
     bool[] guardOutcomes; // Truth table, indexed by the bits in keys.
     size_t[] wires; // Includes both fields for a measurement, or all possible wires of a branch.
-    size_t[] keys;  // Physical classical bit addresses.
-    size_t sourceBit = size_t.max;
+    size_t[] keys;
+    size_t[] sources; // A copy snapshots one source per destination.
+    size_t[] copyDependencies; // Other inputs needed before the copy is ready.
     bool invertedCopy, constantKnown, constantBit;
     bool[] activeReadouts;
     ScheduleNode[] yes, no;
@@ -129,8 +130,8 @@ struct Clock {
                     }
                     break;
                 case LayerKind.copy:
-                    if (node.sourceBit != size_t.max) copyBits([node.sourceBit], node.keys);
-                    else if (node.constantKnown) copyBits([], node.keys);
+                    if (node.sources.length || node.constantKnown)
+                        copyBits(node.sources ~ node.copyDependencies, node.keys);
                     break;
                 case LayerKind.choice:
                     if (!node.wires.length) break;

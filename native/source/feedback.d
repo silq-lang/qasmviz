@@ -91,11 +91,14 @@ ReadoutTrace traceReadouts(ScheduleNode[] nodes, ProofBudget budget) {
         if (node.kind == LayerKind.measure) {
             foreach (index, key; node.keys) values[key] = BitValue(Readout(node, index, i));
         } else if (node.kind == LayerKind.copy) {
-            auto value = values.get(node.sourceBit, BitValue.init);
-            if (node.sourceBit == size_t.max)
-                value = BitValue(Readout.init, false, node.constantKnown, node.constantBit);
-            value.inverted ^= node.invertedCopy;
-            foreach (key; node.keys) values[key] = value;
+            BitValue[guardWidthLimit] captured;
+            foreach (index, key; node.sources) captured[index] = values.get(key, BitValue.init);
+            foreach (index, key; node.keys) {
+                auto value = node.sources.length ? captured[index] :
+                             BitValue(Readout.init, false, node.constantKnown, node.constantBit);
+                value.inverted ^= node.invertedCopy;
+                values[key] = value;
+            }
         } else if (node.kind == LayerKind.choice) {
             trace.supported &= (node.keys.length == 1 || node.guardOutcomes.length != 0) && !node.complexGuard;
             BitValue[guardWidthLimit] operands;

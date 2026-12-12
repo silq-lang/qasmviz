@@ -428,20 +428,25 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
                 if (node.keys.length) bits[node.keys[i]] = sample;
             }
         } else if (node.kind == LayerKind.copy) {
-            auto value = bits.get(node.sourceBit, Readout(0, zero));
-            if (node.sourceBit == size_t.max && node.constantKnown) {
-                value.probability = new Rational(node.constantBit ? 1 : 0);
-                value.valid = true;
+            Readout[guardWidthLimit] captured;
+            Depth ready;
+            if (node.sources.length || node.constantKnown) {
+                Depth[] incoming;
+                foreach (index, key; node.sources) {
+                    captured[index] = bits.get(key, Readout(0, zero));
+                    incoming ~= captured[index].ready;
+                }
+                foreach (key; node.keys ~ node.copyDependencies) incoming ~= bits.get(key, Readout(0, zero)).ready;
+                ready = expressions.latest(incoming);
             }
-            value.inverted ^= node.invertedCopy;
-            if (node.sourceBit != size_t.max || node.constantKnown) {
-                Depth[] incoming = [value.ready];
-                foreach (key; node.keys) incoming ~= bits.get(key, Readout(0, zero)).ready;
-                value.ready = expressions.latest(incoming);
-            }
-            foreach (key; node.keys) {
-                if (node.sourceBit == size_t.max && !node.constantKnown)
-                    value.ready = bits.get(key, Readout(0, zero)).ready;
+            foreach (index, key; node.keys) {
+                auto value = node.sources.length ? captured[index] : Readout.init;
+                if (node.constantKnown) {
+                    value.probability = new Rational(node.constantBit ? 1 : 0);
+                    value.valid = true;
+                }
+                value.inverted ^= node.invertedCopy;
+                value.ready = node.sources.length || node.constantKnown ? ready : bits.get(key, Readout(0, zero)).ready;
                 bits[key] = value;
             }
         } else if (node.kind == LayerKind.choice) {
