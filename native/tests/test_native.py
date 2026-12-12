@@ -1,3 +1,4 @@
+from fractions import Fraction
 import json
 from pathlib import Path
 from shutil import which
@@ -3682,6 +3683,20 @@ h q[8:15];
         self.assertEqual(report['expected-counts']['t-count'], {'numerator': 2, 'denominator': 1})
         self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 11, 'denominator': 8})
         self.assertEqual(report['expected-depths']['depth'], {'numerator': 27, 'denominator': 8})
+
+    def test_independent_parallel_paths_with_multiple_readouts_per_wire(self):
+        for lanes in (3, 40):
+            with self.subTest(lanes=lanes):
+                source = HEADER + f'qubit[{3 * lanes}] q; bit[{2 * lanes}] m; '
+                source += f'h q[0:{2 * lanes - 1}]; m = measure q[0:{2 * lanes - 1}];\n'
+                for lane in range(lanes):
+                    for key in (2 * lane, 2 * lane + 1):
+                        source += f'if (m[{key}]) {{ t q[{2 * lanes + lane}]; }}\n'
+                report = json.loads(cli(source, '--json').stdout)
+                expected = 2 - Fraction(1, 4)**lanes - Fraction(3, 4)**lanes
+                for metric, offset in (('t-depth', 0), ('depth', 2)):
+                    value = report['expected-depths'][metric]
+                    self.assertEqual(Fraction(int(value['numerator']), int(value['denominator'])), expected + offset)
 
     def test_streamed_depth_uses_readout_versions_and_certified_independence(self):
         header = HEADER + 'qubit[31] q; bit b; '

@@ -34,6 +34,8 @@ private struct Predicate {
     ushort trueCases;
 }
 
+private enum incrementLookback = 8;
+
 /// A scheduling max is tractable when one input dominates, or their ordering
 /// depends on a small set of readouts with a proven joint distribution.
 /// A conditional adds a weighted bit to the mean only when its arms share
@@ -46,9 +48,13 @@ private final class DepthExpressions {
     private bool[size_t] independent;
     private Predicate[size_t] predicates;
     private size_t next = 1;
+    private ProofBudget budget;
     Depth zero;
 
-    this() { zero.mean = new Rational(0); }
+    this(ProofBudget budget) {
+        this.budget = budget;
+        zero.mean = new Rational(0);
+    }
 
     Depth add(Depth source, long weight) {
         source.low += weight;
@@ -136,11 +142,11 @@ private final class DepthExpressions {
     private bool maximum(Depth a, Depth b, out Depth result) {
         if (a.low >= b.high) { result = a; return true; }
         if (b.low >= a.high) { result = b; return true; }
-        long[8] deltas;
-        size_t[8] samples;
+        long[incrementLookback] deltas;
+        size_t[incrementLookback] samples;
         size_t terms;
         auto x = a.expression, y = b.expression;
-        foreach (_; 0 .. 8) {
+        foreach (_; 0 .. incrementLookback) {
             if (x == y) break;
             auto latest = max(x, y);
             auto step = latest in byID;
@@ -284,6 +290,111 @@ private final class DepthExpressions {
         return mean.boxed();
     }
 
+    private size_t commonPrefix(Depth[] paths) {
+        auto prefix = paths[0].expression;
+        foreach (path; paths[1 .. $]) {
+            auto expression = path.expression;
+            for (size_t step; prefix != expression; ++step) {
+                if (step == 2 * incrementLookback) return size_t.max;
+                auto suffix = max(prefix, expression) in byID;
+                if (suffix is null) return size_t.max;
+                if (prefix > expression) prefix = suffix.parent;
+                else expression = suffix.parent;
+            }
+        }
+        return prefix;
+    }
+
+    private Rational* independentPathMean(Depth[] candidates, long lower) {
+        Depth[] paths;
+        bool anchored;
+        foreach (path; candidates) {
+            if (path.high > lower) paths ~= path;
+            else if (!anchored && path.low == lower) {
+                paths ~= path;
+                anchored = true;
+            }
+        }
+        auto prefix = commonPrefix(paths);
+        if (prefix == size_t.max) return null;
+        auto base = prefix ? null : zero.mean;
+        bool[size_t] used;
+        auto firstSample = size_t.max;
+        Rational[long][] distributions;
+        long floor = long.min;
+        foreach (path; paths) {
+            long[size_t] weights;
+            auto expression = path.expression;
+            for (size_t step; expression != prefix; ++step) {
+                if (step == incrementLookback) return null;
+                auto increment = byID[expression];
+                weights[increment.sample] += increment.weight;
+                expression = increment.parent;
+            }
+            Rational[long] mass = [path.offset: Rational(1)];
+            auto mean = Rational(path.offset);
+            foreach (sample, weight; weights) {
+                if (!weight) continue;
+                auto p = probabilities.get(sample, null);
+                if (p is null || sample in used || mass.length > budget.remaining) return null;
+                budget.spend(mass.length);
+                used[sample] = true;
+                firstSample = min(firstSample, sample);
+                mean = mean + *p * Rational(weight);
+                Rational[long] combined;
+                void add(long time, Rational probability) {
+                    if (!probability.isZero())
+                        combined[time] = combined.get(time, Rational(0)) + probability;
+                }
+                auto absent = Rational(1) - *p;
+                foreach (time, probability; mass) {
+                    add(time, probability * absent);
+                    add(time + weight, probability * *p);
+                }
+                if (combined.length > (1U << guardWidthLimit)) return null;
+                mass = combined;
+            }
+            if (base is null && path.mean !is null) base = (*path.mean - mean).boxed();
+            long minimum = long.max;
+            foreach (time; mass.byKey) minimum = min(minimum, time);
+            floor = max(floor, minimum);
+            distributions ~= mass;
+        }
+        if (base is null) return null;
+        foreach (sample; used.keys)
+            if (sample != firstSample && sample !in independent) return null;
+
+        // Above the largest lane minimum every CDF is positive. Updating
+        // the product at each jump avoids iterating over joint outcomes.
+        Rational[long] ratios;
+        auto cumulative = Rational(1);
+        foreach (mass; distributions) {
+            if (mass.length > budget.remaining) return null;
+            budget.spend(mass.length);
+            auto times = mass.keys;
+            times.sort();
+            auto lane = Rational(0);
+            auto atFloor = Rational(0);
+            foreach (time; times) {
+                auto previous = lane;
+                lane = lane + mass[time];
+                if (time > floor)
+                    ratios[time] = ratios.get(time, Rational(1)) * (lane / previous);
+                else atFloor = lane;
+            }
+            cumulative = cumulative * atFloor;
+        }
+        auto times = ratios.keys;
+        times.sort();
+        auto mean = *base + Rational(floor);
+        foreach (time; times) {
+            mean = mean + (Rational(1) - cumulative) * Rational(time - floor);
+            cumulative = cumulative * ratios[time];
+            floor = time;
+        }
+        return mean.boxed();
+    }
+
     Depth latest(Depth[] candidates) {
         if (!candidates.length) return zero;
         auto highest = candidates[0];
@@ -303,6 +414,7 @@ private final class DepthExpressions {
         if (proof) return highest;
         // A mean alone does not identify the joint expression.
         auto mean = candidates.length < 3 ? null : parallelMean(candidates, lower);
+        if (mean is null) mean = independentPathMean(candidates, lower);
         return Depth(lower, upper, 0, next++, mean);
     }
 
@@ -341,7 +453,7 @@ private final class DepthExpressions {
 
 Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
                         size_t metric, ProofBudget budget) {
-    auto expressions = new DepthExpressions();
+    auto expressions = new DepthExpressions(budget);
     struct Readout {
         size_t ordinal;
         Depth ready;
