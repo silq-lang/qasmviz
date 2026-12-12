@@ -4,7 +4,7 @@ import exact : Rational;
 import gates : Angle, Wire;
 import syntax : Program, Span, Statement;
 import unitary : piLiteral;
-import std.algorithm : canFind, sort;
+import std.algorithm : canFind, map, sort;
 import std.array : appender, join, replace;
 import std.format : format;
 
@@ -44,13 +44,6 @@ struct GateSite {
             wires[0].id == other.wires[1].id && wires[1].id == other.wires[0].id) return true;
         foreach (i, wire; wires) if (wire.id != other.wires[i].id) return false;
         return true;
-    }
-
-    bool overlaps(GateSite other) const {
-        foreach (a; wires)
-            foreach (b; other.wires)
-                if (a.id == b.id) return true;
-        return false;
     }
 
     string source(string original) {
@@ -127,16 +120,80 @@ private bool tPhase(GateSite site, out Rational angle) {
     return angle.denominator == 4;
 }
 
-private size_t foldTPhase(GateSite[] pending, GateSite current, out bool identity, out string scalar) {
+private final class GateEntry {
+    GateSite site;
+    size_t order;
+    bool removed;
+
+    this(GateSite site, size_t order) {
+        this.site = site;
+        this.order = order;
+    }
+}
+
+private struct GateHistory {
+    private struct Link {
+        GateEntry gate;
+        size_t prior; // One-based index of an earlier entry, or zero.
+    }
+
+    private Link[][size_t] byWire;
+
+    void add(GateEntry gate) {
+        foreach (wire; gate.site.wires) {
+            auto history = &byWire.require(wire.id, []);
+            *history ~= Link(gate, history.length);
+        }
+    }
+
+    private GateEntry before(size_t wire, size_t cutoff) {
+        auto entries = wire in byWire;
+        if (entries is null) return null;
+        auto history = *entries;
+        size_t end = history.length;
+        if (history[$-1].gate.order >= cutoff) {
+            size_t start;
+            while (start < end) {
+                auto middle = start + (end - start) / 2;
+                if (history[middle].gate.order < cutoff) start = middle + 1;
+                else end = middle;
+            }
+        }
+        auto live = end;
+        while (live && history[live-1].gate.removed) live = history[live-1].prior;
+        while (end != live) {
+            auto earlier = history[end-1].prior;
+            history[end-1].prior = live;
+            end = earlier;
+        }
+        return live ? history[live-1].gate : null;
+    }
+
+    GateEntry latest(Wires)(Wires wires, size_t cutoff = size_t.max) {
+        GateEntry result;
+        foreach (wire; wires) {
+            auto candidate = before(wire, cutoff);
+            if (candidate !is null && (result is null || candidate.order > result.order)) result = candidate;
+        }
+        return result;
+    }
+}
+
+private GateEntry foldTPhase(ref GateHistory history, GateSite current, out bool identity, out string scalar) {
     Rational angle;
-    if (!tPhase(current, angle)) return pending.length;
+    if (!tPhase(current, angle)) return null;
 
     // Track the later phase's qubit as a parity of the earlier qubits.
     // On a complemented parity, P(a) becomes P(-a) with scalar exp(i*a).
     bool[size_t] parity;
     parity[current.wires[0].id] = true;
     bool inverted;
-    foreach_reverse (i, ref previous; pending) {
+    size_t cutoff = size_t.max;
+    foreach (_; 0 .. 12) {
+        auto entry = history.latest(parity.byKey, cutoff);
+        if (entry is null) break;
+        cutoff = entry.order;
+        auto previous = entry.site;
         if (previous.name == "cx") {
             if (previous.wires[1].id in parity) {
                 auto control = previous.wires[0].id;
@@ -144,7 +201,6 @@ private size_t foldTPhase(GateSite[] pending, GateSite current, out bool identit
             }
             continue;
         }
-        if (!previous.wires.canFind!(wire => (wire.id in parity) !is null)) continue;
         if (previous.name == "x") {
             inverted = !inverted;
             continue;
@@ -153,28 +209,30 @@ private size_t foldTPhase(GateSite[] pending, GateSite current, out bool identit
         if (parity.length == 1 && tPhase(previous, earlier)) {
             auto combined = Angle(earlier + (inverted ? -angle : angle)).reduced(2);
             identity = combined.turnsOfPi.isZero();
-            previous.name = "p";
-            previous.arguments = [combined];
+            entry.site.name = "p";
+            entry.site.arguments = [combined];
             if (inverted) scalar = "gphase(" ~ angle.piText().replace("pi", piLiteral) ~ ");";
-            return i;
+            return entry;
         }
         if (!["p", "u1", "z", "s", "sdg", "t", "tdg", "rz", "cz", "cp", "cu1", "crz", "rzz"].canFind(previous.name))
             break;
     }
-    return pending.length;
+    return null;
 }
 
 Edit[] simplifyGates(Program program, uint level, scope GateSite delegate(Statement) site,
                      bool cliffordT,
                      scope bool delegate(ref GateSite, GateSite) rebase = null) {
     Edit[Statement] changes;
-    const window = level == 1 ? 1 : 12;
     void block(Statement[] body) {
-        GateSite[] pending;
+        GateHistory history;
+        GateEntry last;
+        size_t order;
         foreach (stmt; body) {
             auto current = site(stmt);
             if (current.statement is null) {
-                pending.length = 0;
+                history = GateHistory.init;
+                last = null;
                 block(stmt.body);
                 block(stmt.alternative);
                 foreach (arm; stmt.cases) block(arm.body);
@@ -184,30 +242,34 @@ Edit[] simplifyGates(Program program, uint level, scope GateSite delegate(Statem
                 changes[stmt] = Edit(stmt.span, stmt.needsBraces ? "{\n}" : "");
                 continue;
             }
-            size_t match = pending.length;
             bool identity;
-            foreach_reverse (i, ref previous; pending) {
-                if (!current.overlaps(previous)) continue;
-                if (current.sameOperands(previous)) {
-                    identity = inversePair(previous, current);
-                    if (identity || level == 3 && (merge(previous, current, identity) ||
-                        rebase !is null && current.wires.length == 1 && rebase(previous, current))) match = i;
+            auto match = level == 1 ? last : history.latest(current.wires.map!(wire => wire.id));
+            if (match !is null) {
+                if (!current.sameOperands(match.site)) match = null;
+                else {
+                    identity = inversePair(match.site, current);
+                    if (!identity && (level != 3 || !(merge(match.site, current, identity) ||
+                        rebase !is null && current.wires.length == 1 && rebase(match.site, current))))
+                        match = null;
                 }
-                break;
             }
             string scalar;
-            if (match == pending.length && cliffordT && level == 3)
-                match = foldTPhase(pending, current, identity, scalar);
-            if (match < pending.length) {
-                auto previous = pending[match];
+            if (match is null && cliffordT && level == 3)
+                match = foldTPhase(history, current, identity, scalar);
+            if (match !is null) {
+                auto previous = match.site;
                 auto earlier = previous.statement;
                 changes[earlier] = Edit(earlier.span, identity ? "" : previous.source(program.source));
                 changes[stmt] = Edit(stmt.span, scalar);
-                if (identity) pending = pending[0 .. match] ~ pending[match+1 .. $];
+                if (identity) {
+                    match.removed = true;
+                    if (level == 1) last = null;
+                }
                 continue;
             }
-            if (pending.length == window) pending = pending[1 .. $];
-            pending ~= current;
+            auto entry = new GateEntry(current, ++order);
+            if (level == 1) last = entry;
+            else history.add(entry);
         }
     }
     block(program.statements);

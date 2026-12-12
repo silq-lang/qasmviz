@@ -2623,6 +2623,30 @@ x q[1]; p(0.7853981633974483) q[1]; cx q[0],q[1]; p(-0.7853981633974483) q[1];""
                     self.assertAlmostEqual(expected['re'], actual['re'], places=12)
                     self.assertAlmostEqual(expected['im'], actual['im'], places=12)
 
+    def test_t_phase_folds_follow_wire_history_across_disjoint_gates(self):
+        spectators = ' '.join(f'z q[{wire}];' for wire in range(2, 16))
+        cases = (
+            ('t q[0];', 'tdg q[0];', 2, 0),
+            ('t q[0]; x q[0];', 't q[0];', 2, 0),
+            ('t q[0]; cx q[1],q[0]; t q[0];', 'cx q[1],q[0]; tdg q[0];', 3, 1),
+            ('t q[0];', 'cx q[1],q[0]; tdg q[0];', 2, 2),
+        )
+        for start, end, original, optimized in cases:
+            with self.subTest(start=start, end=end):
+                source = HEADER + f'qubit[16] q; h q[0]; h q[1]; {start} {spectators} {end}'
+                args = ('--clifford-t', '--cost', '--run', '--json')
+                before = json.loads(cli(source, *args, '--opt=0').stdout)
+                after = json.loads(cli(source, *args, '--opt=3').stdout)
+                for result, count in ((before, original), (after, optimized)):
+                    self.assertEqual(result['t-count'], {'lower': count, 'upper': count})
+                    self.assertEqual(result['t-depth'], count)
+                before_state = before['run']['statevector']
+                after_state = after['run']['statevector']
+                self.assertEqual([entry['basis'] for entry in before_state], [entry['basis'] for entry in after_state])
+                for expected, actual in zip(before_state, after_state):
+                    self.assertAlmostEqual(expected['re'], actual['re'], places=12)
+                    self.assertAlmostEqual(expected['im'], actual['im'], places=12)
+
     def test_swap_prepass_preserves_feedback_and_final_wire_order(self):
         source = HEADER + """qubit[3] q; bit b;
 x q[0]; b = measure q[0]; if (b) { x q[1]; }
