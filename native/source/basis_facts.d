@@ -380,7 +380,26 @@ final class BasisFacts {
             dependencies |= word.z;
         }
         foreach (operation; local) modified |= writes(operation);
-        if ((dependencies & modified) || popcnt(dependencies) > 3) return;
+        if (dependencies & modified) return;
+
+        // A single signed Z product reads the parity of the unchanged
+        // witnesses. Retain that relation for later classical feedback.
+        if (terms.length == 1) {
+            auto coefficient = terms[Pauli(0, dependencies)];
+            if (!coefficient.root.isZero() ||
+                (coefficient.rational != Rational(1) && coefficient.rational != Rational(-1))) return;
+            uint[] expression = coefficient.rational == Rational(-1) ? [0] : [];
+            size_t[] witnesses;
+            while (dependencies) {
+                auto witness = active[bsf(dependencies)];
+                dependencies &= dependencies - 1;
+                witnesses ~= witness;
+                expression = xorParity(expression, wires.get(witness, WireFacts.init).expression);
+            }
+            change(wire, expression, true, witnesses);
+            return;
+        }
+        if (popcnt(dependencies) > 3) return;
 
         bool allZero = true, allOne = true;
         for (ulong values = dependencies;; values = (values - 1) & dependencies) {

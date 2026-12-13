@@ -2335,10 +2335,24 @@ if (a+int(complement) != 1) { t q[40]; }"""
         self.assertEqual(result['expected-depths']['depth'], {'numerator': 11, 'denominator': 4})
         self.assertEqual(result['mcm-count'], {'lower': 2, 'upper': 2})
 
+    def test_signed_z_products_preserve_readout_parity(self):
+        source = HEADER + """qubit[14] q; h q[0:10];
+cz q[0],q[1]; cz q[0],q[2]; %s h q[0];
+bit[3] m = measure q[0:2];
+if (m[0] ^ m[1] ^ m[2]) { t q[11]; }
+if (m[0] && m[1] && m[2]) { t q[12]; }
+"""
+        for phase, total, peak in (('', 0, 0), ('z q[0];', 5, 1)):
+            with self.subTest(phase=phase):
+                report = json.loads(cli(source % phase, '--json').stdout)
+                cost = report['expected-counts']['t-count']
+                self.assertEqual(Fraction(cost['numerator'], cost['denominator']), Fraction(total, 4))
+                self.assertEqual(report['expected-depths']['t-depth'], {'numerator': peak, 'denominator': 1})
+
     def test_two_readout_guard_does_not_multiply_uncertified_correlated_marginals(self):
         source = HEADER + """qubit[11] q;
 for int i in [0:9] { h q[i]; }
-cz q[0],q[1]; h q[0];
+cz q[0],q[1]; x q[1]; h q[0];
 bit[10] m = measure q[0:9];
 if (m[0] != m[1]) { t q[10]; }"""
         result = json.loads(cli(source, '--cost', '--json').stdout)
@@ -2399,15 +2413,15 @@ if (first != other) { t q[10]; }"""
 
     def test_sparse_exact_fallback_can_complete_a_partial_streamed_proof(self):
         source = HEADER + """qubit[10000] q;
-h q[0]; h q[1]; cz q[0],q[1]; h q[0];
+h q[0]; h q[1]; cz q[0],q[1]; x q[1]; h q[0];
 bit[2] m = measure q[0:1];
 if (m[0] != m[1]) { t q[9999]; }
 """
         result = json.loads(cli(source, '--cost', '--json').stdout)
         self.assertEqual(result['width'], 10000)
         self.assertEqual(result['t-count'], {'lower': 0, 'upper': 1})
-        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 0, 'denominator': 1})
-        self.assertEqual(result['expected-depths']['t-depth'], {'numerator': 0, 'denominator': 1})
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
+        self.assertEqual(result['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 1})
 
     def test_exact_path_analysis_can_follow_more_than_64_inexpensive_iterations(self):
         source = HEADER + """qubit[1000] q; bit m = measure q[0];
