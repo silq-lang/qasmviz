@@ -574,8 +574,9 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
             if (node.sources.length || node.constantKnown) {
                 Depth[] incoming;
                 foreach (index, key; node.sources) {
-                    captured[index] = bits.get(key, Readout(0, zero));
-                    incoming ~= captured[index].ready;
+                    auto value = bits.get(key, Readout(0, zero));
+                    if (!node.xorCopy) captured[index] = value;
+                    incoming ~= value.ready;
                 }
                 foreach (key; node.keys ~ node.copyDependencies) incoming ~= bits.get(key, Readout(0, zero)).ready;
                 ready = expressions.latest(incoming);

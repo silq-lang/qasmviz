@@ -6449,6 +6449,23 @@ private class Frontend {
         throw new AnalysisUnavailable();
     }
 
+    // Flatten bitwise parity without building a truth table for the entire sum.
+    bool parityInputs(Expr expression, Shot statics, ScheduleNode node) {
+        spendSchedule();
+        if (expression.kind == ExprKind.binary && expression.text == "^")
+            return parityInputs(expression.left, statics, node) && parityInputs(expression.right, statics, node);
+        size_t remaining = 64;
+        auto input = scalarOutcomes(expression, statics, remaining);
+        if (!input.valid() || input.keys.length > 1) return false;
+        foreach (value; input.values)
+            if (value.inPi || value.timing || value.complexValue || value.floatWidth || value.angleWidth ||
+                !value.value.isInteger() || (value.value.numerator != 0 && value.value.numerator != 1))
+                return false;
+        node.invertedCopy ^= !input.values[0].zero;
+        if (input.keys.length && input.values[0].zero != input.values[1].zero) node.sources ~= input.keys[0];
+        return true;
+    }
+
     ScheduleNode classicalCopy(Statement stmt, Shot statics, bool arm) {
         auto binding = destinations.get(stmt, null);
         if (binding !is null && integerType(binding.type)) return integerCopy(stmt, binding, statics, arm);
@@ -6460,7 +6477,7 @@ private class Frontend {
         }
         if (binding is null || arm || binding.size > 4096 ||
             (binding.type != Type.bit && binding.type != Type.bool_) ||
-            (stmt.op == Op.assign && stmt.name != "=")) throw new AnalysisUnavailable();
+            (stmt.op == Op.assign && stmt.name != "=" && stmt.name != "^=")) throw new AnalysisUnavailable();
         auto node = new ScheduleNode(LayerKind.copy);
         if (!binding.dimensions.length && stmt.value is null) {
             foreach (i; 0 .. binding.size) node.keys ~= binding.readySlot + i;
@@ -6468,6 +6485,17 @@ private class Frontend {
             return node;
         }
         node.keys = [bitCopyDestination(stmt, binding, statics)];
+        if (stmt.name == "^=" || stmt.value.kind == ExprKind.binary && stmt.value.text == "^") {
+            if (stmt.name == "^=") node.sources = node.keys.dup;
+            if (parityInputs(stmt.value, statics, node) && node.sources.length) {
+                node.xorCopy = node.sources.length > 1;
+                node.copyDependencies = guardBits(stmt.value, statics);
+                return node;
+            }
+            if (stmt.name == "^=") throw new AnalysisUnavailable();
+            node.invertedCopy = false;
+            node.sources = null;
+        }
         auto literal = known(stmt.value, statics);
         if (literal !is null && !literal.inPi && !literal.timing && literal.value.isInteger() &&
             (binding.type == Type.bool_ || literal.value.numerator == 0 || literal.value.numerator == 1)) {
@@ -6497,7 +6525,7 @@ private class Frontend {
         auto left = stmt.body[0], right = stmt.alternative[0];
         try {
             auto yes = classicalCopy(left, statics, false), no = classicalCopy(right, statics, false);
-            if (yes.keys != no.keys || yes.sources.length != 1 || yes.sources != no.sources) return null;
+            if (yes.keys != no.keys || !yes.sources.length || yes.sources != no.sources) return null;
             auto guard = scalarBit(stmt.value, statics);
             if (!guard.valid) return null;
             no.copyDependencies = guardBits(stmt.value, statics) ~ guardBits(left.value, statics) ~
@@ -6742,6 +6770,18 @@ private class Frontend {
                             node.keys = [bit.key];
                             node.positiveGuard = bit.positive;
                         } else guardTable(stmt.value, statics, node);
+                        if (!arm && node.complexGuard && stmt.value.kind == ExprKind.binary && stmt.value.text == "^") {
+                            auto parity = new ScheduleNode(LayerKind.copy);
+                            if (parityInputs(stmt.value, statics, parity) && parity.sources.length) {
+                                parity.keys = [projectionSlots++];
+                                parity.copyDependencies = node.keys;
+                                parity.xorCopy = parity.sources.length > 1;
+                                output ~= parity;
+                                node.keys = parity.keys;
+                                node.positiveGuard = true;
+                                node.complexGuard = false;
+                            }
+                        }
                         node.yes = schedule(stmt.body, statics, true, boxNops);
                         node.no = schedule(stmt.alternative, statics, true, boxNops);
                         completeChoice(node);

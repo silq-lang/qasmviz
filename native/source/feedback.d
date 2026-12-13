@@ -86,7 +86,7 @@ private struct ArmTraces {
 struct ReadoutTrace {
     private BitValue[guardWidthLimit][ScheduleNode] guards;
     private bool[Readout] observed; // Whether the readout also controls a quantum operation.
-    private BitValue[2][Readout] xorInputs;
+    private BitValue[][Readout] xorInputs;
     private size_t lastBasisQuery;
     private bool supported = true;
     private ArmTraces[ScheduleNode] branches;
@@ -130,8 +130,8 @@ ReadoutTrace traceReadouts(ScheduleNode[] nodes, ProofBudget budget) {
             foreach (index, key; node.keys) values[key] = BitValue(Readout(node, index, i));
         } else if (node.kind == LayerKind.copy) {
             if (node.xorCopy) {
-                BitValue[2] inputs = [values.get(node.sources[0], BitValue.init),
-                                      values.get(node.sources[1], BitValue.init)];
+                auto inputs = new BitValue[node.sources.length];
+                foreach (index, key; node.sources) inputs[index] = values.get(key, BitValue.init);
                 auto sample = Readout(node, 0, i);
                 trace.xorInputs[sample] = inputs;
                 values[node.keys[0]] = BitValue(sample);
@@ -338,13 +338,20 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
             if (readout !in trace.observed) continue;
             result.marginals[node] = new Rational*[1];
             result.independent[node] = new bool[1];
-            auto inputs = trace.xorInputs[readout];
-            BasisReadout left, right;
-            if (readoutForm(inputs[0], left) && readoutForm(inputs[1], right)) {
-                budget.spend(1 + left.parity.length + right.parity.length);
-                auto parity = BasisFacts.xorParity(left.parity, right.parity);
-                recordReadout(readout, BasisReadout(parity, left.inverted ^ right.inverted ^ node.invertedCopy), null);
+            BasisReadout form;
+            form.inverted = node.invertedCopy;
+            bool known = true;
+            foreach (input; trace.xorInputs[readout]) {
+                BasisReadout term;
+                if (!readoutForm(input, term)) {
+                    known = false;
+                    break;
+                }
+                budget.spend(1 + form.parity.length + term.parity.length);
+                form.parity = BasisFacts.xorParity(form.parity, term.parity);
+                form.inverted ^= term.inverted;
             }
+            if (known) recordReadout(readout, form, null);
         } else if (node.kind == LayerKind.choice) {
             auto p = branchProbability(node, trace.guards[node], result);
             if (node.guardOutcomes.length) result.branchProbabilities[node] = p;

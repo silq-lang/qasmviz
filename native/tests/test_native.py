@@ -3805,6 +3805,22 @@ if(b){t q[2];} if(c){t q[3];}"""
         self.assertEqual(phases['depth'], 17)
         self.assertEqual(phases['expected-depths']['t-depth'], {'numerator': 127, 'denominator': 128})
 
+    def test_wide_parity_assignments_snapshot_their_inputs(self):
+        parity = ' ^ '.join(f'm[{i}]' for i in range(12))
+        source = HEADER + f"""qubit[16] q; h q[0:11]; bit[12] m = measure q[0:11];
+bit v = {parity};
+if ({parity}) {{ t q[12]; }}
+v ^= m[0]; v ^= m[0] ^ true;
+if (v) {{ t q[13]; }}
+v = v ^ v;
+if (v) {{ t q[14]; }}
+"""
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['mcm-count'], {'lower': 12, 'upper': 12})
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
+        self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 1})
+        self.assertEqual(report['expected-depths']['depth'], {'numerator': 3, 'denominator': 1})
+
     def test_conditional_bit_values_can_alias_correlated_readouts(self):
         source = HEADER + """qubit[14] q; bit a; bit b; bit parity; bit v;
 h q[0]; h q[1]; h q[5:13]; cx q[0], q[2]; cx q[1], q[2];
