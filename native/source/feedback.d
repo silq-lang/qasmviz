@@ -14,11 +14,12 @@ struct FeedbackResult {
     bool[][ScheduleNode] independent;
     Rational*[ScheduleNode] branchProbabilities;
     ReadoutAlias[Readout] aliases;
+    const(uint)[][Readout] fairParities;
     bool partial;
 }
 
 struct Readout {
-    ScheduleNode measurement;
+    ScheduleNode node;
     size_t index, position;
 
     bool precedes(Readout other) const {
@@ -34,6 +35,8 @@ struct ReadoutAlias {
 private struct BitValue {
     Readout source;
     bool inverted, constantKnown, constantBit;
+
+    bool valid() const { return source.node !is null || constantKnown; }
 }
 
 private struct Arm {
@@ -82,27 +85,56 @@ private struct ArmTraces {
 
 struct ReadoutTrace {
     private BitValue[guardWidthLimit][ScheduleNode] guards;
-    private bool[Readout] observed;
+    private bool[Readout] observed; // Whether the readout also controls a quantum operation.
+    private BitValue[2][Readout] xorInputs;
     private size_t lastBasisQuery;
     private bool supported = true;
-    private bool unknownParityCopies;
     private ArmTraces[ScheduleNode] branches;
     size_t activeLower, activeUpper;
 
-    bool activeReadoutsKnown() const { return !unknownParityCopies && (supported || !branches.length); }
+    bool activeReadoutsKnown() const { return supported || !branches.length; }
 }
 
 ReadoutTrace traceReadouts(ScheduleNode[] nodes, ProofBudget budget) {
     BitValue[size_t] values;
     ReadoutTrace trace;
+
+    void observe(Readout source, bool active) {
+        if (source.node is null) return;
+        Readout[] pending = [source];
+        while (pending.length) {
+            budget.spend(1);
+            auto sample = pending[$-1];
+            pending = pending[0 .. $-1].assumeSafeAppend();
+            if (auto prior = sample in trace.observed) if (*prior || !active) continue;
+            trace.observed[sample] = active;
+            if (auto inputs = sample in trace.xorInputs) {
+                foreach (input; *inputs) if (input.source.node !is null) pending ~= input.source;
+                continue;
+            }
+            trace.lastBasisQuery = max(trace.lastBasisQuery, sample.position);
+            if (!active) continue;
+            auto measurement = sample.node;
+            if (!measurement.activeReadouts.length) measurement.activeReadouts.length = measurement.wires.length;
+            if (!measurement.activeReadouts[sample.index]) {
+                measurement.activeReadouts[sample.index] = true;
+                ++trace.activeLower;
+                ++trace.activeUpper;
+            }
+        }
+    }
+
     foreach (i, node; nodes) {
         budget.spend(1);
         if (node.kind == LayerKind.measure) {
             foreach (index, key; node.keys) values[key] = BitValue(Readout(node, index, i));
         } else if (node.kind == LayerKind.copy) {
             if (node.xorCopy) {
-                trace.unknownParityCopies = true;
-                values.remove(node.keys[0]);
+                BitValue[2] inputs = [values.get(node.sources[0], BitValue.init),
+                                      values.get(node.sources[1], BitValue.init)];
+                auto sample = Readout(node, 0, i);
+                trace.xorInputs[sample] = inputs;
+                values[node.keys[0]] = BitValue(sample);
                 continue;
             }
             BitValue[guardWidthLimit] captured;
@@ -118,20 +150,8 @@ ReadoutTrace traceReadouts(ScheduleNode[] nodes, ProofBudget budget) {
             BitValue[guardWidthLimit] operands;
             foreach (index, key; node.keys) {
                 auto value = values.get(key, BitValue.init);
-                trace.supported &= value.source.measurement !is null || value.constantKnown;
-                auto measurement = value.source.measurement;
-                if (measurement !is null) {
-                    trace.observed[value.source] = true;
-                    trace.lastBasisQuery = max(trace.lastBasisQuery, value.source.position);
-                    if (node.wires.length) {
-                        if (!measurement.activeReadouts.length) measurement.activeReadouts.length = measurement.wires.length;
-                        if (!measurement.activeReadouts[value.source.index]) {
-                            measurement.activeReadouts[value.source.index] = true;
-                            ++trace.activeLower;
-                            ++trace.activeUpper;
-                        }
-                    }
-                }
+                trace.supported &= value.valid;
+                observe(value.source, node.wires.length != 0);
                 if (index < operands.length) operands[index] = value;
             }
             trace.guards[node] = operands;
@@ -168,7 +188,7 @@ private Rational* branchProbability(ScheduleNode node, BitValue[guardWidthLimit]
     }
     Rational* marginal(BitValue value) {
         if (value.constantKnown) return new Rational(value.constantBit ? 1 : 0);
-        return feedback.marginals[value.source.measurement][value.source.index];
+        return feedback.marginals[value.source.node][value.source.index];
     }
     if (!node.guardOutcomes.length) {
         auto positive = node.positiveGuard != values[0].inverted;
@@ -222,7 +242,7 @@ private Rational* branchProbability(ScheduleNode node, BitValue[guardWidthLimit]
     foreach (i, sample; samples[0 .. count]) {
         if (!used[i]) continue;
         auto p = probabilities[i];
-        if (p is null || i != earliest && !feedback.independent[sample.measurement][sample.index]) return null;
+        if (p is null || i != earliest && !feedback.independent[sample.node][sample.index]) return null;
         weights[i] = [Rational(1) - *p, *p];
     }
     auto total = Rational(0);
@@ -242,6 +262,39 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
     if (facts is null) facts = new BasisFacts(budget);
     ReadoutAlias[const(uint)[]] previousParities;
     BasisReadout[Readout] basisReadouts;
+    auto half = (Rational(1) / Rational(2)).boxed();
+
+    void recordReadout(Readout readout, BasisReadout form, Rational* probability, bool isolated = false) {
+        basisReadouts[readout] = form;
+        if (facts.hasFairVariables(form.parity)) {
+            result.fairParities[readout] = form.parity;
+            if (probability is null) probability = form.parity.length ? half : new Rational(form.inverted ? 1 : 0);
+        }
+        auto samples = result.marginals[readout.node];
+        if (auto earlier = form.parity in previousParities) {
+            auto link = *earlier;
+            link.inverted ^= form.inverted;
+            auto first = &result.marginals[link.source.node][link.source.index];
+            if (*first is null) *first = testProbability(link.inverted, !link.inverted, probability);
+            samples[readout.index] = testProbability(link.inverted, !link.inverted, *first);
+            result.aliases[readout] = link;
+        } else {
+            samples[readout.index] = probability;
+            result.independent[readout.node][readout.index] = probability !is null && isolated;
+            if (form.parity.length) previousParities[form.parity] = ReadoutAlias(readout, form.inverted);
+        }
+    }
+
+    bool readoutForm(BitValue value, out BasisReadout form) {
+        if (value.constantKnown) form.inverted = value.constantBit;
+        else {
+            auto source = value.source in basisReadouts;
+            if (source is null) return false;
+            form = *source;
+        }
+        form.inverted ^= value.inverted;
+        return true;
+    }
 
     void add(string name, Rational* cost) {
         if (auto earlier = name in result.counts) {
@@ -266,10 +319,8 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
     foreach (i, node; nodes) {
         budget.spend(1);
         if (node.kind == LayerKind.measure) {
-            auto samples = new Rational*[node.keys.length];
-            auto isolated = new bool[node.keys.length];
-            result.marginals[node] = samples;
-            result.independent[node] = isolated;
+            result.marginals[node] = new Rational*[node.keys.length];
+            result.independent[node] = new bool[node.keys.length];
             foreach (j, _; node.keys) {
                 auto readout = Readout(node, j, i);
                 if (readout !in trace.observed) continue;
@@ -277,23 +328,23 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
                 auto probability = facts.probability(wire);
                 bool inverted;
                 auto parity = facts.readoutParity(wire, inverted);
-                basisReadouts[readout] = BasisReadout(parity, inverted);
-                if (parity.length && parity in previousParities) {
-                    auto earlier = previousParities[parity];
-                    earlier.inverted ^= inverted;
-                    auto first = &result.marginals[earlier.source.measurement][earlier.source.index];
-                    if (*first is null) *first = testProbability(earlier.inverted, !earlier.inverted, probability);
-                    samples[j] = testProbability(earlier.inverted, !earlier.inverted, *first);
-                    result.aliases[readout] = earlier;
-                } else {
-                    samples[j] = probability;
-                    isolated[j] = probability !is null && facts.independentReadout(wire);
-                    if (parity.length) previousParities[parity] = ReadoutAlias(readout, inverted);
-                }
+                recordReadout(readout, BasisReadout(parity, inverted), probability, facts.independentReadout(wire));
             }
             foreach (wire; node.wires) facts.loseIsolation(wire);
             facts.boundary();
             add("measurements", new Rational(cast(long) node.wires.length));
+        } else if (node.kind == LayerKind.copy && node.xorCopy) {
+            auto readout = Readout(node, 0, i);
+            if (readout !in trace.observed) continue;
+            result.marginals[node] = new Rational*[1];
+            result.independent[node] = new bool[1];
+            auto inputs = trace.xorInputs[readout];
+            BasisReadout left, right;
+            if (readoutForm(inputs[0], left) && readoutForm(inputs[1], right)) {
+                budget.spend(1 + left.parity.length + right.parity.length);
+                auto parity = BasisFacts.xorParity(left.parity, right.parity);
+                recordReadout(readout, BasisReadout(parity, left.inverted ^ right.inverted ^ node.invertedCopy), null);
+            }
         } else if (node.kind == LayerKind.choice) {
             auto p = branchProbability(node, trace.guards[node], result);
             if (node.guardOutcomes.length) result.branchProbabilities[node] = p;

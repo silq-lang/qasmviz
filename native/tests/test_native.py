@@ -3794,6 +3794,42 @@ if(b){t q[2];} if(c){t q[3];}"""
                 report = json.loads(cli(source, *flags, '--json').stdout)
                 self.assertEqual(report['depth'], 17)
                 self.assertEqual(report['t-depth'], 0)
+                self.assertEqual(report['expected-counts']['gate-counts']['x'], {'numerator': 7, 'denominator': 2})
+                self.assertEqual(report['mcm-count'], {'lower': 7, 'upper': 7})
+
+        lowered = json.loads(cli(source, '--clifford-t', '--json').stdout)
+        self.assertEqual(lowered['expected-depths']['depth'], {'numerator': 75, 'denominator': 4})
+        self.assertEqual(lowered['t-depth'], 0)
+
+        phases = json.loads(cli(source.replace('{ x q[', '{ t q['), '--json').stdout)
+        self.assertEqual(phases['depth'], 17)
+        self.assertEqual(phases['expected-depths']['t-depth'], {'numerator': 127, 'denominator': 128})
+
+    def test_conditional_bit_values_can_alias_correlated_readouts(self):
+        source = HEADER + """qubit[14] q; bit a; bit b; bit parity; bit v;
+h q[0]; h q[1]; h q[5:13]; cx q[0], q[2]; cx q[1], q[2];
+a = measure q[0]; b = measure q[1]; parity = measure q[2];
+if (!bool(a)) { v = b; } else { v = b ^ true; }
+if (v) { t q[3]; } if (parity) { t q[4]; }
+"""
+        result = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(result['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 2})
+        complemented = source.replace('{ v = b; } else { v = b ^ true; }',
+                                      '{ v = b ^ true; } else { v = b; }')
+        result = json.loads(cli(complemented, '--json').stdout)
+        self.assertEqual(result['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 1})
+
+    def test_exact_depth_waits_for_conditional_bit_guard(self):
+        source = HEADER + """qubit[5] q; bit a; bit b; bit v; bit u;
+h q[0]; s q[0]; s q[0]; s q[0]; s q[0]; a = measure q[0];
+h q[1]; b = measure q[1];
+if (a) { v = b ^ true; } else { v = b; }
+if (v) { x q[2]; }
+h q[3]; t q[3]; h q[3]; u = measure q[3]; if (u) { t q[4]; }
+"""
+        result = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(result['expected-counts']['status'], 'partial')
+        self.assertEqual(result['expected-depths']['depth'], {'numerator': 13, 'denominator': 2})
 
     def test_competing_paths_can_share_a_single_measurement_version(self):
         source = HEADER + """qubit[31] q; bit b; bool opposite;
@@ -3819,7 +3855,8 @@ if (m[3]) { t q[7]; t q[7]; }
         self.assertEqual(result['expected-depths']['depth'], {'numerator': 31, 'denominator': 8})
         correlated = source.replace('h q[0:3];', 'h q[0:2]; cx q[2], q[3];')
         result = json.loads(cli(correlated, '--json').stdout)
-        self.assertNotIn('t-depth', result.get('expected-depths', {}))
+        self.assertEqual(result['expected-depths']['t-depth'], {'numerator': 7, 'denominator': 4})
+        self.assertEqual(result['expected-depths']['depth'], {'numerator': 17, 'denominator': 4})
 
     def test_streamed_expectations_follow_single_readout_through_integer_arithmetic(self):
         source = HEADER + """qubit[31] q; bit b;

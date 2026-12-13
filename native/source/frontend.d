@@ -6436,6 +6436,19 @@ private class Frontend {
         return node;
     }
 
+    size_t bitCopyDestination(Statement stmt, Binding binding, Shot statics) {
+        if (binding.dimensions.length) {
+            auto position = axes(stmt.target.index);
+            if (stmt.op != Op.assign || binding.type != Type.bit || binding.valueWidth ||
+                position.length != binding.dimensions.length || arraySlice(position, binding.dimensions.length))
+                throw new AnalysisUnavailable();
+            return binding.readySlot + elementAddress(position, binding, statics);
+        }
+        if (stmt.target.index !is null) return bitAddress(binding, offsetOf(stmt.target, binding, statics)).key;
+        if (binding.size == 1) return bitAddress(binding, 0).key;
+        throw new AnalysisUnavailable();
+    }
+
     ScheduleNode classicalCopy(Statement stmt, Shot statics, bool arm) {
         auto binding = destinations.get(stmt, null);
         if (binding !is null && integerType(binding.type)) return integerCopy(stmt, binding, statics, arm);
@@ -6449,20 +6462,12 @@ private class Frontend {
             (binding.type != Type.bit && binding.type != Type.bool_) ||
             (stmt.op == Op.assign && stmt.name != "=")) throw new AnalysisUnavailable();
         auto node = new ScheduleNode(LayerKind.copy);
-        if (binding.dimensions.length) {
-            auto position = axes(stmt.target.index);
-            if (stmt.op != Op.assign || binding.type != Type.bit || binding.valueWidth ||
-                position.length != binding.dimensions.length || arraySlice(position, binding.dimensions.length))
-                throw new AnalysisUnavailable();
-            node.keys = [binding.readySlot + elementAddress(position, binding, statics)];
-        } else if (stmt.value is null) {
+        if (!binding.dimensions.length && stmt.value is null) {
             foreach (i; 0 .. binding.size) node.keys ~= binding.readySlot + i;
             spendSchedule(node.keys.length);
             return node;
-        } else if (stmt.target.index !is null)
-            node.keys = [bitAddress(binding, offsetOf(stmt.target, binding, statics)).key];
-        else if (binding.size == 1) node.keys = [bitAddress(binding, 0).key];
-        else throw new AnalysisUnavailable();
+        }
+        node.keys = [bitCopyDestination(stmt, binding, statics)];
         auto literal = known(stmt.value, statics);
         if (literal !is null && !literal.inPi && !literal.timing && literal.value.isInteger() &&
             (binding.type == Type.bool_ || literal.value.numerator == 0 || literal.value.numerator == 1)) {
@@ -6477,21 +6482,27 @@ private class Frontend {
         return node;
     }
 
-    ScheduleNode conditionalBitCopy(Statement stmt, Shot statics) {
-        if (stmt.body.length != 1 || stmt.alternative.length != 1) return null;
-        auto left = stmt.body[0], right = stmt.alternative[0];
-        foreach (assignment; [left, right]) {
+    bool conditionalBitAssignments(Statement stmt) {
+        if (stmt.body.length != 1 || stmt.alternative.length != 1) return false;
+        foreach (assignment; [stmt.body[0], stmt.alternative[0]]) {
             auto binding = destinations.get(assignment, null);
             if (assignment.op != Op.assign || assignment.name != "=" || binding is null ||
-                (binding.type != Type.bit && binding.type != Type.bool_)) return null;
+                (binding.type != Type.bit && binding.type != Type.bool_)) return false;
         }
+        return true;
+    }
+
+    ScheduleNode conditionalBitCopy(Statement stmt, Shot statics) {
+        if (!conditionalBitAssignments(stmt)) return null;
+        auto left = stmt.body[0], right = stmt.alternative[0];
         try {
             auto yes = classicalCopy(left, statics, false), no = classicalCopy(right, statics, false);
             if (yes.keys != no.keys || yes.sources.length != 1 || yes.sources != no.sources) return null;
             auto guard = scalarBit(stmt.value, statics);
             if (!guard.valid) return null;
             no.copyDependencies = guardBits(stmt.value, statics) ~ guardBits(left.value, statics) ~
-                                  guardBits(right.value, statics);
+                                  guardBits(right.value, statics) ~ guardBits(left.target.index, statics) ~
+                                  guardBits(right.target.index, statics);
             if (yes.invertedCopy != no.invertedCopy) {
                 no.xorCopy = true;
                 no.sources ~= guard.key;
@@ -6720,7 +6731,8 @@ private class Frontend {
                     if (guard !is null) {
                         output ~= schedule(guard.zero ? stmt.alternative : stmt.body, statics, arm, boxNops);
                     } else {
-                        if (!arm && (node = conditionalBitCopy(stmt, statics)) !is null) break;
+                        node = arm ? null : conditionalBitCopy(stmt, statics);
+                        if (node !is null) break;
                         node = new ScheduleNode(LayerKind.choice);
                         node.keys = guardBits(stmt.value, statics);
                         if (!node.keys.length) throw new AnalysisUnavailable();
@@ -7050,7 +7062,16 @@ private class Frontend {
                         auto test = known(stmt.value, shot);
                         syncGuard(stmt, shot);
                         if (test is null) throw new AnalysisUnavailable();
-                        next ~= execute(test.zero ? stmt.alternative : stmt.body, [shot]);
+                        auto branch = test.zero ? stmt.alternative : stmt.body;
+                        if (shot.exact !is null && conditionalBitAssignments(stmt)) {
+                            // The selected classical write also waits for the guard.
+                            auto assignment = branch[0];
+                            try {
+                                auto key = bitCopyDestination(assignment, destinations[assignment], shot);
+                                shot.clock.copyBits(guardBits(stmt.value, shot), [key]);
+                            } catch (AnalysisUnavailable) {}
+                        }
+                        next ~= execute(branch, [shot]);
                         continue;
                     case Op.switch_:
                         auto selector = known(stmt.value, shot);

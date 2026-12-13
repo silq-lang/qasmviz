@@ -162,6 +162,7 @@ final class BasisFacts {
     private bool[size_t][size_t] users;
     private Opening[size_t] starts;
     private uint nextVariable;
+    private bool[uint] fairVariables;
     private enum window = 32;
     private Record[window + 1] history;
     private size_t ordinal;
@@ -189,6 +190,11 @@ final class BasisFacts {
         auto expression = wires.get(wire, WireFacts.init).expression;
         inverted = expression.length && expression[0] == 0;
         return inverted ? expression[1 .. $] : expression;
+    }
+
+    bool hasFairVariables(scope const(uint)[] variables) {
+        foreach (variable; variables) if (variable !in fairVariables) return false;
+        return true;
     }
 
     void loseIsolation(size_t wire) {
@@ -227,14 +233,14 @@ final class BasisFacts {
     private uint[] fresh() { return [++nextVariable]; }
 
     void flipByReadout(size_t wire, const(uint)[] sample, bool inverted) {
-        auto expression = parity(wires.get(wire, WireFacts.init).expression, sample);
-        if (inverted) expression = parity(expression, [0]);
+        auto expression = xorParity(wires.get(wire, WireFacts.init).expression, sample);
+        if (inverted) expression = xorParity(expression, [0]);
         change(wire, expression, false, []);
         // A known basis value factors out even when the readout was entangled.
         wires[wire].isolated = wires[wire].basisValue != 2;
     }
 
-    private static uint[] parity(const(uint)[] a, const(uint)[] b) {
+    static uint[] xorParity(const(uint)[] a, const(uint)[] b) {
         size_t i, j;
         uint[] result;
         while (i < a.length && j < b.length) {
@@ -305,7 +311,10 @@ final class BasisFacts {
         if (operation.name == "h") {
             auto wire = operation.wires[0].id;
             auto prior = wires.get(wire, WireFacts.init);
-            change(wire, fresh(), false, []);
+            auto variable = fresh();
+            // A Hadamard on a separate basis state adds an independent fair bit.
+            if (prior.isolated && prior.basisValue != 2) fairVariables[variable[0]] = true;
+            change(wire, variable, false, []);
             if (prior.functional) wires[wire].fair = true;
             if (auto opening = wire in starts)
                 if (ordinal - opening.ordinal <= window) recognize(wire, operation, *opening);
@@ -316,10 +325,10 @@ final class BasisFacts {
             auto source = wires.get(control, WireFacts.init), previous = wires.get(target, WireFacts.init);
             auto dependencies = previous.witnesses;
             if (!dependencies.canFind(control)) dependencies = dependencies ~ control;
-            change(target, parity(source.expression, previous.expression), previous.functional, dependencies);
+            change(target, xorParity(source.expression, previous.expression), previous.functional, dependencies);
         } else if (operation.name == "x" || operation.name == "y") {
             auto wire = operation.wires[0].id;
-            setExpression(wire, parity(wires.get(wire, WireFacts.init).expression, [0]));
+            setExpression(wire, xorParity(wires.get(wire, WireFacts.init).expression, [0]));
         } else if (!diagonal(operation.name)) {
             foreach (wire; operation.wires) change(wire.id, fresh(), false, []);
         }

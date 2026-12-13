@@ -1,8 +1,8 @@
 module mean_depth;
 
 import exact : Rational;
-import basis_facts : diagonal;
-import feedback : FeedbackResult, Measured = Readout;
+import basis_facts : BasisFacts, diagonal;
+import feedback : FeedbackResult, ReadoutAddress = Readout;
 import probability : ProofBudget;
 import schedule : Layer, LayerKind, ScheduleNode, guardWidthLimit;
 import std.algorithm : max, min, sort;
@@ -46,6 +46,7 @@ private final class DepthExpressions {
     private size_t[Conditional] conditions;
     private Rational*[size_t] probabilities;
     private bool[size_t] independent;
+    private const(uint)[][size_t] fairParities;
     private Predicate[size_t] predicates;
     private size_t next = 1;
     private ProofBudget budget;
@@ -70,25 +71,54 @@ private final class DepthExpressions {
         if (isolated) independent[sample] = true;
     }
 
+    void certifyParity(size_t sample, const(uint)[] parity) {
+        fairParities[sample] = parity;
+    }
+
     void definePredicate(size_t sample, Predicate predicate) {
         predicates[sample] = predicate;
     }
 
-    private bool joint(scope const(size_t)[] samples, out Rational[1U << guardWidthLimit] masses) {
+    private bool independentSamples(scope const(size_t)[] samples) {
         auto earliest = size_t.max;
         foreach (sample; samples) earliest = min(earliest, sample);
+        bool isolated = true;
+        foreach (sample; samples) isolated &= sample == earliest || sample in independent;
+        if (isolated) return true;
+
+        // Linear independence over GF(2) makes the selected parities jointly uniform.
+        const(uint)[][uint] pivots;
+        foreach (sample; samples) {
+            auto parity = sample in fairParities;
+            if (parity is null) return false;
+            auto row = *parity;
+            while (row.length) {
+                auto pivot = row[$-1] in pivots;
+                if (pivot is null) break;
+                auto work = row.length + pivot.length;
+                if (work > budget.remaining) return false;
+                budget.spend(work);
+                row = BasisFacts.xorParity(row, *pivot);
+            }
+            if (!row.length) return false;
+            pivots[row[$-1]] = row;
+        }
+        return true;
+    }
+
+    private bool joint(scope const(size_t)[] samples, out Rational[1U << guardWidthLimit] masses) {
         Rational[2][guardWidthLimit] direct;
         bool product = true;
         foreach (i, sample; samples) {
             auto marginal = probabilities.get(sample, null);
-            if (marginal is null || sample != earliest && sample !in independent) {
+            if (marginal is null) {
                 product = false;
                 break;
             }
             direct[i] = [Rational(1) - *marginal, *marginal];
         }
         auto assignments = 1U << samples.length;
-        if (product) {
+        if (product && independentSamples(samples)) {
             foreach (assignment, ref mass; masses[0 .. assignments]) {
                 mass = Rational(1);
                 foreach (i; 0 .. samples.length) mass = mass * direct[i][assignment >> i & 1];
@@ -113,10 +143,11 @@ private final class DepthExpressions {
             }
         }
         sort(inputs[0 .. count]);
+        if (!independentSamples(inputs[0 .. count])) return false;
         Rational[2][guardWidthLimit] weights;
         foreach (i, key; inputs[0 .. count]) {
             auto p = probabilities.get(key, null);
-            if (p is null || i && key !in independent) return false;
+            if (p is null) return false;
             weights[i] = [Rational(1) - *p, *p];
         }
         size_t[guardWidthLimit][guardWidthLimit] positions;
@@ -248,19 +279,17 @@ private final class DepthExpressions {
         }
         enum maxLevels = 16;
         FinishLevel[long] levels;
-        size_t first = size_t.max;
+        size_t[] samples;
         foreach (sample, outcome; groups) {
             auto finish = max(outcome.absent, outcome.present);
             if (finish <= floor) continue;
-            first = min(first, sample);
+            samples ~= sample;
             if (finish !in levels) {
                 if (levels.length == maxLevels) return null;
                 levels[finish] = FinishLevel(Rational(1));
             }
         }
-        foreach (sample, outcome; groups)
-            if (sample != first && max(outcome.absent, outcome.present) > floor && sample !in independent)
-                return null;
+        if (!independentSamples(samples)) return null;
 
         auto half = Rational(1) / Rational(2);
         foreach (outcome; groups) {
@@ -319,7 +348,6 @@ private final class DepthExpressions {
         if (prefix == size_t.max) return null;
         auto base = prefix ? null : zero.mean;
         bool[size_t] used;
-        auto firstSample = size_t.max;
         Rational[long][] distributions;
         long floor = long.min;
         foreach (path; paths) {
@@ -339,7 +367,6 @@ private final class DepthExpressions {
                 if (p is null || sample in used || mass.length > budget.remaining) return null;
                 budget.spend(mass.length);
                 used[sample] = true;
-                firstSample = min(firstSample, sample);
                 mean = mean + *p * Rational(weight);
                 Rational[long] combined;
                 void add(long time, Rational probability) {
@@ -360,9 +387,7 @@ private final class DepthExpressions {
             floor = max(floor, minimum);
             distributions ~= mass;
         }
-        if (base is null) return null;
-        foreach (sample; used.keys)
-            if (sample != firstSample && sample !in independent) return null;
+        if (base is null || !independentSamples(used.keys)) return null;
 
         // Above the largest lane minimum every CDF is positive. Updating
         // the product at each jump avoids iterating over joint outcomes.
@@ -463,10 +488,29 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
     size_t sequence;
     Readout[size_t] bits;
     Readout[size_t] basisReadouts;
-    Readout[Measured] linkedSamples;
+    Readout[ReadoutAddress] linkedSamples;
     foreach (link; feedback.aliases) linkedSamples[link.source] = Readout.init;
     Depth[size_t] clocks;
     auto zero = expressions.zero;
+
+    Readout capture(ReadoutAddress address, Depth finish, Rational* probability, bool independent,
+                    Readout* repeated = null) {
+        Readout sample;
+        if (auto link = address in feedback.aliases) {
+            sample = linkedSamples[link.source];
+            sample.inverted ^= link.inverted;
+        } else if (repeated !is null) {
+            sample = *repeated;
+            if (sample.probability is null && probability !is null)
+                sample.probability = sample.inverted ? (Rational(1) - *probability).boxed() : probability;
+        } else sample = Readout(++sequence, finish, probability, true, false, independent);
+        // Aliases retain their value but the destination waits for this write.
+        sample.ready = finish;
+        if (auto linked = address in linkedSamples) *linked = sample;
+        expressions.readout(sample.ordinal, sample.probability, sample.independent);
+        if (auto parity = address in feedback.fairParities) expressions.certifyParity(sample.ordinal, *parity);
+        return sample;
+    }
 
     bool update(ref Depth[size_t] state, Layer[] layers) {
         foreach (layer; layers) {
@@ -519,23 +563,8 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
                 auto finish = expressions.add(expressions.latest(incoming), metric == 0 ? 1 : 0);
                 clocks[wire] = finish;
                 auto probability = probabilities.length ? probabilities[i] : null;
-                auto address = Measured(node, i, position);
-                Readout sample;
-                if (auto link = address in feedback.aliases) {
-                    sample = linkedSamples[link.source];
-                    sample.inverted ^= link.inverted;
-                } else if (auto previous = wire in basisReadouts) {
-                    sample = *previous;
-                    if (sample.probability is null && probability !is null)
-                        sample.probability = sample.inverted ? (Rational(1) - *probability).boxed() : probability;
-                } else {
-                    sample = Readout(++sequence, finish, probability, true, false,
-                                     independent.length && independent[i]);
-                }
-                // A new classical destination still waits for the current physical readout.
-                sample.ready = finish;
-                if (auto linked = address in linkedSamples) *linked = sample;
-                expressions.readout(sample.ordinal, sample.probability, sample.independent);
+                auto address = ReadoutAddress(node, i, position);
+                auto sample = capture(address, finish, probability, independent.length && independent[i], wire in basisReadouts);
                 basisReadouts[wire] = sample;
                 if (node.keys.length) bits[node.keys[i]] = sample;
             }
@@ -551,8 +580,13 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
                 foreach (key; node.keys ~ node.copyDependencies) incoming ~= bits.get(key, Readout(0, zero)).ready;
                 ready = expressions.latest(incoming);
             }
+            if (node.xorCopy) {
+                auto p = feedback.marginals.get(node, []);
+                bits[node.keys[0]] = capture(ReadoutAddress(node, 0, position), ready, p.length ? p[0] : null, false);
+                continue;
+            }
             foreach (index, key; node.keys) {
-                auto value = node.sources.length && !node.xorCopy ? captured[index] : Readout.init;
+                auto value = node.sources.length ? captured[index] : Readout.init;
                 if (node.constantKnown) {
                     value.probability = new Rational(node.constantBit ? 1 : 0);
                     value.valid = true;
