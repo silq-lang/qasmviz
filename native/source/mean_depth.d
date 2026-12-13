@@ -2,6 +2,7 @@ module mean_depth;
 
 import exact : Rational;
 import basis_facts : BasisFacts, diagonal;
+import conditional_depth : ConditionalPath, GuardedWork, conditionalMaximum;
 import feedback : BasisReadout, FeedbackResult, ReadoutAddress = Readout, affineSupport;
 import probability : ProofBudget;
 import schedule : Layer, LayerKind, ScheduleNode, guardWidthLimit;
@@ -17,6 +18,11 @@ private struct Depth {
 private struct Increment {
     size_t parent, sample;
     long weight;
+}
+
+private struct Path {
+    long offset;
+    long[size_t] weights;
 }
 
 private struct Conditional {
@@ -371,7 +377,7 @@ private final class DepthExpressions {
         return prefix;
     }
 
-    private Rational* independentPathMean(Depth[] candidates, long lower) {
+    private Rational* pathMean(Depth[] candidates, long lower) {
         Depth[] paths;
         bool anchored;
         foreach (path; candidates) {
@@ -384,9 +390,9 @@ private final class DepthExpressions {
         auto prefix = commonPrefix(paths);
         if (prefix == size_t.max) return null;
         auto base = prefix ? null : zero.mean;
-        bool[size_t] used;
-        Rational[long][] distributions;
-        long floor = long.min;
+        // Keep nearby guards together, regardless of qubit map iteration order.
+        paths.sort!((a, b) => a.expression < b.expression);
+        Path[] suffixes;
         foreach (path; paths) {
             long[size_t] weights;
             auto expression = path.expression;
@@ -396,15 +402,62 @@ private final class DepthExpressions {
                 weights[increment.sample] += increment.weight;
                 expression = increment.parent;
             }
+            suffixes ~= Path(path.offset, weights);
+            if (base is null && path.mean !is null) {
+                auto mean = Rational(path.offset);
+                foreach (sample, weight; weights) {
+                    if (!weight) continue;
+                    auto p = probabilities.get(sample, null);
+                    if (p is null) return null;
+                    mean = mean + *p * Rational(weight);
+                }
+                base = (*path.mean - mean).boxed();
+            }
+        }
+        if (base is null) return null;
+        auto mean = independentPathMean(suffixes);
+        if (mean is null) mean = conditionalPathMean(suffixes);
+        return mean is null ? null : (*base + *mean).boxed();
+    }
+
+    private Rational* conditionalPathMean(Path[] paths) {
+        auto lanes = new ConditionalPath[paths.length];
+        foreach (i, path; paths) {
+            lanes[i].offset = path.offset;
+            foreach (sample, weight; path.weights) {
+                if (!weight) continue;
+                GuardedWork term;
+                term.weight = weight;
+                if (auto parity = sample in fairParities) {
+                    term.inputs[0] = *parity;
+                    term.trueCases = 0b10;
+                } else if (auto predicate = sample in predicates) {
+                    term.trueCases = predicate.trueCases;
+                    foreach (j, key; predicate.inputs) {
+                        if (!key) continue;
+                        auto form = key in fairParities;
+                        if (form is null) return null;
+                        term.inputs[j] = *form;
+                    }
+                } else return null;
+                lanes[i].terms ~= term;
+            }
+        }
+        return conditionalMaximum(lanes, budget);
+    }
+
+    private Rational* independentPathMean(Path[] paths) {
+        bool[size_t] used;
+        Rational[long][] distributions;
+        long floor = long.min;
+        foreach (path; paths) {
             Rational[long] mass = [path.offset: Rational(1)];
-            auto mean = Rational(path.offset);
-            foreach (sample, weight; weights) {
+            foreach (sample, weight; path.weights) {
                 if (!weight) continue;
                 auto p = probabilities.get(sample, null);
                 if (p is null || sample in used || mass.length > budget.remaining) return null;
                 budget.spend(mass.length);
                 used[sample] = true;
-                mean = mean + *p * Rational(weight);
                 Rational[long] combined;
                 void add(long time, Rational probability) {
                     if (!probability.isZero())
@@ -418,13 +471,12 @@ private final class DepthExpressions {
                 if (combined.length > (1U << guardWidthLimit)) return null;
                 mass = combined;
             }
-            if (base is null && path.mean !is null) base = (*path.mean - mean).boxed();
             long minimum = long.max;
             foreach (time; mass.byKey) minimum = min(minimum, time);
             floor = max(floor, minimum);
             distributions ~= mass;
         }
-        if (base is null || !independentSamples(used.keys)) return null;
+        if (!independentSamples(used.keys)) return null;
 
         // Above the largest lane minimum every CDF is positive. Updating
         // the product at each jump avoids iterating over joint outcomes.
@@ -448,7 +500,7 @@ private final class DepthExpressions {
         }
         auto times = ratios.keys;
         times.sort();
-        auto mean = *base + Rational(floor);
+        auto mean = Rational(floor);
         foreach (time; times) {
             mean = mean + (Rational(1) - cumulative) * Rational(time - floor);
             cumulative = cumulative * ratios[time];
@@ -476,7 +528,7 @@ private final class DepthExpressions {
         if (proof) return highest;
         // A mean alone does not identify the joint expression.
         auto mean = candidates.length < 3 ? null : parallelMean(candidates, lower);
-        if (mean is null) mean = independentPathMean(candidates, lower);
+        if (mean is null) mean = pathMean(candidates, lower);
         return Depth(lower, upper, 0, next++, mean);
     }
 

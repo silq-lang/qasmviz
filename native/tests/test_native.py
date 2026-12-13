@@ -3805,6 +3805,41 @@ if(b){t q[2];} if(c){t q[3];}"""
         self.assertEqual(phases['depth'], 17)
         self.assertEqual(phases['expected-depths']['t-depth'], {'numerator': 127, 'denominator': 128})
 
+    def test_parallel_guards_condition_on_one_shared_enable(self):
+        n = 80
+        source = HEADER + f'qubit[{2*n+1}] q; h q[0:{n}]; bit[{n+1}] m = measure q[0:{n}];\n'
+        for i in range(1, n+1):
+            source += f'if (m[0] && m[{i}]) {{ t q[{n+i}]; }}\n'
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 20, 'denominator': 1})
+        expected = (1 - Fraction(1, 2**n)) / 2
+        for metric, offset in (('t-depth', 0), ('depth', 2)):
+            value = report['expected-depths'][metric]
+            self.assertEqual(Fraction(int(value['numerator']), int(value['denominator'])), expected + offset)
+
+    def test_adjacent_readout_guards_keep_only_the_shared_boundary(self):
+        n = 96
+        source = HEADER + f'qubit[{2*n}] q; h q[0:{n-1}]; bit[{n}] m = measure q[0:{n-1}];\n'
+        # Count strings without adjacent ones by their last bit.
+        zero, one = 1, 1
+        for i in range(n-1):
+            source += f'if (m[{i}] && m[{i+1}]) {{ t q[{n+i}]; }}\n'
+            zero, one = zero + one, zero
+        report = json.loads(cli(source, '--json').stdout)
+        value = report['expected-depths']['t-depth']
+        self.assertEqual(Fraction(int(value['numerator']), int(value['denominator'])),
+                         1 - Fraction(zero + one, 2**n))
+
+    def test_weighted_paths_with_shared_and_private_readouts(self):
+        source = HEADER + 'qubit[32] q; h q[0:15]; bit[16] m = measure q[0:15];\n'
+        for i in range(1, 16):
+            source += f'if (m[0]) {{ t q[{16+i}]; }}\n'
+            source += f'if (m[{i}]) {{ t q[{16+i}]; t q[{16+i}]; }}\n'
+        report = json.loads(cli(source, '--json').stdout)
+        value = report['expected-depths']['t-depth']
+        self.assertEqual(Fraction(value['numerator'], value['denominator']),
+                         Fraction(1, 2) + 2 * (1 - Fraction(1, 2**15)))
+
     def test_joint_guard_and_competing_depth_use_affine_support(self):
         source = HEADER + """qubit[14] q; h q[0:1]; h q[5:13];
 cx q[0], q[2]; cx q[1], q[2]; %s
