@@ -2,7 +2,7 @@ module mean_depth;
 
 import exact : Rational;
 import basis_facts : BasisFacts, diagonal;
-import feedback : FeedbackResult, ReadoutAddress = Readout;
+import feedback : BasisReadout, FeedbackResult, ReadoutAddress = Readout, affineSupport;
 import probability : ProofBudget;
 import schedule : Layer, LayerKind, ScheduleNode, guardWidthLimit;
 import std.algorithm : max, min, sort;
@@ -36,6 +36,32 @@ private struct Predicate {
 
 private enum incrementLookback = 8;
 
+// A consistent system of r independent parity constraints on fair bits
+// has probability 2^-r. New constraints can be added as the deadline falls.
+private struct ParitySystem {
+    BasisReadout[uint] pivots;
+    bool impossible;
+
+    bool constrain(BasisReadout row, bool value, ProofBudget budget) {
+        row.inverted ^= value;
+        while (row.parity.length) {
+            auto key = row.parity[$-1];
+            auto pivot = key in pivots;
+            if (pivot is null) {
+                pivots[key] = row;
+                return true;
+            }
+            auto work = row.parity.length + pivot.parity.length;
+            if (work > budget.remaining) return false;
+            budget.spend(work);
+            row.parity = BasisFacts.xorParity(row.parity, pivot.parity);
+            row.inverted ^= pivot.inverted;
+        }
+        impossible |= row.inverted;
+        return true;
+    }
+}
+
 /// A scheduling max is tractable when one input dominates, or their ordering
 /// depends on a small set of readouts with a proven joint distribution.
 /// A conditional adds a weighted bit to the mean only when its arms share
@@ -46,7 +72,7 @@ private final class DepthExpressions {
     private size_t[Conditional] conditions;
     private Rational*[size_t] probabilities;
     private bool[size_t] independent;
-    private const(uint)[][size_t] fairParities;
+    private BasisReadout[size_t] fairParities;
     private Predicate[size_t] predicates;
     private size_t next = 1;
     private ProofBudget budget;
@@ -71,8 +97,9 @@ private final class DepthExpressions {
         if (isolated) independent[sample] = true;
     }
 
-    void certifyParity(size_t sample, const(uint)[] parity) {
-        fairParities[sample] = parity;
+    void certifyParity(size_t sample, BasisReadout form, bool inverted = false) {
+        form.inverted ^= inverted;
+        fairParities[sample] = form;
     }
 
     void definePredicate(size_t sample, Predicate predicate) {
@@ -87,44 +114,46 @@ private final class DepthExpressions {
         if (isolated) return true;
 
         // Linear independence over GF(2) makes the selected parities jointly uniform.
-        const(uint)[][uint] pivots;
-        foreach (sample; samples) {
-            auto parity = sample in fairParities;
-            if (parity is null) return false;
-            auto row = *parity;
-            while (row.length) {
-                auto pivot = row[$-1] in pivots;
-                if (pivot is null) break;
-                auto work = row.length + pivot.length;
-                if (work > budget.remaining) return false;
-                budget.spend(work);
-                row = BasisFacts.xorParity(row, *pivot);
+        ParitySystem system;
+        foreach (i, sample; samples) {
+            auto form = sample in fairParities;
+            if (form is null || !system.constrain(*form, false, budget) || system.pivots.length <= i) return false;
+        }
+        return true;
+    }
+
+    private bool sampleMasses(scope const(size_t)[] samples, out Rational[1U << guardWidthLimit] masses) {
+        auto assignments = 1U << samples.length;
+        if (!independentSamples(samples)) {
+            BasisReadout[guardWidthLimit] forms;
+            foreach (i, sample; samples) {
+                auto form = sample in fairParities;
+                if (form is null) return false;
+                forms[i] = *form;
             }
-            if (!row.length) return false;
-            pivots[row[$-1]] = row;
+            auto support = affineSupport(forms[0 .. samples.length], budget);
+            if (!support.length) return false;
+            masses[0 .. assignments] = Rational(0);
+            auto weight = Rational(1) / Rational(cast(long) support.length);
+            foreach (assignment; support) masses[assignment] = weight;
+            return true;
+        }
+        Rational[2][guardWidthLimit] direct;
+        foreach (i, sample; samples) {
+            auto marginal = probabilities.get(sample, null);
+            if (marginal is null) return false;
+            direct[i] = [Rational(1) - *marginal, *marginal];
+        }
+        foreach (assignment, ref mass; masses[0 .. assignments]) {
+            mass = Rational(1);
+            foreach (i; 0 .. samples.length) mass = mass * direct[i][assignment >> i & 1];
         }
         return true;
     }
 
     private bool joint(scope const(size_t)[] samples, out Rational[1U << guardWidthLimit] masses) {
-        Rational[2][guardWidthLimit] direct;
-        bool product = true;
-        foreach (i, sample; samples) {
-            auto marginal = probabilities.get(sample, null);
-            if (marginal is null) {
-                product = false;
-                break;
-            }
-            direct[i] = [Rational(1) - *marginal, *marginal];
-        }
+        if (sampleMasses(samples, masses)) return true;
         auto assignments = 1U << samples.length;
-        if (product && independentSamples(samples)) {
-            foreach (assignment, ref mass; masses[0 .. assignments]) {
-                mass = Rational(1);
-                foreach (i; 0 .. samples.length) mass = mass * direct[i][assignment >> i & 1];
-            }
-            return true;
-        }
         Predicate[guardWidthLimit] events;
         foreach (i, sample; samples) {
             events[i].inputs[0] = sample;
@@ -143,13 +172,8 @@ private final class DepthExpressions {
             }
         }
         sort(inputs[0 .. count]);
-        if (!independentSamples(inputs[0 .. count])) return false;
-        Rational[2][guardWidthLimit] weights;
-        foreach (i, key; inputs[0 .. count]) {
-            auto p = probabilities.get(key, null);
-            if (p is null) return false;
-            weights[i] = [Rational(1) - *p, *p];
-        }
+        Rational[1U << guardWidthLimit] weights;
+        if (!sampleMasses(inputs[0 .. count], weights)) return false;
         size_t[guardWidthLimit][guardWidthLimit] positions;
         foreach (i, event; events[0 .. samples.length])
             foreach (j, input; event.inputs)
@@ -157,8 +181,7 @@ private final class DepthExpressions {
                     if (input == key) positions[i][j] = 1U << k;
         masses[0 .. assignments] = Rational(0);
         foreach (assignment; 0 .. (1U << count)) {
-            auto weight = Rational(1);
-            foreach (i; 0 .. count) weight = weight * weights[i][assignment >> i & 1];
+            auto weight = weights[assignment];
             size_t outcome;
             foreach (i, event; events[0 .. samples.length]) {
                 size_t slot;
@@ -276,23 +299,27 @@ private final class DepthExpressions {
         struct FinishLevel {
             Rational probability;
             size_t fair;
+            size_t[] samples;
         }
         enum maxLevels = 16;
         FinishLevel[long] levels;
         size_t[] samples;
+        bool affine = true;
         foreach (sample, outcome; groups) {
             auto finish = max(outcome.absent, outcome.present);
             if (finish <= floor) continue;
             samples ~= sample;
+            affine &= (sample in fairParities) !is null;
             if (finish !in levels) {
                 if (levels.length == maxLevels) return null;
                 levels[finish] = FinishLevel(Rational(1));
             }
+            levels[finish].samples ~= sample;
         }
-        if (!independentSamples(samples)) return null;
+        if (!affine && !independentSamples(samples)) return null;
 
         auto half = Rational(1) / Rational(2);
-        foreach (outcome; groups) {
+        if (!affine) foreach (outcome; groups) {
             auto level = max(outcome.absent, outcome.present) in levels;
             if (level is null) continue;
             auto p = outcome.present < outcome.absent ? *outcome.probability : Rational(1) - *outcome.probability;
@@ -307,10 +334,20 @@ private final class DepthExpressions {
         auto mean = base + Rational(times[$-1]);
         auto probabilityProduct = Rational(1);
         size_t fair;
+        ParitySystem system;
         foreach_reverse (i, time; times) {
             auto level = levels[time];
-            probabilityProduct = probabilityProduct * level.probability;
-            fair += level.fair;
+            if (affine) {
+                foreach (sample; level.samples) {
+                    auto path = groups[sample];
+                    if (!system.constrain(fairParities[sample], path.present < path.absent, budget)) return null;
+                }
+                if (system.impossible) break;
+                fair = system.pivots.length;
+            } else {
+                probabilityProduct = probabilityProduct * level.probability;
+                fair += level.fair;
+            }
             if (fair >= 4096) return null;
             auto cumulative = probabilityProduct / Rational(BigInt(1) << fair, BigInt(1));
             auto previous = i ? times[i-1] : floor;
@@ -508,7 +545,8 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
         sample.ready = finish;
         if (auto linked = address in linkedSamples) *linked = sample;
         expressions.readout(sample.ordinal, sample.probability, sample.independent);
-        if (auto parity = address in feedback.fairParities) expressions.certifyParity(sample.ordinal, *parity);
+        if (auto form = address in feedback.fairParities)
+            expressions.certifyParity(sample.ordinal, *form, sample.inverted);
         return sample;
     }
 
@@ -629,6 +667,7 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
                 }
                 measurement = Readout(++sequence, expressions.latest(ready[0 .. count]), probability, true);
                 expressions.definePredicate(measurement.ordinal, predicate);
+                if (auto form = node in feedback.fairGuards) expressions.certifyParity(measurement.ordinal, *form);
                 positive = true;
             }
             Depth[size_t] yes, no;

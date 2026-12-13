@@ -14,7 +14,8 @@ struct FeedbackResult {
     bool[][ScheduleNode] independent;
     Rational*[ScheduleNode] branchProbabilities;
     ReadoutAlias[Readout] aliases;
-    const(uint)[][Readout] fairParities;
+    BasisReadout[Readout] fairParities;
+    BasisReadout[ScheduleNode] fairGuards;
     bool partial;
 }
 
@@ -46,9 +47,34 @@ private struct Arm {
     bool unknownT;
 }
 
-private struct BasisReadout {
+struct BasisReadout {
     const(uint)[] parity;
     bool inverted;
+}
+
+// Each independent seed toggles a column of the readout map. Its image is
+// uniform, even when some combinations of readout values are impossible.
+size_t[] affineSupport(scope const(BasisReadout)[] inputs, ProofBudget budget) {
+    assert(inputs.length <= guardWidthLimit);
+    size_t origin;
+    size_t[uint] columns;
+    foreach (i, input; inputs) {
+        if (input.parity.length > budget.remaining) return null;
+        budget.spend(input.parity.length);
+        if (input.inverted) origin |= 1U << i;
+        foreach (variable; input.parity) columns[variable] |= 1U << i;
+    }
+    bool[1U << guardWidthLimit] span;
+    span[0] = true;
+    size_t[] support = [origin];
+    foreach (column; columns) {
+        if (span[column]) continue;
+        foreach (value; support) {
+            span[value ^ origin ^ column] = true;
+            support ~= value ^ column;
+        }
+    }
+    return support;
 }
 
 private Arm summarize(ScheduleNode[] nodes, ProofBudget budget) {
@@ -180,7 +206,8 @@ private Rational* testProbability(bool absent, bool present, Rational* p) {
     return present ? p : (Rational(1) - *p).boxed();
 }
 
-private Rational* branchProbability(ScheduleNode node, BitValue[guardWidthLimit] values, ref FeedbackResult feedback) {
+private Rational* branchProbability(ScheduleNode node, BitValue[guardWidthLimit] values,
+                                    ref FeedbackResult feedback, ProofBudget budget) {
     auto inputs = values[0 .. node.keys.length];
     foreach (ref value; inputs) if (auto link = value.source in feedback.aliases) {
         value.source = link.source;
@@ -238,12 +265,28 @@ private Rational* branchProbability(ScheduleNode node, BitValue[guardWidthLimit]
         }
     }
     if (!relevant) return new Rational(outcomes[0] ? 1 : 0);
+    BasisReadout[guardWidthLimit] forms;
+    bool product = true;
     Rational[2][guardWidthLimit] weights;
     foreach (i, sample; samples[0 .. count]) {
         if (!used[i]) continue;
         auto p = probabilities[i];
-        if (p is null || i != earliest && !feedback.independent[sample.node][sample.index]) return null;
+        if (p is null) return null;
+        if (i != earliest && !feedback.independent[sample.node][sample.index]) product = false;
         weights[i] = [Rational(1) - *p, *p];
+    }
+    if (!product) {
+        foreach (i, sample; samples[0 .. count]) {
+            if (!used[i]) continue;
+            auto form = sample in feedback.fairParities;
+            if (form is null) return null;
+            forms[i] = *form;
+        }
+        auto support = affineSupport(forms[0 .. count], budget);
+        if (!support.length) return null;
+        long hits;
+        foreach (assignment; support) if (outcomes[assignment]) ++hits;
+        return (Rational(hits) / Rational(cast(long) support.length)).boxed();
     }
     auto total = Rational(0);
     foreach (assignment; 0 .. assignments) {
@@ -267,7 +310,7 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
     void recordReadout(Readout readout, BasisReadout form, Rational* probability, bool isolated = false) {
         basisReadouts[readout] = form;
         if (facts.hasFairVariables(form.parity)) {
-            result.fairParities[readout] = form.parity;
+            result.fairParities[readout] = form;
             if (probability is null) probability = form.parity.length ? half : new Rational(form.inverted ? 1 : 0);
         }
         auto samples = result.marginals[readout.node];
@@ -293,6 +336,31 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
             form = *source;
         }
         form.inverted ^= value.inverted;
+        return true;
+    }
+
+    bool guardForm(ScheduleNode node, out BasisReadout form) {
+        auto inputs = trace.guards[node];
+        if (!node.guardOutcomes.length) {
+            if (!readoutForm(inputs[0], form)) return false;
+            form.inverted ^= !node.positiveGuard;
+            return true;
+        }
+        // An affine guard has the same derivative along every parallel edge.
+        auto table = node.guardOutcomes;
+        form.inverted = table[0];
+        foreach (i; 0 .. node.keys.length) {
+            auto mask = 1U << i;
+            bool changes = table[mask] ^ table[0];
+            foreach (j, value; table)
+                if ((value ^ table[j ^ mask]) != changes) return false;
+            if (!changes) continue;
+            BasisReadout input;
+            if (!readoutForm(inputs[i], input)) return false;
+            budget.spend(form.parity.length + input.parity.length);
+            form.parity = BasisFacts.xorParity(form.parity, input.parity);
+            form.inverted ^= input.inverted;
+        }
         return true;
     }
 
@@ -353,7 +421,13 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
             }
             if (known) recordReadout(readout, form, null);
         } else if (node.kind == LayerKind.choice) {
-            auto p = branchProbability(node, trace.guards[node], result);
+            BasisReadout guard;
+            bool affine = guardForm(node, guard);
+            auto p = branchProbability(node, trace.guards[node], result, budget);
+            if (node.guardOutcomes.length && affine && facts.hasFairVariables(guard.parity)) {
+                result.fairGuards[node] = guard;
+                p = guard.parity.length ? half : new Rational(guard.inverted ? 1 : 0);
+            }
             if (node.guardOutcomes.length) result.branchProbabilities[node] = p;
             auto yes = node.yes, no = node.no;
             if (auto arms = node in trace.branches) {
@@ -397,12 +471,9 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
                     facts.gate(Primitive("x", [Wire(wire)]));
                 }
                 if (a.flips.length || b.flips.length) {
-                    auto bit = trace.guards[node][0];
-                    auto sample = bit.source in basisReadouts;
-                    if (node.guardOutcomes.length || sample is null) throw new AnalysisUnavailable();
-                    auto inverted = sample.inverted ^ bit.inverted ^ !node.positiveGuard;
-                    foreach (wire; a.flips.keys) facts.flipByReadout(wire, sample.parity, inverted);
-                    foreach (wire; b.flips.keys) facts.flipByReadout(wire, sample.parity, !inverted);
+                    if (!affine) throw new AnalysisUnavailable();
+                    foreach (wire; a.flips.keys) facts.flipByReadout(wire, guard.parity, guard.inverted);
+                    foreach (wire; b.flips.keys) facts.flipByReadout(wire, guard.parity, !guard.inverted);
                 }
             }
             bool[string] names;

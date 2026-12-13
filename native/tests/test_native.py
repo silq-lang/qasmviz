@@ -3805,6 +3805,46 @@ if(b){t q[2];} if(c){t q[3];}"""
         self.assertEqual(phases['depth'], 17)
         self.assertEqual(phases['expected-depths']['t-depth'], {'numerator': 127, 'denominator': 128})
 
+    def test_joint_guard_and_competing_depth_use_affine_support(self):
+        source = HEADER + """qubit[14] q; h q[0:1]; h q[5:13];
+cx q[0], q[2]; cx q[1], q[2]; %s
+bit a = measure q[0]; bit b = measure q[1]; bit c = measure q[2];
+"""
+        for flip, hits, depth in (('', 0, 4), ('x q[2];', 1, 5)):
+            with self.subTest(flip=flip):
+                joint = source % flip + 'if (a && b && c) { t q[3]; }'
+                report = json.loads(cli(joint, '--json').stdout)
+                self.assertEqual(report['expected-counts']['t-count'],
+                                 {'numerator': hits, 'denominator': 4 if hits else 1})
+                lanes = source % flip + 'if (a) { t q[3]; } if (b) { t q[3]; } if (c) { t q[4]; }'
+                report = json.loads(cli(lanes, '--json').stdout)
+                value = report['expected-depths']['t-depth']
+                self.assertEqual(Fraction(value['numerator'], value['denominator']), Fraction(depth, 4))
+
+    def test_redundant_and_inconsistent_parity_constraints_on_parallel_paths(self):
+        n = 48
+        source = HEADER + f'qubit[{2*n}] q; h q[0:{n-1}]; bit[{n}] m = measure q[0:{n-1}];\n'
+        for i in range(n):
+            source += f'if (m[{i}] ^ m[{(i+1)%n}]) {{ t q[{n+i}]; }}\n'
+        for circuit, probability in ((source, 1 - Fraction(1, 2**(n-1))),
+                                     (source.replace('m[0] ^ m[1]', 'm[0] == m[1]'), 1)):
+            report = json.loads(cli(circuit, '--json').stdout)
+            self.assertEqual(report['expected-counts']['t-count'], {'numerator': n//2, 'denominator': 1})
+            for metric, offset in (('t-depth', 0), ('depth', 2)):
+                value = report['expected-depths'][metric]
+                self.assertEqual(Fraction(int(value['numerator']), int(value['denominator'])), probability + offset)
+
+    def test_parity_controlled_flip_can_feed_a_later_measurement(self):
+        source = HEADER + """qubit[14] q; h q[0:1]; h q[5:13];
+bit a = measure q[0]; bit b = measure q[1];
+if (a == b) { x q[2]; }
+bit c = measure q[2];
+if (a && b && c) { t q[3]; }
+"""
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 4})
+        self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 4})
+
     def test_wide_parity_assignments_snapshot_their_inputs(self):
         parity = ' ^ '.join(f'm[{i}]' for i in range(12))
         source = HEADER + f"""qubit[16] q; h q[0:11]; bit[12] m = measure q[0:11];
