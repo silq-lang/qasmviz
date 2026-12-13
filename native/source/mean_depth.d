@@ -552,7 +552,7 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
                 ready = expressions.latest(incoming);
             }
             foreach (index, key; node.keys) {
-                auto value = node.sources.length ? captured[index] : Readout.init;
+                auto value = node.sources.length && !node.xorCopy ? captured[index] : Readout.init;
                 if (node.constantKnown) {
                     value.probability = new Rational(node.constantBit ? 1 : 0);
                     value.valid = true;

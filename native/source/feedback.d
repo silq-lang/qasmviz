@@ -85,10 +85,11 @@ struct ReadoutTrace {
     private bool[Readout] observed;
     private size_t lastBasisQuery;
     private bool supported = true;
+    private bool unknownParityCopies;
     private ArmTraces[ScheduleNode] branches;
     size_t activeLower, activeUpper;
 
-    bool activeReadoutsKnown() const { return supported || !branches.length; }
+    bool activeReadoutsKnown() const { return !unknownParityCopies && (supported || !branches.length); }
 }
 
 ReadoutTrace traceReadouts(ScheduleNode[] nodes, ProofBudget budget) {
@@ -99,6 +100,11 @@ ReadoutTrace traceReadouts(ScheduleNode[] nodes, ProofBudget budget) {
         if (node.kind == LayerKind.measure) {
             foreach (index, key; node.keys) values[key] = BitValue(Readout(node, index, i));
         } else if (node.kind == LayerKind.copy) {
+            if (node.xorCopy) {
+                trace.unknownParityCopies = true;
+                values.remove(node.keys[0]);
+                continue;
+            }
             BitValue[guardWidthLimit] captured;
             foreach (index, key; node.sources) captured[index] = values.get(key, BitValue.init);
             foreach (index, key; node.keys) {

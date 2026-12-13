@@ -6477,6 +6477,32 @@ private class Frontend {
         return node;
     }
 
+    ScheduleNode conditionalBitCopy(Statement stmt, Shot statics) {
+        if (stmt.body.length != 1 || stmt.alternative.length != 1) return null;
+        auto left = stmt.body[0], right = stmt.alternative[0];
+        foreach (assignment; [left, right]) {
+            auto binding = destinations.get(assignment, null);
+            if (assignment.op != Op.assign || assignment.name != "=" || binding is null ||
+                (binding.type != Type.bit && binding.type != Type.bool_)) return null;
+        }
+        try {
+            auto yes = classicalCopy(left, statics, false), no = classicalCopy(right, statics, false);
+            if (yes.keys != no.keys || yes.sources.length != 1 || yes.sources != no.sources) return null;
+            auto guard = scalarBit(stmt.value, statics);
+            if (!guard.valid) return null;
+            no.copyDependencies = guardBits(stmt.value, statics) ~ guardBits(left.value, statics) ~
+                                  guardBits(right.value, statics);
+            if (yes.invertedCopy != no.invertedCopy) {
+                no.xorCopy = true;
+                no.sources ~= guard.key;
+                no.invertedCopy ^= !guard.positive;
+            }
+            return no;
+        } catch (AnalysisUnavailable) {
+            return null;
+        }
+    }
+
     static bool exactControlledPhase(Statement stmt, Angle[] angles) {
         if (stmt.modifier.length || stmt.modifiers.length) return false;
         auto name = canonicalName(stmt.name);
@@ -6694,6 +6720,7 @@ private class Frontend {
                     if (guard !is null) {
                         output ~= schedule(guard.zero ? stmt.alternative : stmt.body, statics, arm, boxNops);
                     } else {
+                        if (!arm && (node = conditionalBitCopy(stmt, statics)) !is null) break;
                         node = new ScheduleNode(LayerKind.choice);
                         node.keys = guardBits(stmt.value, statics);
                         if (!node.keys.length) throw new AnalysisUnavailable();

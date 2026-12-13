@@ -31,9 +31,9 @@ final class ScheduleNode {
     bool[] guardOutcomes; // Truth table, indexed by the bits in keys.
     size_t[] wires; // Includes both fields for a measurement, or all possible wires of a branch.
     size_t[] keys;
-    size_t[] sources; // A copy snapshots one source per destination.
+    size_t[] sources; // A copy snapshots one source per destination, or two for XOR.
     size_t[] copyDependencies; // Other inputs needed before the copy is ready.
-    bool invertedCopy, constantKnown, constantBit;
+    bool xorCopy, invertedCopy, constantKnown, constantBit;
     bool[] activeReadouts;
     ScheduleNode[] yes, no;
     bool nestedFlow;

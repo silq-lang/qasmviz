@@ -3774,6 +3774,27 @@ if(b){t q[2];} if(c){t q[3];}"""
         refreshed = json.loads(cli(common % 'reset q[0]; h q[0];', '--json').stdout)
         self.assertEqual(refreshed['expected-depths']['t-depth'], {'numerator': 3, 'denominator': 4})
 
+    def test_depth_through_chained_conditional_bit_assignments(self):
+        source = HEADER + 'qubit[15] q;\n'
+        source += ''.join(f'bit m{i};\n' for i in range(7))
+        source += ''.join(f'bit v{i};\n' for i in range(6))
+        source += ''.join(f'h q[{i}];\n' for i in range(8))
+        for i in range(7):
+            source += f'cx q[{i}], q[{i+8}]; cx q[{i+1}], q[{i+8}];\n'
+        for i in range(7):
+            source += f'm{i} = measure q[{i+8}]; reset q[{i+8}];\n'
+        for i in range(7):
+            guard = 'm0' if i == 0 else f'v{i-1}'
+            source += f'if ({guard}) {{ x q[{i+1}]; }}\n'
+            if i < 6:
+                source += f'if ({guard}) {{ v{i} = m{i+1} ^ true; }} else {{ v{i} = m{i+1}; }}\n'
+
+        for flags in ((), ('--clifford-t-ext',)):
+            with self.subTest(flags=flags):
+                report = json.loads(cli(source, *flags, '--json').stdout)
+                self.assertEqual(report['depth'], 17)
+                self.assertEqual(report['t-depth'], 0)
+
     def test_competing_paths_can_share_a_single_measurement_version(self):
         source = HEADER + """qubit[31] q; bit b; bool opposite;
 h q[0]; b = measure q[0]; opposite = !bool(b);
