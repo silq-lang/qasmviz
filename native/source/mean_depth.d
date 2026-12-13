@@ -1,9 +1,10 @@
 module mean_depth;
 
 import exact : Rational;
-import basis_facts : BasisFacts, diagonal;
+import affine : BasisReadout, Match, ParitySystem, affineSupport;
+import basis_facts : diagonal;
 import conditional_depth : ConditionalPath, GuardedWork, conditionalMaximum;
-import feedback : BasisReadout, FeedbackResult, ReadoutAddress = Readout, affineSupport;
+import feedback : FeedbackResult, ReadoutAddress = Readout;
 import probability : ProofBudget;
 import schedule : Layer, LayerKind, ScheduleNode, guardWidthLimit;
 import std.algorithm : max, min, sort;
@@ -42,32 +43,6 @@ private struct Predicate {
 
 private enum incrementLookback = 8;
 
-// A consistent system of r independent parity constraints on fair bits
-// has probability 2^-r. New constraints can be added as the deadline falls.
-private struct ParitySystem {
-    BasisReadout[uint] pivots;
-    bool impossible;
-
-    bool constrain(BasisReadout row, bool value, ProofBudget budget) {
-        row.inverted ^= value;
-        while (row.parity.length) {
-            auto key = row.parity[$-1];
-            auto pivot = key in pivots;
-            if (pivot is null) {
-                pivots[key] = row;
-                return true;
-            }
-            auto work = row.parity.length + pivot.parity.length;
-            if (work > budget.remaining) return false;
-            budget.spend(work);
-            row.parity = BasisFacts.xorParity(row.parity, pivot.parity);
-            row.inverted ^= pivot.inverted;
-        }
-        impossible |= row.inverted;
-        return true;
-    }
-}
-
 /// A scheduling max is tractable when one input dominates, or their ordering
 /// depends on a small set of readouts with a proven joint distribution.
 /// A conditional adds a weighted bit to the mean only when its arms share
@@ -79,6 +54,7 @@ private final class DepthExpressions {
     private Rational*[size_t] probabilities;
     private bool[size_t] independent;
     private BasisReadout[size_t] fairParities;
+    private Match[size_t] matches;
     private Predicate[size_t] predicates;
     private size_t next = 1;
     private ProofBudget budget;
@@ -110,6 +86,46 @@ private final class DepthExpressions {
 
     void definePredicate(size_t sample, Predicate predicate) {
         predicates[sample] = predicate;
+    }
+
+    void defineMatch(size_t sample, Match pattern) {
+        matches[sample] = pattern;
+    }
+
+    // Find probabilities of intersections, then subtract supersets to
+    // recover each exact outcome of the few competing guards.
+    private bool matchMasses(scope const(size_t)[] samples, out Rational[1U << guardWidthLimit] masses) {
+        Match[guardWidthLimit] events;
+        size_t inverted;
+        foreach (i, sample; samples) {
+            if (auto pattern = sample in matches) events[i] = *pattern;
+            else if (auto form = sample in fairParities) events[i] = Match([*form], true);
+            else return false;
+            if (events[i].inverted) inverted |= 1U << i;
+        }
+        auto count = 1U << samples.length;
+        foreach (subset; 0 .. count) {
+            ParitySystem system;
+            foreach (i, event; events[0 .. samples.length]) {
+                if (!(subset & (1U << i))) continue;
+                if (event.constraints.length > budget.remaining) return false;
+                budget.spend(event.constraints.length);
+                foreach (row; event.constraints)
+                    if (!system.constrain(row, false, budget)) return false;
+            }
+            auto p = system.probability();
+            if (p is null) return false;
+            masses[subset ^ inverted] = *p;
+        }
+        foreach (i; 0 .. samples.length) {
+            auto bit = 1U << i;
+            foreach (subset; 0 .. count) {
+                if (subset & bit) continue;
+                auto index = subset ^ inverted;
+                masses[index] = masses[index] - masses[index ^ bit];
+            }
+        }
+        return true;
     }
 
     private bool independentSamples(scope const(size_t)[] samples) {
@@ -158,6 +174,7 @@ private final class DepthExpressions {
     }
 
     private bool joint(scope const(size_t)[] samples, out Rational[1U << guardWidthLimit] masses) {
+        foreach (sample; samples) if (sample in matches) return matchMasses(samples, masses);
         if (sampleMasses(samples, masses)) return true;
         auto assignments = 1U << samples.length;
         Predicate[guardWidthLimit] events;
@@ -421,6 +438,10 @@ private final class DepthExpressions {
     }
 
     private Rational* conditionalPathMean(Path[] paths) {
+        if (matches.length) {
+            foreach (path; paths) foreach (sample; path.weights.byKey)
+                if (sample in matches) return matchedPathMean(paths);
+        }
         auto lanes = new ConditionalPath[paths.length];
         foreach (i, path; paths) {
             lanes[i].offset = path.offset;
@@ -444,6 +465,32 @@ private final class DepthExpressions {
             }
         }
         return conditionalMaximum(lanes, budget);
+    }
+
+    private Rational* matchedPathMean(Path[] paths) {
+        size_t[] samples;
+        size_t[size_t] masks;
+        foreach (path; paths) foreach (sample, weight; path.weights) {
+            if (!weight || sample in masks) continue;
+            if (samples.length == guardWidthLimit) return null;
+            masks[sample] = 1U << samples.length;
+            samples ~= sample;
+        }
+        Rational[1U << guardWidthLimit] masses;
+        if (!matchMasses(samples, masses)) return null;
+        auto mean = Rational(0);
+        foreach (assignment, mass; masses[0 .. 1U << samples.length]) {
+            if (mass.isZero()) continue;
+            auto peak = long.min;
+            foreach (path; paths) {
+                auto finish = path.offset;
+                foreach (sample, weight; path.weights)
+                    if (weight && (assignment & masks[sample])) finish += weight;
+                peak = max(peak, finish);
+            }
+            mean = mean + mass * Rational(peak);
+        }
+        return mean.boxed();
     }
 
     private Rational* independentPathMean(Path[] paths) {
@@ -511,13 +558,19 @@ private final class DepthExpressions {
 
     Depth latest(Depth[] candidates) {
         if (!candidates.length) return zero;
-        auto highest = candidates[0];
-        foreach (other; candidates[1 .. $])
-            if (other.high > highest.high || other.high == highest.high && other.low > highest.low) highest = other;
+        size_t first;
+        foreach (i, other; candidates) {
+            auto best = candidates[first];
+            if (other.high > best.high || other.high == best.high && other.low > best.low) first = i;
+        }
 
+        auto highest = candidates[first];
         auto lower = highest.low, upper = highest.high;
         bool proof = true;
-        foreach (other; candidates) {
+        foreach (i, other; candidates) {
+            // After a merge only the mean may survive. Reintroducing the
+            // initial path would then require its lost joint distribution.
+            if (i == first) continue;
             lower = max(lower, other.low);
             if (proof) {
                 Depth merged;
@@ -691,7 +744,18 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
             auto measurement = bits.get(node.keys[0], Readout.init);
             if (!measurement.valid) return null;
             auto positive = node.positiveGuard != measurement.inverted;
-            if (node.guardOutcomes.length) {
+            if (node.guardPattern.length) {
+                Depth[] incoming;
+                foreach (key; node.keys) {
+                    auto value = bits.get(key, Readout.init);
+                    if (!value.valid) return null;
+                    incoming ~= value.ready;
+                }
+                auto probability = feedback.branchProbabilities.get(node, null);
+                measurement = Readout(++sequence, expressions.latest(incoming), probability, true);
+                if (auto pattern = node in feedback.matches) expressions.defineMatch(measurement.ordinal, *pattern);
+                positive = true;
+            } else if (node.guardOutcomes.length) {
                 auto probability = feedback.branchProbabilities.get(node, null);
                 Readout[guardWidthLimit] inputs;
                 Depth[guardWidthLimit] ready;

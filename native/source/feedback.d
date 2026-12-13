@@ -1,5 +1,6 @@
 module feedback;
 
+import affine : BasisReadout, Match, ParitySystem, affineSupport;
 import basis_facts : BasisFacts, diagonal;
 import exact : Rational;
 import gates : Primitive, Wire;
@@ -16,6 +17,7 @@ struct FeedbackResult {
     ReadoutAlias[Readout] aliases;
     BasisReadout[Readout] fairParities;
     BasisReadout[ScheduleNode] fairGuards;
+    Match[ScheduleNode] matches;
     bool partial;
 }
 
@@ -45,36 +47,6 @@ private struct Arm {
     bool[size_t] flips;
     bool basisEffectsKnown = true;
     bool unknownT;
-}
-
-struct BasisReadout {
-    const(uint)[] parity;
-    bool inverted;
-}
-
-// Each independent seed toggles a column of the readout map. Its image is
-// uniform, even when some combinations of readout values are impossible.
-size_t[] affineSupport(scope const(BasisReadout)[] inputs, ProofBudget budget) {
-    assert(inputs.length <= guardWidthLimit);
-    size_t origin;
-    size_t[uint] columns;
-    foreach (i, input; inputs) {
-        if (input.parity.length > budget.remaining) return null;
-        budget.spend(input.parity.length);
-        if (input.inverted) origin |= 1U << i;
-        foreach (variable; input.parity) columns[variable] |= 1U << i;
-    }
-    bool[1U << guardWidthLimit] span;
-    span[0] = true;
-    size_t[] support = [origin];
-    foreach (column; columns) {
-        if (span[column]) continue;
-        foreach (value; support) {
-            span[value ^ origin ^ column] = true;
-            support ~= value ^ column;
-        }
-    }
-    return support;
 }
 
 private Arm summarize(ScheduleNode[] nodes, ProofBudget budget) {
@@ -110,7 +82,7 @@ private struct ArmTraces {
 }
 
 struct ReadoutTrace {
-    private BitValue[guardWidthLimit][ScheduleNode] guards;
+    private BitValue[][ScheduleNode] guards;
     private bool[Readout] observed; // Whether the readout also controls a quantum operation.
     private BitValue[][Readout] xorInputs;
     private size_t lastBasisQuery;
@@ -172,13 +144,14 @@ ReadoutTrace traceReadouts(ScheduleNode[] nodes, ProofBudget budget) {
                 values[key] = value;
             }
         } else if (node.kind == LayerKind.choice) {
-            trace.supported &= (node.keys.length == 1 || node.guardOutcomes.length != 0) && !node.complexGuard;
-            BitValue[guardWidthLimit] operands;
+            trace.supported &= !node.complexGuard &&
+                (node.keys.length == 1 || node.guardOutcomes.length != 0 || node.guardPattern.length != 0);
+            auto operands = new BitValue[node.keys.length];
             foreach (index, key; node.keys) {
                 auto value = values.get(key, BitValue.init);
                 trace.supported &= value.valid;
                 observe(value.source, node.wires.length != 0);
-                if (index < operands.length) operands[index] = value;
+                operands[index] = value;
             }
             trace.guards[node] = operands;
             if (node.nestedFlow) {
@@ -206,9 +179,9 @@ private Rational* testProbability(bool absent, bool present, Rational* p) {
     return present ? p : (Rational(1) - *p).boxed();
 }
 
-private Rational* branchProbability(ScheduleNode node, BitValue[guardWidthLimit] values,
+private Rational* branchProbability(ScheduleNode node, BitValue[] values,
                                     ref FeedbackResult feedback, ProofBudget budget) {
-    auto inputs = values[0 .. node.keys.length];
+    auto inputs = values.dup;
     foreach (ref value; inputs) if (auto link = value.source in feedback.aliases) {
         value.source = link.source;
         value.inverted ^= link.inverted;
@@ -218,8 +191,8 @@ private Rational* branchProbability(ScheduleNode node, BitValue[guardWidthLimit]
         return feedback.marginals[value.source.node][value.source.index];
     }
     if (!node.guardOutcomes.length) {
-        auto positive = node.positiveGuard != values[0].inverted;
-        return testProbability(!positive, positive, marginal(values[0]));
+        auto positive = node.positiveGuard != inputs[0].inverted;
+        return testProbability(!positive, positive, marginal(inputs[0]));
     }
 
     // Fold known bits and repeated or inverted readouts before testing
@@ -339,6 +312,21 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
         return true;
     }
 
+    Rational* matchProbability(ScheduleNode node) {
+        ParitySystem system;
+        Match pattern;
+        pattern.inverted = !node.positiveGuard;
+        foreach (i, input; trace.guards[node]) {
+            BasisReadout form;
+            if (!readoutForm(input, form) || !facts.hasFairVariables(form.parity)) return null;
+            form.inverted ^= node.guardPattern[i];
+            pattern.constraints ~= form;
+            if (!system.constrain(form, false, budget)) return null;
+        }
+        result.matches[node] = pattern;
+        return testProbability(pattern.inverted, !pattern.inverted, system.probability());
+    }
+
     bool guardForm(ScheduleNode node, out BasisReadout form) {
         auto inputs = trace.guards[node];
         if (!node.guardOutcomes.length) {
@@ -422,13 +410,14 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
             if (known) recordReadout(readout, form, null);
         } else if (node.kind == LayerKind.choice) {
             BasisReadout guard;
-            bool affine = guardForm(node, guard);
-            auto p = branchProbability(node, trace.guards[node], result, budget);
+            bool affine = !node.guardPattern.length && guardForm(node, guard);
+            auto p = node.guardPattern.length ? matchProbability(node) :
+                     branchProbability(node, trace.guards[node], result, budget);
             if (node.guardOutcomes.length && affine && facts.hasFairVariables(guard.parity)) {
                 result.fairGuards[node] = guard;
                 p = guard.parity.length ? half : new Rational(guard.inverted ? 1 : 0);
             }
-            if (node.guardOutcomes.length) result.branchProbabilities[node] = p;
+            if (node.guardOutcomes.length || node.guardPattern.length) result.branchProbabilities[node] = p;
             auto yes = node.yes, no = node.no;
             if (auto arms = node in trace.branches) {
                 FeedbackResult local(ScheduleNode[] block, ReadoutTrace* readouts) {

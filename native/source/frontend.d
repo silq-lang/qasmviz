@@ -6399,6 +6399,29 @@ private class Frontend {
         node.complexGuard = false;
     }
 
+    void matchGuard(Expr expression, Shot statics, ScheduleNode node) {
+        auto operation = expression.text;
+        if (expression.kind != ExprKind.binary || (operation != "&&" && operation != "||")) return;
+        const conjunction = operation == "&&";
+        size_t[] keys;
+        bool[] pattern;
+        bool collect(Expr term) {
+            spendSchedule();
+            if (term.kind == ExprKind.binary && term.text == operation)
+                return collect(term.left) && collect(term.right);
+            auto bit = scalarBit(term, statics);
+            if (!bit.valid || guardBits(term, statics).canFind!(key => key != bit.key)) return false;
+            keys ~= bit.key;
+            pattern ~= bit.positive == conjunction;
+            return true;
+        }
+        if (!collect(expression)) return;
+        node.keys = keys;
+        node.guardPattern = pattern;
+        node.positiveGuard = conjunction;
+        node.complexGuard = false;
+    }
+
     ScheduleNode integerCopy(Statement stmt, Binding binding, Shot statics, bool arm) {
         if (stmt.op == Op.declare && (arm || binding.dimensions.length)) return null;
         if (arm || binding.dimensions.length || stmt.target.index !is null) throw new AnalysisUnavailable();
@@ -6770,6 +6793,7 @@ private class Frontend {
                             node.keys = [bit.key];
                             node.positiveGuard = bit.positive;
                         } else guardTable(stmt.value, statics, node);
+                        if (node.complexGuard) matchGuard(stmt.value, statics, node);
                         if (!arm && node.complexGuard && stmt.value.kind == ExprKind.binary && stmt.value.text == "^") {
                             auto parity = new ScheduleNode(LayerKind.copy);
                             if (parityInputs(stmt.value, statics, parity) && parity.sources.length) {

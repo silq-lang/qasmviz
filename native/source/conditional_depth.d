@@ -2,7 +2,7 @@ module conditional_depth;
 
 import core.bitop : bsf, popcnt;
 import exact : Rational;
-import feedback : BasisReadout;
+import affine : BasisReadout;
 import probability : ProofBudget;
 import schedule : guardWidthLimit;
 import std.algorithm : max;

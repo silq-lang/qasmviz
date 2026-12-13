@@ -2383,7 +2383,33 @@ if (m[0]) { t q[41]; }
         self.assertEqual(result['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 2})
         wider = source.replace('&& !m[3]', '&& !m[3] && m[4]')
         result = json.loads(cli(wider, '--clifford-t', '--cost', '--json').stdout)
-        self.assertIsNone(result.get('expected-counts', {}).get('t-count'))
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 17, 'denominator': 32})
+        self.assertEqual(result['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 2})
+
+    def test_wide_feedback_matches_include_complements_and_shared_inputs(self):
+        source = HEADER + 'qubit[82] q; h q[0:79]; bit[80] m = measure q[0:79];\n'
+        any_set = ' || '.join(f'm[{i}]' for i in range(80))
+        all_clear = ' && '.join(f'!m[{i}]' for i in range(80))
+        source += f'if ({any_set}) {{ t q[80]; }} if ({all_clear}) {{ t q[81]; t q[81]; }}'
+        report = json.loads(cli(source, '--json').stdout)
+        expected = 1 + Fraction(1, 2**80)
+        for value in (report['expected-counts']['t-count'], report['expected-depths']['t-depth']):
+            self.assertEqual(Fraction(int(value['numerator']), int(value['denominator'])), expected)
+        # A third lane can only win when the first bit is set.
+        third = source.replace('qubit[82]', 'qubit[83]') + ' if (m[0]) { t q[82]; t q[82]; t q[82]; }'
+        report = json.loads(cli(third, '--json').stdout)
+        value = report['expected-depths']['t-depth']
+        self.assertEqual(Fraction(int(value['numerator']), int(value['denominator'])), expected + 1)
+
+    def test_wide_feedback_matches_respect_redundant_parity_checks(self):
+        source = HEADER + """qubit[12] q; h q[0:9]; bit[10] m = measure q[0:9];
+bit check = m[0] ^ m[1];
+if (m[0] && m[1] && m[2] && m[3] && check) { t q[10]; }
+if (m[0] && m[1] && m[2] && m[3] && !check) { t q[11]; }
+"""
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 16})
+        self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 16})
 
     def test_equal_and_inverted_basis_readouts_share_one_sample_in_the_stream(self):
         for flip, equality_count in (('', 1), ('x q[1];', 0)):
