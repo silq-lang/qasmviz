@@ -367,6 +367,7 @@ private class Shot {
     BigInt[Binding] knownBits;
     ulong[string] counts;
     ScalarOutcomes[Binding] integerOutcomes;
+    ScalarOutcomes[size_t] bitOutcomes;
 
     this() { weight = Quadratic(1); }
 
@@ -6328,7 +6329,8 @@ private class Frontend {
             if (binding.type != Type.bit || binding.valueWidth || position.length != binding.dimensions.length ||
                 arraySlice(position, binding.dimensions.length)) return ScalarOutcomes.init;
             auto offset = elementAddress(position, binding, statics);
-            return ScalarOutcomes([binding.readySlot + offset], [zero, one]);
+            auto key = binding.readySlot + offset;
+            return statics.bitOutcomes.get(key, ScalarOutcomes([key], [zero, one]));
         }
         size_t index;
         if (expression.kind == ExprKind.index) {
@@ -6339,7 +6341,8 @@ private class Frontend {
             zero = stored(binding, zero);
             one = stored(binding, one);
         }
-        return ScalarOutcomes([bitAddress(binding, index).key], [zero, one]);
+        auto key = bitAddress(binding, index).key;
+        return statics.bitOutcomes.get(key, ScalarOutcomes([key], [zero, one]));
     }
 
     static ScalarOutcomes combineOutcomes(Span span, string operation, ScalarOutcomes lhs, ScalarOutcomes rhs) {
@@ -6377,17 +6380,18 @@ private class Frontend {
     }
 
     void guardTable(Expr expression, Shot statics, ScheduleNode node) {
+        size_t remaining = 64;
+        auto values = scalarOutcomes(expression, statics, remaining);
+        if (!values.valid()) return;
         size_t[guardWidthLimit] keys;
         size_t count;
-        foreach (key; node.keys) {
+        // The expression may refer to additional slots captured by an earlier assignment.
+        foreach (key; node.keys ~ values.keys) {
             if (keys[0 .. count].canFind(key)) continue;
             if (count == keys.length) return;
             keys[count++] = key;
         }
         if (!count) return;
-        size_t remaining = 64;
-        auto values = scalarOutcomes(expression, statics, remaining);
-        if (!values.valid()) return;
         auto table = new bool[1U << count];
         foreach (sample; 0 .. table.length) {
             auto value = values.at(keys[0 .. count], sample);
@@ -6442,20 +6446,26 @@ private class Frontend {
         next.values = next.values.dup;
         foreach (ref value; next.values) value = stored(binding, value);
 
+        auto node = captureOutcomes(binding.readySlot, next, dependencies);
+        if (!next.keys.length) statics.values[binding] = next.values[0];
+        else statics.integerOutcomes[binding] = next;
+        return node;
+    }
+
+    ScheduleNode captureOutcomes(size_t slot, ref ScalarOutcomes next, size_t[] dependencies) {
         auto node = new ScheduleNode(LayerKind.copy);
-        node.keys = [binding.readySlot];
+        node.keys = [slot];
         node.copyDependencies = dependencies;
         if (!next.keys.length) {
-            statics.values[binding] = next.values[0];
             node.constantKnown = true;
-        } else {
-            node.sources = next.keys;
-            // Each assignment captures its inputs before any source is
-            // overwritten. The storage slot still orders successive writes.
-            foreach (_; 1 .. next.keys.length) node.keys ~= projectionSlots++;
-            next.keys = node.keys;
-            statics.integerOutcomes[binding] = next;
+            node.constantBit = !next.values[0].zero;
+            return node;
         }
+        // Snapshot input versions before a write, including an in-place update.
+        // The first slot also orders subsequent writes to the same destination.
+        node.sources = next.keys;
+        foreach (_; 1 .. next.keys.length) node.keys ~= projectionSlots++;
+        next.keys = node.keys;
         return node;
     }
 
@@ -6489,7 +6499,7 @@ private class Frontend {
         return true;
     }
 
-    ScheduleNode classicalCopy(Statement stmt, Shot statics, bool arm) {
+    ScheduleNode classicalCopy(Statement stmt, Shot statics, bool arm, bool allowProjection = false) {
         auto binding = destinations.get(stmt, null);
         if (binding !is null && integerType(binding.type)) return integerCopy(stmt, binding, statics, arm);
         if (binding !is null && !binding.dimensions.length &&
@@ -6526,10 +6536,29 @@ private class Frontend {
             node.constantBit = !literal.value.isZero();
         } else {
             auto source = scalarBit(stmt.value, statics);
-            if (!source.valid) throw new AnalysisUnavailable();
+            if (!source.valid) {
+                if (!allowProjection) throw new AnalysisUnavailable();
+                size_t remaining = 64;
+                auto next = scalarOutcomes(stmt.value, statics, remaining);
+                if (!next.valid() || next.keys.length < 2) throw new AnalysisUnavailable();
+                return projectBit(node.keys[0], binding, next, guardBits(stmt.value, statics), statics);
+            }
             node.sources = [source.key];
             node.invertedCopy = !source.positive;
         }
+        return node;
+    }
+
+    ScheduleNode projectBit(size_t slot, Binding binding, ScalarOutcomes next, size_t[] dependencies, Shot statics) {
+        spendSchedule(next.values.length);
+        next.values = next.values.dup;
+        foreach (ref value; next.values) {
+            if (binding.type == Type.bit && (value.inPi || !value.value.isInteger() ||
+                (value.value.numerator != 0 && value.value.numerator != 1))) throw new AnalysisUnavailable();
+            value = stored(binding, value);
+        }
+        auto node = captureOutcomes(slot, next, dependencies);
+        statics.bitOutcomes[slot] = next;
         return node;
     }
 
@@ -6622,14 +6651,16 @@ private class Frontend {
                         if (stmt.value is null && (arm || binding !is null && binding.dimensions.length)) break;
                         if (!stmt.constant && (stmt.type == Type.bit || stmt.type == Type.bool_ ||
                             stmt.type == Type.duration || stmt.type == Type.stretch || integerType(stmt.type))) {
-                            try { node = classicalCopy(stmt, statics, arm); }
+                            try { node = classicalCopy(stmt, statics, arm, true); }
                             catch (AnalysisUnavailable exc) { if (!integerType(stmt.type)) throw exc; }
                         }
                         break;
                     }
                     goto case Op.measure;
                 case Op.assign:
-                    node = classicalCopy(stmt, statics, arm);
+                    node = classicalCopy(stmt, statics, arm, true);
+                    if (stmt.name == "^=" && node !is null && node.keys[0] in statics.bitOutcomes)
+                        throw new AnalysisUnavailable();
                     break;
                 case Op.measure:
                     node = new ScheduleNode(LayerKind.measure);
@@ -6659,6 +6690,10 @@ private class Frontend {
                         node = new ScheduleNode(LayerKind.choice);
                         node.keys = keys;
                         node.positiveGuard = true;
+                        if (keys[0] in statics.bitOutcomes) {
+                            guardTable(stmt.value, statics, node);
+                            if (!node.guardOutcomes.length) throw new AnalysisUnavailable();
+                        }
                         node.yes = schedule(selectArm(stmt, BigInt(1)), statics, true, boxNops);
                         node.no = schedule(selectArm(stmt, BigInt(0)), statics, true, boxNops);
                         completeChoice(node);
@@ -6840,7 +6875,15 @@ private class Frontend {
                     break;
                 default: throw new AnalysisUnavailable();
             }
-            if (node !is null) output ~= node;
+            if (node !is null) {
+                if (node.kind == LayerKind.measure || node.kind == LayerKind.copy && node.keys.length == 1) {
+                    foreach (key; node.keys) {
+                        if (arm && key in statics.bitOutcomes) throw new AnalysisUnavailable();
+                        statics.bitOutcomes.remove(key);
+                    }
+                }
+                output ~= node;
+            }
         }
         return output;
     }

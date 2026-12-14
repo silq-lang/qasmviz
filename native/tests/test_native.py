@@ -2320,6 +2320,32 @@ qubit[4] q; x q[0]; pow(0.5) @ pow(2.0) @ own q[0],q[1],q[2],q[3];"""
         self.assertEqual(state['basis'], '1000')
         self.assertAlmostEqual(state['re'], 1)
 
+    def test_saved_boolean_guards_match_inline_conditions(self):
+        source = HEADER + """qubit[14] q; h q[0:9]; bit[10] m = measure q[0:9];
+%s
+if (%s) { t q[10]; }
+if (m[0]) { t q[11]; }
+"""
+        expression = 'm[0] && !m[1]'
+        inline = json.loads(cli(source % ('', expression), '--json').stdout)
+        for declaration, name in (('bool ready', 'ready'), ('bit ready', 'ready'),
+                                  ('bit[3] flags; flags[2]', 'flags[2]')):
+            with self.subTest(declaration=declaration):
+                saved = source % (f'{declaration} = {expression};', name)
+                report = json.loads(cli(saved, '--json').stdout)
+                for key in ('expected-counts', 'expected-depths', 'depth-bounds', 'mcm-count'):
+                    self.assertEqual(report[key], inline[key])
+
+    def test_saved_boolean_guard_captures_inputs_and_expires_on_measurement(self):
+        source = HEADER + """qubit[14] q; h q[0:9]; bit[10] m = measure q[0:9];
+bit ready = m[0] && m[1]; m[0] = measure q[10];
+bool saved = !ready || m[2]; ready = measure q[11];
+if (saved) { t q[12]; } if (ready) { t q[13]; }
+"""
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 7, 'denominator': 8})
+        self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 7, 'denominator': 8})
+
     def test_expected_count_streams_two_readouts_through_integer_guard_arithmetic(self):
         source = HEADER + """qubit[41] q;
 for int i in [0:39] { h q[i]; }
