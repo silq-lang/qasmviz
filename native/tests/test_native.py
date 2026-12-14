@@ -2335,6 +2335,26 @@ qubit[4] q; x q[0]; pow(0.5) @ pow(2.0) @ own q[0],q[1],q[2],q[3];"""
         self.assertEqual(state['basis'], '1000')
         self.assertAlmostEqual(state['re'], 1)
 
+    def test_wide_popcount_parity_shares_a_single_guard(self):
+        source = HEADER + """qubit[258] q; h q[0:255]; bit[256] m = measure q[0:255];
+bit odd = popcount(m) % 2;
+if (odd) { t q[256]; }
+if (popcount(m) & 1) { t q[257]; }
+"""
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
+        self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 2})
+        self.assertEqual(report['expected-depths']['depth'], {'numerator': 5, 'denominator': 2})
+        self.assertEqual(report['mcm-count'], {'lower': 256, 'upper': 256})
+
+    def test_popcount_parity_cancels_correlated_readouts(self):
+        source = HEADER + """qubit[21] q; h q[0:9]; cx q[0:9], q[10:19];
+bit[20] m = measure q[0:19];
+if (mod(popcount(m[0:19]), 2)) { t q[20]; }
+"""
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 0, 'denominator': 1})
+
     def test_saved_predicate_element_arithmetic_matches_execution(self):
         body = """bit[2] m = measure q[0:1]; bit[2] flags;
 flags[1] = m[0] && m[1];

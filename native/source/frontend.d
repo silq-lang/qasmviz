@@ -6600,11 +6600,50 @@ private class Frontend {
         throw new AnalysisUnavailable();
     }
 
+    Expr parityRegister(Expr expression, Shot statics) {
+        Expr count, modulus;
+        if (expression.kind == ExprKind.binary && (expression.text == "%" || expression.text == "&")) {
+            count = expression.left;
+            modulus = expression.right;
+        } else if (expression.kind == ExprKind.call && expression.text == "mod" &&
+                   expression.text !in externs && expression.arguments.length == 2) {
+            count = expression.arguments[0];
+            modulus = expression.arguments[1];
+        } else return null;
+        if (count.kind != ExprKind.call || count.text != "popcount" || count.text in externs ||
+            count.arguments.length != 1) return null;
+        auto value = known(modulus, statics);
+        if (value is null || value.inPi || value.timing || value.fractional || value.complexValue ||
+            value.floatWidth || value.angleWidth || value.value != Rational(expression.text == "&" ? 1 : 2))
+            return null;
+        return count.arguments[0];
+    }
+
+    bool parityExpression(Expr expression, Shot statics) {
+        return expression.kind == ExprKind.binary && expression.text == "^" ||
+               parityRegister(expression, statics) !is null;
+    }
+
     // Flatten bitwise parity without building a truth table for the entire sum.
     bool parityInputs(Expr expression, Shot statics, ScheduleNode node) {
         spendSchedule();
         if (expression.kind == ExprKind.binary && expression.text == "^")
             return parityInputs(expression.left, statics, node) && parityInputs(expression.right, statics, node);
+        if (auto operand = parityRegister(expression, statics)) {
+            if (operand.kind != ExprKind.name && (operand.kind != ExprKind.index ||
+                operand.left.kind != ExprKind.name)) return false;
+            auto binding = reads.get(operand.kind == ExprKind.name ? operand : operand.left, null);
+            if (binding is null || binding.type != Type.bit || binding.dimensions.length || binding.size > 4096)
+                return false;
+            auto offsets = readoutOffsets(Reference(operand.span, operand.text, operand.right), binding, statics);
+            spendSchedule(offsets.length);
+            foreach (offset; offsets) {
+                auto address = bitAddress(binding, offset, statics);
+                if (address.register_.immutableValue || address.key in statics.bitOutcomes) return false;
+                node.sources ~= address.key;
+            }
+            return true;
+        }
         size_t remaining = 64;
         auto input = scalarOutcomes(expression, statics, remaining);
         if (!input.valid() || input.keys.length > 1) return false;
@@ -6696,7 +6735,7 @@ private class Frontend {
         auto slot = node.keys[0];
         bool compound = stmt.op == Op.assign && stmt.name != "=";
         if (compound ? stmt.name == "^=" && slot !in statics.bitOutcomes
-                     : stmt.value.kind == ExprKind.binary && stmt.value.text == "^") {
+                     : parityExpression(stmt.value, statics)) {
             if (stmt.name == "^=") node.sources = node.keys.dup;
             if (parityInputs(stmt.value, statics, node) && node.sources.length) {
                 node.xorCopy = node.sources.length > 1;
@@ -7103,7 +7142,7 @@ private class Frontend {
                         } else guardTable(stmt.value, statics, node);
                         if (node.complexGuard) matchGuard(stmt.value, statics, node);
                         if (node.complexGuard) registerMatch(stmt.value, statics, node);
-                        if (!arm && node.complexGuard && stmt.value.kind == ExprKind.binary && stmt.value.text == "^") {
+                        if (!arm && node.complexGuard && parityExpression(stmt.value, statics)) {
                             auto parity = new ScheduleNode(LayerKind.copy);
                             if (parityInputs(stmt.value, statics, parity) && parity.sources.length) {
                                 parity.keys = [projectionSlots++];

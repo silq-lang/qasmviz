@@ -6,7 +6,7 @@ import exact : Rational;
 import gates : Primitive, Wire;
 import probability : AnalysisUnavailable, ProofBudget;
 import schedule : LayerKind, ScheduleNode, guardWidthLimit;
-import std.algorithm : max, min;
+import std.algorithm : max, min, sort;
 
 /// An additive cost may be unknown while independent metrics are exact.
 struct FeedbackResult {
@@ -401,15 +401,27 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
             BasisReadout form;
             form.inverted = node.invertedCopy;
             bool known = true;
-            foreach (input; trace.xorInputs[readout]) {
+            auto inputs = trace.xorInputs[readout];
+            bool[uint] odd;
+            foreach (input; inputs) {
                 BasisReadout term;
                 if (!readoutForm(input, term)) {
                     known = false;
                     break;
                 }
-                budget.spend(1 + form.parity.length + term.parity.length);
-                form.parity = BasisFacts.xorParity(form.parity, term.parity);
+                budget.spend(1 + term.parity.length);
+                if (inputs.length <= 2) form.parity = BasisFacts.xorParity(form.parity, term.parity);
+                else {
+                    // Avoid repeatedly copying the growing prefix of a wide XOR.
+                    foreach (id; term.parity)
+                        if (!odd.remove(id)) odd[id] = true;
+                }
                 form.inverted ^= term.inverted;
+            }
+            if (known && odd.length) {
+                auto ids = odd.keys;
+                ids.sort();
+                form.parity = ids;
             }
             if (known) recordReadout(readout, form, null);
         } else if (node.kind == LayerKind.choice) {
