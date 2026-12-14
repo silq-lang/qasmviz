@@ -1152,6 +1152,14 @@ private class Frontend {
         case "**":
             if (pi || fractional || b.value.numerator < 0) return floatingBinary(operation, a, b);
             return new Number(Rational(integerPower(a.value.numerator, b.value.numerator), BigInt(1)));
+        case "&", "|", "^":
+            // Individual register elements can enter the expression without a width.
+            if (pi || fractional || (a.value != Rational(0) && a.value != Rational(1)) ||
+                (b.value != Rational(0) && b.value != Rational(1))) return null;
+            if (operation == "&") test = !a.zero && !b.zero;
+            else if (operation == "|") test = !a.zero || !b.zero;
+            else test = a.zero != b.zero;
+            break;
         case "==": if (!sameUnit) return null; test = a.value == b.value; break;
         case "!=": if (!sameUnit) return null; test = a.value != b.value; break;
         case "<": if (!sameUnit) return null; test = a.value < b.value; break;
@@ -6510,7 +6518,7 @@ private class Frontend {
         }
         if (binding is null || arm || binding.size > 4096 ||
             (binding.type != Type.bit && binding.type != Type.bool_) ||
-            (stmt.op == Op.assign && stmt.name != "=" && stmt.name != "^=")) throw new AnalysisUnavailable();
+            (stmt.op == Op.assign && !["=", "^=", "&=", "|="].canFind(stmt.name))) throw new AnalysisUnavailable();
         auto node = new ScheduleNode(LayerKind.copy);
         if (!binding.dimensions.length && stmt.value is null) {
             foreach (i; 0 .. binding.size) node.keys ~= binding.readySlot + i;
@@ -6518,16 +6526,24 @@ private class Frontend {
             return node;
         }
         node.keys = [bitCopyDestination(stmt, binding, statics)];
-        if (stmt.name == "^=" || stmt.value.kind == ExprKind.binary && stmt.value.text == "^") {
+        auto slot = node.keys[0];
+        bool compound = stmt.op == Op.assign && stmt.name != "=";
+        if (compound ? stmt.name == "^=" && slot !in statics.bitOutcomes
+                     : stmt.value.kind == ExprKind.binary && stmt.value.text == "^") {
             if (stmt.name == "^=") node.sources = node.keys.dup;
             if (parityInputs(stmt.value, statics, node) && node.sources.length) {
                 node.xorCopy = node.sources.length > 1;
                 node.copyDependencies = guardBits(stmt.value, statics);
                 return node;
             }
-            if (stmt.name == "^=") throw new AnalysisUnavailable();
             node.invertedCopy = false;
             node.sources = null;
+        }
+        if (compound) {
+            size_t remaining = 64;
+            auto right = scalarOutcomes(stmt.value, statics, remaining);
+            auto next = combineOutcomes(stmt.span, stmt.name[0 .. $-1], priorBit(slot, statics), right);
+            return projectBit(slot, binding, next, guardBits(stmt.value, statics), statics);
         }
         auto literal = known(stmt.value, statics);
         if (literal !is null && !literal.inPi && !literal.timing && literal.value.isInteger() &&
@@ -6540,8 +6556,7 @@ private class Frontend {
                 if (!allowProjection) throw new AnalysisUnavailable();
                 size_t remaining = 64;
                 auto next = scalarOutcomes(stmt.value, statics, remaining);
-                if (!next.valid() || next.keys.length < 2) throw new AnalysisUnavailable();
-                return projectBit(node.keys[0], binding, next, guardBits(stmt.value, statics), statics);
+                return projectBit(slot, binding, next, guardBits(stmt.value, statics), statics);
             }
             node.sources = [source.key];
             node.invertedCopy = !source.positive;
@@ -6549,7 +6564,13 @@ private class Frontend {
         return node;
     }
 
+    ScalarOutcomes priorBit(size_t slot, Shot statics) {
+        if (auto prior = slot in statics.bitOutcomes) return *prior;
+        return ScalarOutcomes([slot], [new Number(Rational(0)), new Number(Rational(1))]);
+    }
+
     ScheduleNode projectBit(size_t slot, Binding binding, ScalarOutcomes next, size_t[] dependencies, Shot statics) {
+        if (!next.valid()) throw new AnalysisUnavailable();
         spendSchedule(next.values.length);
         next.values = next.values.dup;
         foreach (ref value; next.values) {
@@ -6558,7 +6579,16 @@ private class Frontend {
             value = stored(binding, value);
         }
         auto node = captureOutcomes(slot, next, dependencies);
-        statics.bitOutcomes[slot] = next;
+        if (next.keys.length > 1) statics.bitOutcomes[slot] = next;
+        else if (next.keys.length == 1) {
+            if (next.values[0].zero != next.values[1].zero) node.invertedCopy = !next.values[0].zero;
+            else {
+                node.copyDependencies ~= node.sources;
+                node.sources = null;
+                node.constantKnown = true;
+                node.constantBit = !next.values[0].zero;
+            }
+        }
         return node;
     }
 
@@ -6659,8 +6689,6 @@ private class Frontend {
                     goto case Op.measure;
                 case Op.assign:
                     node = classicalCopy(stmt, statics, arm, true);
-                    if (stmt.name == "^=" && node !is null && node.keys[0] in statics.bitOutcomes)
-                        throw new AnalysisUnavailable();
                     break;
                 case Op.measure:
                     node = new ScheduleNode(LayerKind.measure);

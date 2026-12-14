@@ -2320,6 +2320,27 @@ qubit[4] q; x q[0]; pow(0.5) @ pow(2.0) @ own q[0],q[1],q[2],q[3];"""
         self.assertEqual(state['basis'], '1000')
         self.assertAlmostEqual(state['re'], 1)
 
+    def test_compound_feedback_updates_reuse_the_old_destination(self):
+        for operation, expected in (('&', 0), ('|', 1), ('^', 1)):
+            source = HEADER + f"""qubit[2] q; x q[1]; bit[2] m = measure q;
+output bit value; value = m[0] {operation} m[1];
+"""
+            run = json.loads(cli(source, '--run', '--json').stdout)
+            self.assertEqual(int(run['outputs']['value']), expected)
+
+        source = HEADER + """qubit[14] q; h q[0:9]; bit[10] m = measure q[0:9];
+bit ready = m[0];
+ready &= m[1]; ready |= m[2]; ready ^= m[0];
+if (ready) { t q[10]; }
+"""
+        result = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(result['expected-counts']['t-count'], {'numerator': 3, 'denominator': 8})
+        self.assertEqual(result['expected-depths']['t-depth'], {'numerator': 3, 'denominator': 8})
+        for update, value in (('ready &= false;', 0), ('ready |= true;', 1)):
+            constant = source.replace('ready &= m[1]; ready |= m[2]; ready ^= m[0];', update)
+            result = json.loads(cli(constant, '--json').stdout)
+            self.assertEqual(result['expected-counts']['t-count'], {'numerator': value, 'denominator': 1})
+
     def test_saved_boolean_guards_match_inline_conditions(self):
         source = HEADER + """qubit[14] q; h q[0:9]; bit[10] m = measure q[0:9];
 %s
