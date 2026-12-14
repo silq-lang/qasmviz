@@ -431,6 +431,7 @@ private class Frontend {
     size_t logicalWidth;
     size_t physicalWidth;
     size_t projectionSlots;
+    ScheduleNode[][ScheduleNode] switchFeedback;
     Binding[string] physicalBindings;
     size_t lastQubitDeclaration;
     string fezDeclarations;
@@ -6839,6 +6840,33 @@ private class Frontend {
         node.writtenKeys = written.keys;
     }
 
+    void projectSwitch(Statement stmt, Shot statics, ScheduleNode root, ScheduleNode[][] bodies) {
+        size_t remaining = 64;
+        auto selector = scalarOutcomes(stmt.value, statics, remaining);
+        if (!selector.valid() || !selector.keys.length) return;
+        foreach (key; root.keys) if (!selector.keys.canFind(key)) return;
+        auto selected = new size_t[selector.values.length];
+        foreach (i, value; selector.values) {
+            if (!value.value.isInteger() || value.inPi || value.timing) return;
+            selected[i] = switchLabels[stmt].get(value.value.numerator, stmt.cases.length);
+        }
+        // Each arm sees the same immutable selector snapshot. The mutually
+        // exclusive guards let the expectation pass reuse its joint distributions.
+        ScheduleNode[] choices;
+        foreach (i, body; bodies) {
+            if (!body.length) continue;
+            auto choice = new ScheduleNode(LayerKind.choice);
+            choice.keys = selector.keys;
+            choice.guardOutcomes = new bool[selected.length];
+            foreach (j, index; selected) choice.guardOutcomes[j] = index == i;
+            choice.yes = body;
+            completeChoice(choice);
+            if (choice.nestedFlow) return;
+            choices ~= choice;
+        }
+        switchFeedback[root] = choices;
+    }
+
     ScheduleNode[] schedule(Statement[] statements, Shot statics, bool arm = false, bool[size_t]* boxNops = null) {
         ScheduleNode[] output;
         foreach (stmt; statements) {
@@ -6910,14 +6938,25 @@ private class Frontend {
                     } else {
                         if (stmt.cases.length > 128) throw new AnalysisUnavailable();
                         auto fallback = schedule(stmt.alternative, statics, true, boxNops);
-                        foreach_reverse (candidate; stmt.cases) {
+                        auto bodies = new ScheduleNode[][](stmt.cases.length + 1);
+                        bodies[$-1] = fallback;
+                        foreach_reverse (i, candidate; stmt.cases) {
                             node = new ScheduleNode(LayerKind.choice);
                             node.keys = keys;
                             node.complexGuard = true;
                             node.yes = schedule(candidate.body, statics, true, boxNops);
+                            bodies[i] = node.yes;
                             node.no = fallback;
                             completeChoice(node);
                             fallback = [node];
+                        }
+                        if (node !is null) projectSwitch(stmt, statics, node, bodies);
+                        else if (fallback.length) {
+                            node = new ScheduleNode(LayerKind.choice);
+                            node.keys = keys;
+                            node.yes = node.no = fallback;
+                            completeChoice(node);
+                            projectSwitch(stmt, statics, node, bodies);
                         }
                     }
                     break;
@@ -7121,7 +7160,15 @@ private class Frontend {
             }
             if (result.dynamic && !opaquePulses && !mutableExternCalls) {
                 auto budget = new ProofBudget(sourceWork(2048, 24));
-                auto trace = traceReadouts(nodes, budget);
+                auto feedbackNodes = nodes;
+                if (switchFeedback.length) {
+                    feedbackNodes = null;
+                    foreach (node; nodes) {
+                        if (auto choices = node in switchFeedback) feedbackNodes ~= *choices;
+                        else feedbackNodes ~= node;
+                    }
+                }
+                auto trace = traceReadouts(feedbackNodes, budget);
                 if (trace.activeUpper && trace.activeReadoutsKnown) {
                     result.counts["mcm-count"] = Bound(trace.activeLower, trace.activeUpper);
                     Clock before, after;
@@ -7129,12 +7176,12 @@ private class Frontend {
                     after.visit(nodes, true, true);
                     result.depthBounds["mcm-depth"] = Bound(before.peak()[0], after.peak()[0]);
                 }
-                auto streamed = analyzeFeedback(nodes, trace, budget);
+                auto streamed = analyzeFeedback(feedbackNodes, trace, budget);
                 attachFeedbackCounts(streamed);
                 foreach (i, name; depthNames) {
                     auto bound = name in result.depthBounds;
                     if (bound is null || !bound.unknownUpper && bound.lower == bound.upper) continue;
-                    auto depth = expectedDepth(nodes, streamed, i, budget);
+                    auto depth = expectedDepth(feedbackNodes, streamed, i, budget);
                     if (depth !is null) {
                         auto mean = fraction(Quadratic(1) * *depth);
                         if (!mean.isNull) result.expectedDepths[name] = mean;

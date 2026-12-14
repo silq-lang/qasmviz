@@ -1625,6 +1625,21 @@ switch (int(b)) {
         self.assertIn('if (c == 0) h q[1];', result['qasm2'])
         self.assertEqual([entry['basis'] for entry in result['run']['statevector']], ['01'])
 
+    def test_switch_feedback_uses_exclusive_cases_and_default(self):
+        source = HEADER + """qubit[14] q; h q[0:9]; bit[3] m = measure q[0:2];
+switch (int(m)) {
+    case 0, 2, 4 { t q[10]; }
+    case 1 { t q[11]; t q[11]; }
+    case 7 { t q[10]; t q[11]; }
+    default { h q[11]; }
+}
+"""
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 7, 'denominator': 8})
+        self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 3, 'denominator': 4})
+        self.assertEqual(report['expected-depths']['depth'], {'numerator': 25, 'denominator': 8})
+        self.assertEqual(report['depth-bounds']['t-depth'], {'lower': 0, 'upper': 2})
+
     def test_switch_subroutine_returns_and_label_validation(self):
         source = HEADER + """def select(int i) -> int {
 switch(i) { case 1 { return 7; } default { return 0; } } }
