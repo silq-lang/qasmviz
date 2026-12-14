@@ -6468,6 +6468,18 @@ private class Frontend {
     // A comparison with a packed constant is one affine constraint per bit.
     // Preserve the register's selection order, including reversed slices.
     void registerMatch(Expr expression, Shot statics, ScheduleNode node) {
+        Number* takeConstant() {
+            auto constant = known(expression.right, statics);
+            if (constant !is null) expression = expression.left;
+            else {
+                constant = known(expression.left, statics);
+                expression = expression.right;
+            }
+            if (constant is null || constant.inPi || constant.timing || constant.complexValue ||
+                constant.floatWidth || constant.angleWidth || constant.fractional || !constant.value.isInteger())
+                return null;
+            return constant;
+        }
         bool positive;
         while (expression.kind == ExprKind.unary && expression.text == "!") {
             positive = !positive;
@@ -6476,18 +6488,17 @@ private class Frontend {
         BigInt pattern;
         if (expression.kind == ExprKind.binary && (expression.text == "==" || expression.text == "!=")) {
             positive ^= expression.text == "==";
-            auto constant = known(expression.right, statics);
-            if (constant !is null) expression = expression.left;
-            else {
-                constant = known(expression.left, statics);
-                expression = expression.right;
-            }
-            if (constant is null || constant.inPi || constant.timing || constant.complexValue ||
-                constant.floatWidth || constant.angleWidth || !constant.value.isInteger()) return;
+            auto constant = takeConstant();
+            if (constant is null) return;
             pattern = constant.value.numerator;
         }
         if (expression.kind == ExprKind.cast_ && expression.castWidth is null &&
             integerType(expression.castType)) expression = expression.left;
+        Number* mask;
+        if (expression.kind == ExprKind.binary && expression.text == "&") {
+            mask = takeConstant();
+            if (mask is null || mask.value.numerator < 0) return;
+        }
         if (expression.kind != ExprKind.name && (expression.kind != ExprKind.index ||
             expression.left.kind != ExprKind.name || !slice(expression.right))) return;
         auto binding = reads.get(expression.kind == ExprKind.name ? expression : expression.left, null);
@@ -6501,6 +6512,10 @@ private class Frontend {
             bits[i] = ((pattern >> i) & 1) != 0;
         }
         node.guardPattern = bits;
+        if (mask !is null) {
+            node.guardMask.length = bits.length;
+            foreach (i, ref used; node.guardMask) used = ((mask.value.numerator >> i) & 1) != 0;
+        }
         node.positiveGuard = positive;
         node.complexGuard = false;
     }

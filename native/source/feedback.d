@@ -317,6 +317,10 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
         Match pattern;
         pattern.inverted = !node.positiveGuard;
         foreach (i, input; trace.guards[node]) {
+            if (node.guardMask.length && !node.guardMask[i]) {
+                if (node.guardPattern[i]) return new Rational(pattern.inverted ? 1 : 0);
+                continue;
+            }
             BasisReadout form;
             if (!readoutForm(input, form) || !facts.hasFairVariables(form.parity)) return null;
             form.inverted ^= node.guardPattern[i];

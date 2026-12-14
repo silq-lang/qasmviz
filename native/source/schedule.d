@@ -30,6 +30,7 @@ final class ScheduleNode {
     bool diagonalEffect; // Exact diagonal operation whose basis decomposition may change intermediate bits.
     bool[] guardOutcomes; // Truth table, indexed by the bits in keys.
     bool[] guardPattern; // A single matching or excluded assignment for a wide guard.
+    bool[] guardMask; // Masked-out bits still determine when the register is ready.
     size_t[] wires; // Includes both fields for a measurement, or all possible wires of a branch.
     size_t[] keys;
     size_t[] sources; // Snapshot one source per destination, or all terms of an XOR.
