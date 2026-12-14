@@ -2320,6 +2320,25 @@ qubit[4] q; x q[0]; pow(0.5) @ pow(2.0) @ own q[0],q[1],q[2],q[3];"""
         self.assertEqual(state['basis'], '1000')
         self.assertAlmostEqual(state['re'], 1)
 
+    def test_feedback_selects_different_values_or_keeps_the_previous_bit(self):
+        source = HEADER + """qubit[14] q; h q[0:9]; bit[10] m = measure q[0:9];
+bit selected = m[2]; %s
+if (selected) { t q[10]; }
+if (m[1]) { t q[11]; }
+"""
+        for selection in ('if (m[0]) { selected = m[1]; } else { selected = m[2]; }',
+                          'if (m[0]) { selected = m[1]; }',
+                          'if (!m[0]) {} else { selected = m[1]; }'):
+            with self.subTest(selection=selection):
+                report = json.loads(cli(source % selection, '--json').stdout)
+                self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 1})
+                self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 5, 'denominator': 8})
+
+        update = 'if (m[0] && m[1]) { selected = true; }'
+        report = json.loads(cli(source % update, '--json').stdout)
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 9, 'denominator': 8})
+        self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 3, 'denominator': 4})
+
     def test_compound_feedback_updates_reuse_the_old_destination(self):
         for operation, expected in (('&', 0), ('|', 1), ('^', 1)):
             source = HEADER + f"""qubit[2] q; x q[1]; bit[2] m = measure q;

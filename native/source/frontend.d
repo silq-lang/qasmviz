@@ -6353,13 +6353,20 @@ private class Frontend {
         return statics.bitOutcomes.get(key, ScalarOutcomes([key], [zero, one]));
     }
 
-    static ScalarOutcomes combineOutcomes(Span span, string operation, ScalarOutcomes lhs, ScalarOutcomes rhs) {
-        if (!lhs.valid() || !rhs.valid()) return ScalarOutcomes.init;
-        auto keys = lhs.keys.dup;
-        foreach (key; rhs.keys) if (!keys.canFind(key)) {
-            if (keys.length == guardWidthLimit) return ScalarOutcomes.init;
-            keys ~= key;
+    static bool collectKeys(scope ScalarOutcomes[] inputs, out size_t[] keys) {
+        foreach (input; inputs) {
+            if (!input.valid()) return false;
+            foreach (key; input.keys) if (!keys.canFind(key)) {
+                if (keys.length == guardWidthLimit) return false;
+                keys ~= key;
+            }
         }
+        return true;
+    }
+
+    static ScalarOutcomes combineOutcomes(Span span, string operation, ScalarOutcomes lhs, ScalarOutcomes rhs) {
+        size_t[] keys;
+        if (!collectKeys([lhs, rhs], keys)) return ScalarOutcomes.init;
         Number* evaluate(Number* left, Number* right) {
             // The expression evaluator normally short-circuits these before
             // calling binary(), separately for each known left operand.
@@ -6593,8 +6600,9 @@ private class Frontend {
     }
 
     bool conditionalBitAssignments(Statement stmt) {
-        if (stmt.body.length != 1 || stmt.alternative.length != 1) return false;
-        foreach (assignment; [stmt.body[0], stmt.alternative[0]]) {
+        if (stmt.body.length > 1 || stmt.alternative.length > 1 ||
+            !stmt.body.length && !stmt.alternative.length) return false;
+        foreach (assignment; stmt.body ~ stmt.alternative) {
             auto binding = destinations.get(assignment, null);
             if (assignment.op != Op.assign || assignment.name != "=" || binding is null ||
                 (binding.type != Type.bit && binding.type != Type.bool_)) return false;
@@ -6602,8 +6610,7 @@ private class Frontend {
         return true;
     }
 
-    ScheduleNode conditionalBitCopy(Statement stmt, Shot statics) {
-        if (!conditionalBitAssignments(stmt)) return null;
+    ScheduleNode conditionalParityCopy(Statement stmt, Shot statics) {
         auto left = stmt.body[0], right = stmt.alternative[0];
         try {
             auto yes = classicalCopy(left, statics, false), no = classicalCopy(right, statics, false);
@@ -6622,6 +6629,38 @@ private class Frontend {
         } catch (AnalysisUnavailable) {
             return null;
         }
+    }
+
+    ScheduleNode conditionalBitCopy(Statement stmt, Shot statics) {
+        if (!conditionalBitAssignments(stmt)) return null;
+        if (stmt.body.length && stmt.alternative.length) {
+            auto parity = conditionalParityCopy(stmt, statics);
+            if (parity !is null) return parity;
+        }
+
+        auto target = stmt.body.length ? stmt.body[0] : stmt.alternative[0];
+        auto binding = destinations[target];
+        auto slot = bitCopyDestination(target, binding, statics);
+        auto dependencies = guardBits(stmt.value, statics);
+        size_t remaining = 64;
+        auto guard = scalarOutcomes(stmt.value, statics, remaining);
+        ScalarOutcomes selectedValue(Statement[] arm) {
+            if (!arm.length) return priorBit(slot, statics);
+            auto write = arm[0];
+            if (bitCopyDestination(write, destinations[write], statics) != slot) throw new AnalysisUnavailable();
+            dependencies ~= guardBits(write.value, statics);
+            dependencies ~= guardBits(write.target.index, statics);
+            return scalarOutcomes(write.value, statics, remaining);
+        }
+        auto yes = selectedValue(stmt.body), no = selectedValue(stmt.alternative);
+        size_t[] keys;
+        if (!collectKeys([guard, yes, no], keys)) throw new AnalysisUnavailable();
+        auto values = new Number*[1U << keys.length];
+        foreach (assignment, ref value; values) {
+            auto arm = guard.at(keys, assignment).zero ? no : yes;
+            value = arm.at(keys, assignment);
+        }
+        return projectBit(slot, binding, ScalarOutcomes(keys, values), dependencies, statics);
     }
 
     static bool exactControlledPhase(Statement stmt, Angle[] angles) {
@@ -7200,7 +7239,8 @@ private class Frontend {
                         auto branch = test.zero ? stmt.alternative : stmt.body;
                         if (shot.exact !is null && conditionalBitAssignments(stmt)) {
                             // The selected classical write also waits for the guard.
-                            auto assignment = branch[0];
+                            auto assignment = branch.length ? branch[0] :
+                                (stmt.body.length ? stmt.body[0] : stmt.alternative[0]);
                             try {
                                 auto key = bitCopyDestination(assignment, destinations[assignment], shot);
                                 shot.clock.copyBits(guardBits(stmt.value, shot), [key]);
