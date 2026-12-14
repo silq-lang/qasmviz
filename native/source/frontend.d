@@ -6356,7 +6356,7 @@ private class Frontend {
                 arraySlice(position, binding.dimensions.length)) return ScalarOutcomes.init;
             auto offset = elementAddress(position, binding, statics);
             auto key = binding.readySlot + offset;
-            return statics.bitOutcomes.get(key, ScalarOutcomes([key], [zero, one]));
+            return priorBit(key, statics, zero, one);
         }
         if (binding.type == Type.bit && (expression.kind == ExprKind.index && slice(expression.right) ||
                                          expression.kind == ExprKind.name && binding.size > 1))
@@ -6370,8 +6370,8 @@ private class Frontend {
             zero = stored(binding, zero);
             one = stored(binding, one);
         }
-        auto key = bitAddress(binding, index).key;
-        return statics.bitOutcomes.get(key, ScalarOutcomes([key], [zero, one]));
+        auto key = bitAddress(binding, index, statics).key;
+        return priorBit(key, statics, zero, one);
     }
 
     ScalarOutcomes registerOutcomes(Expr expression, Binding binding, Shot statics) {
@@ -6731,9 +6731,17 @@ private class Frontend {
         return node;
     }
 
-    ScalarOutcomes priorBit(size_t slot, Shot statics) {
-        if (auto prior = slot in statics.bitOutcomes) return *prior;
-        return ScalarOutcomes([slot], [new Number(Rational(0)), new Number(Rational(1))]);
+    ScalarOutcomes priorBit(size_t slot, Shot statics, Number* zero = null, Number* one = null) {
+        if (zero is null) zero = new Number(Rational(0));
+        if (one is null) one = new Number(Rational(1));
+        if (auto prior = slot in statics.bitOutcomes) {
+            // The read expression determines the width. In particular, an
+            // indexed bit never inherits the width of its parent register.
+            auto values = prior.values.dup;
+            foreach (ref value; values) value = value.zero ? zero : one;
+            return ScalarOutcomes(prior.keys, values);
+        }
+        return ScalarOutcomes([slot], [zero, one]);
     }
 
     ScheduleNode projectBit(size_t slot, Binding binding, ScalarOutcomes next, size_t[] dependencies, Shot statics) {

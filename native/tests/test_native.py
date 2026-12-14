@@ -2335,6 +2335,17 @@ qubit[4] q; x q[0]; pow(0.5) @ pow(2.0) @ own q[0],q[1],q[2],q[3];"""
         self.assertEqual(state['basis'], '1000')
         self.assertAlmostEqual(state['re'], 1)
 
+    def test_saved_predicate_element_arithmetic_matches_execution(self):
+        body = """bit[2] m = measure q[0:1]; bit[2] flags;
+flags[1] = m[0] && m[1];
+if (flags[1] + 3 == 4) { t q[10]; }
+"""
+        source = HEADER + 'qubit[11] q; h q[0:9]; ' + body
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 4})
+        fixed = HEADER + 'qubit[11] q; x q[0:1]; ' + body + 'output bool hit; hit = flags[1] + 3 == 4;'
+        self.assertTrue(json.loads(cli(fixed, '--run', '--json').stdout)['outputs']['hit'])
+
     def test_partially_measured_register_preserves_the_remaining_bits(self):
         source = HEADER + """qubit[14] q; h q[0:9]; bit[8] m = "10000001";
 m[2] = measure q[2]; m[3] = measure q[3];
