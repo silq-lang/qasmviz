@@ -6465,6 +6465,46 @@ private class Frontend {
         node.complexGuard = false;
     }
 
+    // A comparison with a packed constant is one affine constraint per bit.
+    // Preserve the register's selection order, including reversed slices.
+    void registerMatch(Expr expression, Shot statics, ScheduleNode node) {
+        bool positive;
+        while (expression.kind == ExprKind.unary && expression.text == "!") {
+            positive = !positive;
+            expression = expression.left;
+        }
+        BigInt pattern;
+        if (expression.kind == ExprKind.binary && (expression.text == "==" || expression.text == "!=")) {
+            positive ^= expression.text == "==";
+            auto constant = known(expression.right, statics);
+            if (constant !is null) expression = expression.left;
+            else {
+                constant = known(expression.left, statics);
+                expression = expression.right;
+            }
+            if (constant is null || constant.inPi || constant.timing || constant.complexValue ||
+                constant.floatWidth || constant.angleWidth || !constant.value.isInteger()) return;
+            pattern = constant.value.numerator;
+        }
+        if (expression.kind == ExprKind.cast_ && expression.castWidth is null &&
+            integerType(expression.castType)) expression = expression.left;
+        if (expression.kind != ExprKind.name && (expression.kind != ExprKind.index ||
+            expression.left.kind != ExprKind.name || !slice(expression.right))) return;
+        auto binding = reads.get(expression.kind == ExprKind.name ? expression : expression.left, null);
+        if (binding is null || binding.type != Type.bit || binding.dimensions.length || binding.size > 4096) return;
+        auto offsets = readoutOffsets(Reference(expression.span, expression.text, expression.right), binding, statics);
+        if (offsets.length != node.keys.length || pattern < 0 || pattern >= (BigInt(1) << offsets.length)) return;
+        auto bits = new bool[offsets.length];
+        foreach (i, offset; offsets) {
+            auto address = bitAddress(binding, offset, statics);
+            if (address.key != node.keys[i] || address.key in statics.bitOutcomes) return;
+            bits[i] = ((pattern >> i) & 1) != 0;
+        }
+        node.guardPattern = bits;
+        node.positiveGuard = positive;
+        node.complexGuard = false;
+    }
+
     void matchGuard(Expr expression, Shot statics, ScheduleNode node) {
         auto operation = expression.text;
         if (expression.kind != ExprKind.binary || (operation != "&&" && operation != "||")) return;
@@ -6943,6 +6983,7 @@ private class Frontend {
                             node.positiveGuard = bit.positive;
                         } else guardTable(stmt.value, statics, node);
                         if (node.complexGuard) matchGuard(stmt.value, statics, node);
+                        if (node.complexGuard) registerMatch(stmt.value, statics, node);
                         if (!arm && node.complexGuard && stmt.value.kind == ExprKind.binary && stmt.value.text == "^") {
                             auto parity = new ScheduleNode(LayerKind.copy);
                             if (parityInputs(stmt.value, statics, parity) && parity.sources.length) {

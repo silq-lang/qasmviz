@@ -2320,6 +2320,20 @@ qubit[4] q; x q[0]; pow(0.5) @ pow(2.0) @ own q[0],q[1],q[2],q[3];"""
         self.assertEqual(state['basis'], '1000')
         self.assertAlmostEqual(state['re'], 1)
 
+    def test_wide_register_guards_match_joint_patterns(self):
+        source = HEADER + """qubit[82] q; h q[0:79]; bit[80] m = measure q[0:79];
+if (%s) { t q[80]; } if (m[0]) { t q[81]; }
+"""
+        for condition, expected in (('int(m) == 1', Fraction(1, 2)),
+                                    ('2 == m', Fraction(1, 2) + Fraction(1, 2**80)),
+                                    ('m != 0', 1 - Fraction(1, 2**80)),
+                                    ('!m', Fraction(1, 2) + Fraction(1, 2**80)),
+                                    ('m[7:-1:0] == "10000000"', Fraction(1, 2))):
+            with self.subTest(condition=condition):
+                report = json.loads(cli(source % condition, '--json').stdout)
+                value = report['expected-depths']['t-depth']
+                self.assertEqual(Fraction(int(value['numerator']), int(value['denominator'])), expected)
+
     def test_readout_guards_use_the_runtime_bit_operations(self):
         source = HEADER + """qubit[14] q; h q[0:9]; bit[4] m = measure q[0:3];
 if (%s) { t q[10]; }
