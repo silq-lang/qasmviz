@@ -2320,6 +2320,18 @@ qubit[4] q; x q[0]; pow(0.5) @ pow(2.0) @ own q[0],q[1],q[2],q[3];"""
         self.assertEqual(state['basis'], '1000')
         self.assertAlmostEqual(state['re'], 1)
 
+    def test_packed_readout_guards_use_selection_order(self):
+        source = HEADER + """qubit[14] q; h q[0:9]; bit[4] m = measure q[0:3];
+if (%s) { t q[10]; } if (m[1]) { t q[11]; }
+"""
+        for condition, count, depth in (('m == "0010"', 9, 8), ('int(m) == 4', 9, 9),
+                                        ('m[{1,0}] == "01"', 12, 8), ('m[1:2] == "10"', 12, 12)):
+            with self.subTest(condition=condition):
+                report = json.loads(cli(source % condition, '--json').stdout)
+                for value, expected in ((report['expected-counts']['t-count'], count),
+                                        (report['expected-depths']['t-depth'], depth)):
+                    self.assertEqual(Fraction(value['numerator'], value['denominator']), Fraction(expected, 16))
+
     def test_feedback_selects_different_values_or_keeps_the_previous_bit(self):
         source = HEADER + """qubit[14] q; h q[0:9]; bit[10] m = measure q[0:9];
 bit selected = m[2]; %s

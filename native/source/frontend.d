@@ -6340,6 +6340,9 @@ private class Frontend {
             auto key = binding.readySlot + offset;
             return statics.bitOutcomes.get(key, ScalarOutcomes([key], [zero, one]));
         }
+        if (binding.type == Type.bit && (expression.kind == ExprKind.index && slice(expression.right) ||
+                                         expression.kind == ExprKind.name && binding.size > 1))
+            return registerOutcomes(expression, binding, statics);
         size_t index;
         if (expression.kind == ExprKind.index) {
             if (slice(expression.right)) return ScalarOutcomes.init;
@@ -6351,6 +6354,32 @@ private class Frontend {
         }
         auto key = bitAddress(binding, index).key;
         return statics.bitOutcomes.get(key, ScalarOutcomes([key], [zero, one]));
+    }
+
+    ScalarOutcomes registerOutcomes(Expr expression, Binding binding, Shot statics) {
+        if (expression.kind == ExprKind.name && binding.size > guardWidthLimit) return ScalarOutcomes.init;
+        auto reference = Reference(expression.span, expression.text, expression.right);
+        auto offsets = readoutOffsets(reference, binding, statics);
+        if (offsets.length > guardWidthLimit) return ScalarOutcomes.init;
+        ScalarOutcomes[] bits;
+        foreach (offset; offsets) {
+            auto address = bitAddress(binding, offset, statics);
+            if (address.register_.immutableValue) {
+                auto value = readBits(binding, [offset], false, statics);
+                if (value is null) return ScalarOutcomes.init;
+                bits ~= ScalarOutcomes([], [value]);
+            } else bits ~= priorBit(address.key, statics);
+        }
+        size_t[] keys;
+        if (!collectKeys(bits, keys)) return ScalarOutcomes.init;
+        auto values = new Number*[1U << keys.length];
+        foreach (assignment, ref value; values) {
+            long packed;
+            foreach (i, bit; bits)
+                if (!bit.at(keys, assignment).zero) packed |= 1L << i;
+            value = new Number(Rational(packed), false, false, true, bits.length, double.nan, true);
+        }
+        return ScalarOutcomes(keys, values);
     }
 
     static bool collectKeys(scope ScalarOutcomes[] inputs, out size_t[] keys) {
