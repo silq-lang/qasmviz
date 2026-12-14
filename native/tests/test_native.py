@@ -2320,6 +2320,20 @@ qubit[4] q; x q[0]; pow(0.5) @ pow(2.0) @ own q[0],q[1],q[2],q[3];"""
         self.assertEqual(state['basis'], '1000')
         self.assertAlmostEqual(state['re'], 1)
 
+    def test_register_copies_snapshot_overlaps_and_saved_predicates(self):
+        source = HEADER + """qubit[14] q; h q[0:9]; bit[10] m = measure q[0:9];
+bit[10] saved = m;
+saved[0] = m[0] && m[1];
+saved[0:9] = saved[9:-1:0];
+if (saved[9]) { t q[10]; }
+if (saved[0]) { t q[11]; }
+if (m[9]) { t q[12]; }
+"""
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['mcm-count'], {'lower': 3, 'upper': 3})
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 5, 'denominator': 4})
+        self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 5, 'denominator': 8})
+
     def test_masked_checks_preserve_overlap_and_reject_impossible_patterns(self):
         source = HEADER + """qubit[18] q; h q[0:15]; bit[16] m = measure q[0:15];
 if ((m & 0x101) == 1) { t q[16]; }

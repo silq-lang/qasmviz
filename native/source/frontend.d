@@ -6616,6 +6616,44 @@ private class Frontend {
         return true;
     }
 
+    ScheduleNode registerCopy(Statement stmt, Binding target, Shot statics) {
+        if (stmt.op == Op.assign && stmt.name != "=") throw new AnalysisUnavailable();
+        auto rhs = stmt.value;
+        if (rhs.kind != ExprKind.name && (rhs.kind != ExprKind.index || rhs.left.kind != ExprKind.name))
+            throw new AnalysisUnavailable();
+        auto source = reads.get(rhs.kind == ExprKind.name ? rhs : rhs.left, null);
+        if (source is null || source.type != Type.bit || source.dimensions.length || source.size > 4096)
+            throw new AnalysisUnavailable();
+        auto from = readoutOffsets(Reference(rhs.span, rhs.text, rhs.right), source, statics);
+        auto to = readoutOffsets(stmt.target, target, statics);
+        if (from.length != to.length) throw new AnalysisUnavailable();
+        auto node = new ScheduleNode(LayerKind.copy);
+        node.copyDependencies = guardBits(stmt.target.index, statics) ~ guardBits(rhs.right, statics);
+        ScalarOutcomes[size_t] saved;
+        foreach (i, offset; from) {
+            auto src = bitAddress(source, offset, statics);
+            auto dst = bitAddress(target, to[i], statics);
+            if (src.register_.immutableValue || dst.register_.immutableValue) throw new AnalysisUnavailable();
+            node.sources ~= src.key;
+            node.keys ~= dst.key;
+            if (auto input = src.key in statics.bitOutcomes) {
+                auto copy = *input;
+                copy.keys = [dst.key];
+                foreach (key; input.keys[1 .. $]) {
+                    node.sources ~= key;
+                    node.keys ~= projectionSlots;
+                    copy.keys ~= projectionSlots++;
+                }
+                saved[dst.key] = copy;
+            }
+        }
+        // Overlapping selections read the old register in its entirety.
+        spendSchedule(node.keys.length);
+        foreach (key; node.keys) statics.bitOutcomes.remove(key);
+        foreach (key, value; saved) statics.bitOutcomes[key] = value;
+        return node;
+    }
+
     ScheduleNode classicalCopy(Statement stmt, Shot statics, bool arm, bool allowProjection = false) {
         auto binding = destinations.get(stmt, null);
         if (binding !is null && integerType(binding.type)) return integerCopy(stmt, binding, statics, arm);
@@ -6634,6 +6672,9 @@ private class Frontend {
             spendSchedule(node.keys.length);
             return node;
         }
+        if (allowProjection && binding.type == Type.bit && !binding.dimensions.length &&
+            (slice(stmt.target.index) || stmt.target.index is null && binding.size > 1))
+            return registerCopy(stmt, binding, statics);
         node.keys = [bitCopyDestination(stmt, binding, statics)];
         auto slot = node.keys[0];
         bool compound = stmt.op == Op.assign && stmt.name != "=";
@@ -7046,7 +7087,8 @@ private class Frontend {
                 default: throw new AnalysisUnavailable();
             }
             if (node !is null) {
-                if (node.kind == LayerKind.measure || node.kind == LayerKind.copy && node.keys.length == 1) {
+                if (node.kind == LayerKind.measure || node.kind == LayerKind.copy &&
+                    (node.keys.length == 1 || !node.sources.length)) {
                     foreach (key; node.keys) {
                         if (arm && key in statics.bitOutcomes) throw new AnalysisUnavailable();
                         statics.bitOutcomes.remove(key);

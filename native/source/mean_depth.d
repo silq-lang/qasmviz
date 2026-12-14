@@ -712,7 +712,7 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
                 if (node.keys.length) bits[node.keys[i]] = sample;
             }
         } else if (node.kind == LayerKind.copy) {
-            Readout[guardWidthLimit] captured;
+            auto captured = new Readout[node.xorCopy ? 0 : node.sources.length];
             Depth ready;
             if (node.sources.length || node.constantKnown) {
                 Depth[] incoming;

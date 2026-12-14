@@ -135,7 +135,7 @@ ReadoutTrace traceReadouts(ScheduleNode[] nodes, ProofBudget budget) {
                 values[node.keys[0]] = BitValue(sample);
                 continue;
             }
-            BitValue[guardWidthLimit] captured;
+            auto captured = new BitValue[node.sources.length];
             foreach (index, key; node.sources) captured[index] = values.get(key, BitValue.init);
             foreach (index, key; node.keys) {
                 auto value = node.sources.length ? captured[index] :
