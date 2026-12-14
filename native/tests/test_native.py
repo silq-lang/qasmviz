@@ -2335,6 +2335,18 @@ qubit[4] q; x q[0]; pow(0.5) @ pow(2.0) @ own q[0],q[1],q[2],q[3];"""
         self.assertEqual(state['basis'], '1000')
         self.assertAlmostEqual(state['re'], 1)
 
+    def test_partially_measured_register_preserves_the_remaining_bits(self):
+        source = HEADER + """qubit[14] q; h q[0:9]; bit[8] m = "10000001";
+m[2] = measure q[2]; m[3] = measure q[3];
+m[{1,0}] = "01";
+if (m == 134) { t q[10]; }
+if (m[7]) { t q[11]; }
+"""
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 5, 'denominator': 4})
+        self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 1})
+        self.assertEqual(report['mcm-count'], {'lower': 2, 'upper': 2})
+
     def test_register_copies_snapshot_overlaps_and_saved_predicates(self):
         source = HEADER + """qubit[14] q; h q[0:9]; bit[10] m = measure q[0:9];
 bit[10] saved = m;

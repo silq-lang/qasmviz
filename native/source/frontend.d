@@ -6620,15 +6620,31 @@ private class Frontend {
     ScheduleNode registerCopy(Statement stmt, Binding target, Shot statics) {
         if (stmt.op == Op.assign && stmt.name != "=") throw new AnalysisUnavailable();
         auto rhs = stmt.value;
+        auto to = readoutOffsets(stmt.target, target, statics);
+        auto node = new ScheduleNode(LayerKind.copy);
+        if (auto literal = known(rhs, statics)) {
+            if (literal.inPi || literal.timing || literal.complexValue || !literal.finite ||
+                !literal.value.isInteger() || literal.value.numerator < 0 ||
+                literal.value.numerator >= (BigInt(1) << to.length) ||
+                literal.bits && literal.integerWidth != to.length) throw new AnalysisUnavailable();
+            spendSchedule(to.length);
+            node.copyDependencies = guardBits(stmt.target.index, statics) ~ guardBits(rhs, statics);
+            node.constantKnown = true;
+            foreach (i, offset; to) {
+                auto dst = bitAddress(target, offset, statics);
+                if (dst.register_.immutableValue) throw new AnalysisUnavailable();
+                node.keys ~= dst.key;
+                node.constantBits ~= ((literal.value.numerator >> i) & 1) != 0;
+            }
+            return node;
+        }
         if (rhs.kind != ExprKind.name && (rhs.kind != ExprKind.index || rhs.left.kind != ExprKind.name))
             throw new AnalysisUnavailable();
         auto source = reads.get(rhs.kind == ExprKind.name ? rhs : rhs.left, null);
         if (source is null || source.type != Type.bit || source.dimensions.length || source.size > 4096)
             throw new AnalysisUnavailable();
         auto from = readoutOffsets(Reference(rhs.span, rhs.text, rhs.right), source, statics);
-        auto to = readoutOffsets(stmt.target, target, statics);
         if (from.length != to.length) throw new AnalysisUnavailable();
-        auto node = new ScheduleNode(LayerKind.copy);
         node.copyDependencies = guardBits(stmt.target.index, statics) ~ guardBits(rhs.right, statics);
         ScalarOutcomes[size_t] saved;
         foreach (i, offset; from) {

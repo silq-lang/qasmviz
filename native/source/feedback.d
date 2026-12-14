@@ -139,7 +139,7 @@ ReadoutTrace traceReadouts(ScheduleNode[] nodes, ProofBudget budget) {
             foreach (index, key; node.sources) captured[index] = values.get(key, BitValue.init);
             foreach (index, key; node.keys) {
                 auto value = node.sources.length ? captured[index] :
-                             BitValue(Readout.init, false, node.constantKnown, node.constantBit);
+                             BitValue(Readout.init, false, node.constantKnown, node.constantAt(index));
                 value.inverted ^= node.invertedCopy;
                 values[key] = value;
             }

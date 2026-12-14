@@ -36,12 +36,18 @@ final class ScheduleNode {
     size_t[] sources; // Snapshot one source per destination, or all terms of an XOR.
     size_t[] copyDependencies; // Other inputs needed before the copy is ready.
     bool xorCopy, invertedCopy, constantKnown, constantBit;
+    bool[] constantBits;
+
     bool[] activeReadouts;
     ScheduleNode[] yes, no;
     bool nestedFlow;
     size_t[] branchKeys, writtenKeys;
 
     this(LayerKind kind) { this.kind = kind; }
+
+    bool constantAt(size_t index) const {
+        return constantBits.length ? constantBits[index] : constantBit;
+    }
 }
 
 struct Clock {
