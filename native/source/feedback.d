@@ -403,7 +403,8 @@ FeedbackResult analyzeFeedback(ScheduleNode[] nodes, ReadoutTrace trace, ProofBu
             bool known = true;
             auto inputs = trace.xorInputs[readout];
             bool[uint] odd;
-            foreach (input; inputs) {
+            foreach (index, input; inputs) {
+                if (index < node.xorExcluded.length && node.xorExcluded[index]) continue;
                 BasisReadout term;
                 if (!readoutForm(input, term)) {
                     known = false;

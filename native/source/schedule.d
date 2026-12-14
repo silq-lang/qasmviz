@@ -36,6 +36,7 @@ final class ScheduleNode {
     size_t[] sources; // Snapshot one source per destination, or all terms of an XOR.
     size_t[] copyDependencies; // Other inputs needed before the copy is ready.
     bool xorCopy, invertedCopy, constantKnown, constantBit;
+    bool[] xorExcluded; // Masked inputs still participate in readout tracing and scheduling.
     bool[] constantBits;
 
     bool[] activeReadouts;

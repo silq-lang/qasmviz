@@ -2369,6 +2369,20 @@ if (popcount(m) & 1) { t q[257]; }
         self.assertEqual(report['expected-depths']['depth'], {'numerator': 5, 'denominator': 2})
         self.assertEqual(report['mcm-count'], {'lower': 256, 'upper': 256})
 
+    def test_masked_parities_share_only_the_selected_terms(self):
+        source = HEADER + """qubit[18] q; h q[0:15]; bit[16] m = measure q[0:15];
+bit a = popcount(m & 0x101) % 2;
+if (a) { t q[16]; }
+if (popcount(MASK & m) & 1) { t q[17]; }
+"""
+        for mask, count, peak in [('0x101', 1, 2), ('0x110', 1, 3), ('0', Fraction(1, 2), 2)]:
+            with self.subTest(mask=mask):
+                report = json.loads(cli(source.replace('MASK', mask), '--json').stdout)
+                for value, expected in ((report['expected-counts']['t-count'], count),
+                                        (report['expected-depths']['t-depth'], Fraction(peak, 4))):
+                    self.assertEqual(Fraction(value['numerator'], value['denominator']), expected)
+                self.assertEqual(report['mcm-count'], {'lower': 16, 'upper': 16})
+
     def test_even_and_odd_guard_wrappers_are_complementary(self):
         source = HEADER + """qubit[18] q; h q[0:15]; bit[16] m = measure q[0:15];
 bool even = 0 == (popcount(m) % 2);

@@ -6652,6 +6652,11 @@ private class Frontend {
         if (expression.kind == ExprKind.binary && expression.text == "^")
             return parityInputs(expression.left, statics, node) && parityInputs(expression.right, statics, node);
         if (auto operand = parityRegister(expression, statics)) {
+            Number* mask;
+            if (operand.kind == ExprKind.binary && operand.text == "&") {
+                mask = takeConstant(operand, statics);
+                if (mask is null || mask.value.numerator < 0) return false;
+            }
             if (operand.kind != ExprKind.name && (operand.kind != ExprKind.index ||
                 operand.left.kind != ExprKind.name)) return false;
             auto binding = reads.get(operand.kind == ExprKind.name ? operand : operand.left, null);
@@ -6659,9 +6664,11 @@ private class Frontend {
                 return false;
             auto offsets = readoutOffsets(Reference(operand.span, operand.text, operand.right), binding, statics);
             spendSchedule(offsets.length);
-            foreach (offset; offsets) {
+            if (mask !is null) node.xorExcluded.length = node.sources.length + offsets.length;
+            foreach (i, offset; offsets) {
                 auto address = bitAddress(binding, offset, statics);
                 if (address.register_.immutableValue || address.key in statics.bitOutcomes) return false;
+                if (mask !is null) node.xorExcluded[node.sources.length] = ((mask.value.numerator >> i) & 1) == 0;
                 node.sources ~= address.key;
             }
             return true;
@@ -6763,12 +6770,13 @@ private class Frontend {
             node.invertedCopy = inverted;
             if (stmt.name == "^=") node.sources = node.keys.dup;
             if (parityInputs(parity, statics, node) && node.sources.length) {
-                node.xorCopy = node.sources.length > 1;
+                node.xorCopy = node.sources.length > 1 || node.xorExcluded.length != 0;
                 node.copyDependencies = guardBits(stmt.value, statics);
                 return node;
             }
             node.invertedCopy = false;
             node.sources = null;
+            node.xorExcluded = null;
         }
         if (compound) {
             size_t remaining = 64;
@@ -6846,7 +6854,8 @@ private class Frontend {
         auto left = stmt.body[0], right = stmt.alternative[0];
         try {
             auto yes = classicalCopy(left, statics, false), no = classicalCopy(right, statics, false);
-            if (yes.keys != no.keys || !yes.sources.length || yes.sources != no.sources) return null;
+            if (yes.keys != no.keys || !yes.sources.length || yes.sources != no.sources ||
+                yes.xorExcluded != no.xorExcluded) return null;
             auto guard = scalarBit(stmt.value, statics);
             if (!guard.valid) return null;
             no.copyDependencies = guardBits(stmt.value, statics) ~ guardBits(left.value, statics) ~
@@ -7173,7 +7182,7 @@ private class Frontend {
                             if (input !is null && parityInputs(input, statics, parity) && parity.sources.length) {
                                 parity.keys = [projectionSlots++];
                                 parity.copyDependencies = node.keys;
-                                parity.xorCopy = parity.sources.length > 1;
+                                parity.xorCopy = parity.sources.length > 1 || parity.xorExcluded.length != 0;
                                 output ~= parity;
                                 node.keys = parity.keys;
                                 node.positiveGuard = true;
