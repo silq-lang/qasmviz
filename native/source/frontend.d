@@ -1001,12 +1001,7 @@ private class Frontend {
                 if (e.text == "||" && !a.zero) return new Number(Rational(1));
                 auto b = known(e.right, shot);
                 if (b is null) return null;
-                if (e.text == "++") {
-                    auto leftWidth = bitConcatWidth(e.left, a), rightWidth = bitConcatWidth(e.right, b);
-                    if (!leftWidth || !rightWidth || leftWidth + rightWidth > 4096) return null;
-                    auto joined = a.value.numerator | (b.value.numerator << leftWidth);
-                    return new Number(Rational(joined, BigInt(1)), false, false, true, leftWidth + rightWidth, double.nan, true);
-                }
+                if (e.text == "++") return concatenateBits(e, a, b);
                 harmonizeDurations(a, b);
                 return binary(e.span, e.text, a, b);
         }
@@ -1895,6 +1890,13 @@ private class Frontend {
         if (source is null || !source.dimensions.length)
             throw new Diagnostic(expression.span, "array cast requires an array value");
         return source;
+    }
+
+    Number* concatenateBits(Expr e, Number* a, Number* b) {
+        auto leftWidth = bitConcatWidth(e.left, a), rightWidth = bitConcatWidth(e.right, b);
+        if (!leftWidth || !rightWidth || leftWidth + rightWidth > 4096) return null;
+        auto joined = a.value.numerator | (b.value.numerator << leftWidth);
+        return new Number(Rational(joined, BigInt(1)), false, false, true, leftWidth + rightWidth, double.nan, true);
     }
 
     size_t bitConcatWidth(Expr e, Number* value) {
@@ -6320,7 +6322,7 @@ private class Frontend {
             auto left = scalarOutcomes(expression.left, statics, remaining);
             if (!left.valid()) return ScalarOutcomes.init;
             return combineOutcomes(expression.span, expression.text, left,
-                                   scalarOutcomes(expression.right, statics, remaining));
+                                   scalarOutcomes(expression.right, statics, remaining), expression);
         }
         const builtin = expression.kind == ExprKind.call && expression.text !in externs;
         if (builtin && expression.arguments.length == 2 && ["rotl", "rotr", "mod", "pow"].canFind(expression.text)) {
@@ -6411,7 +6413,8 @@ private class Frontend {
         return true;
     }
 
-    static ScalarOutcomes combineOutcomes(Span span, string operation, ScalarOutcomes lhs, ScalarOutcomes rhs) {
+    ScalarOutcomes combineOutcomes(Span span, string operation, ScalarOutcomes lhs, ScalarOutcomes rhs,
+                                   Expr expression = null) {
         size_t[] keys;
         if (!collectKeys([lhs, rhs], keys)) return ScalarOutcomes.init;
         Number* evaluate(Number* left, Number* right) {
@@ -6420,6 +6423,7 @@ private class Frontend {
             if (operation == "&&") return new Number(Rational(!left.zero && !right.zero));
             if (operation == "||") return new Number(Rational(!left.zero || !right.zero));
             if (operation == "rotl" || operation == "rotr") return bitOperation(operation, left, right);
+            if (operation == "++") return concatenateBits(expression, left, right);
             return binary(span, operation, left, right);
         }
         auto values = new Number*[1U << keys.length];

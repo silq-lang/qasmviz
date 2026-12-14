@@ -2335,6 +2335,15 @@ qubit[4] q; x q[0]; pow(0.5) @ pow(2.0) @ own q[0],q[1],q[2],q[3];"""
         self.assertEqual(state['basis'], '1000')
         self.assertAlmostEqual(state['re'], 1)
 
+    def test_concatenated_guards_preserve_order_and_duplicate_bits(self):
+        source = HEADER + """qubit[12] q; h q[0:9]; bit[4] m = measure q[0:3];
+if ((m[2:3] ++ m[0] ++ m[2]) == 9) { t q[10]; }
+if ((m[0] ++ m[2] ++ m[3]) == 2) { t q[11]; }
+"""
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 4})
+        self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 8})
+
     def test_wide_popcount_parity_shares_a_single_guard(self):
         source = HEADER + """qubit[258] q; h q[0:255]; bit[256] m = measure q[0:255];
 bit odd = popcount(m) % 2;
