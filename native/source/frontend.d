@@ -6468,30 +6468,36 @@ private class Frontend {
         node.complexGuard = false;
     }
 
+    Number* takeConstant(ref Expr expression, Shot statics) {
+        auto constant = known(expression.right, statics);
+        if (constant !is null) expression = expression.left;
+        else {
+            constant = known(expression.left, statics);
+            expression = expression.right;
+        }
+        if (constant is null || constant.inPi || constant.timing || constant.complexValue ||
+            constant.floatWidth || constant.angleWidth || constant.fractional || !constant.value.isInteger())
+            return null;
+        return constant;
+    }
+
+    static bool truthCast(Expr e) {
+        return e.kind == ExprKind.cast_ && e.castWidth is null &&
+               (e.castType == Type.bool_ || e.castType == Type.bit);
+    }
+
     // A comparison with a packed constant is one affine constraint per bit.
     // Preserve the register's selection order, including reversed slices.
     void registerMatch(Expr expression, Shot statics, ScheduleNode node) {
-        Number* takeConstant() {
-            auto constant = known(expression.right, statics);
-            if (constant !is null) expression = expression.left;
-            else {
-                constant = known(expression.left, statics);
-                expression = expression.right;
-            }
-            if (constant is null || constant.inPi || constant.timing || constant.complexValue ||
-                constant.floatWidth || constant.angleWidth || constant.fractional || !constant.value.isInteger())
-                return null;
-            return constant;
-        }
         bool positive;
-        while (expression.kind == ExprKind.unary && expression.text == "!") {
-            positive = !positive;
+        while (truthCast(expression) || expression.kind == ExprKind.unary && expression.text == "!") {
+            if (!truthCast(expression)) positive = !positive;
             expression = expression.left;
         }
         BigInt pattern;
         if (expression.kind == ExprKind.binary && (expression.text == "==" || expression.text == "!=")) {
             positive ^= expression.text == "==";
-            auto constant = takeConstant();
+            auto constant = takeConstant(expression, statics);
             if (constant is null) return;
             pattern = constant.value.numerator;
         }
@@ -6499,7 +6505,7 @@ private class Frontend {
             integerType(expression.castType)) expression = expression.left;
         Number* mask;
         if (expression.kind == ExprKind.binary && expression.text == "&") {
-            mask = takeConstant();
+            mask = takeConstant(expression, statics);
             if (mask is null || mask.value.numerator < 0) return;
         }
         if (expression.kind != ExprKind.name && (expression.kind != ExprKind.index ||
@@ -6621,9 +6627,23 @@ private class Frontend {
         return count.arguments[0];
     }
 
-    bool parityExpression(Expr expression, Shot statics) {
-        return expression.kind == ExprKind.binary && expression.text == "^" ||
-               parityRegister(expression, statics) !is null;
+    // These wrappers preserve or invert a parity, which always yields 0 or 1.
+    Expr parityExpression(Expr expression, Shot statics, out bool inverted) {
+        while (true) {
+            if (truthCast(expression)) expression = expression.left;
+            else if (expression.kind == ExprKind.unary && expression.text == "!") {
+                inverted = !inverted;
+                expression = expression.left;
+            } else if (expression.kind == ExprKind.binary && (expression.text == "==" || expression.text == "!=")) {
+                const equal = expression.text == "==";
+                auto constant = takeConstant(expression, statics);
+                if (constant is null || constant.value.numerator < 0 || constant.value.numerator > 1) return null;
+                inverted ^= constant.zero == equal;
+            } else break;
+        }
+        if (expression.kind == ExprKind.binary && expression.text == "^" ||
+            parityRegister(expression, statics) !is null) return expression;
+        return null;
     }
 
     // Flatten bitwise parity without building a truth table for the entire sum.
@@ -6736,10 +6756,13 @@ private class Frontend {
         node.keys = [bitCopyDestination(stmt, binding, statics)];
         auto slot = node.keys[0];
         bool compound = stmt.op == Op.assign && stmt.name != "=";
-        if (compound ? stmt.name == "^=" && slot !in statics.bitOutcomes
-                     : parityExpression(stmt.value, statics)) {
+        bool inverted;
+        auto parity = compound ? (stmt.name == "^=" && slot !in statics.bitOutcomes ? stmt.value : null)
+                               : parityExpression(stmt.value, statics, inverted);
+        if (parity !is null) {
+            node.invertedCopy = inverted;
             if (stmt.name == "^=") node.sources = node.keys.dup;
-            if (parityInputs(stmt.value, statics, node) && node.sources.length) {
+            if (parityInputs(parity, statics, node) && node.sources.length) {
                 node.xorCopy = node.sources.length > 1;
                 node.copyDependencies = guardBits(stmt.value, statics);
                 return node;
@@ -7144,9 +7167,10 @@ private class Frontend {
                         } else guardTable(stmt.value, statics, node);
                         if (node.complexGuard) matchGuard(stmt.value, statics, node);
                         if (node.complexGuard) registerMatch(stmt.value, statics, node);
-                        if (!arm && node.complexGuard && parityExpression(stmt.value, statics)) {
+                        if (!arm && node.complexGuard) {
                             auto parity = new ScheduleNode(LayerKind.copy);
-                            if (parityInputs(stmt.value, statics, parity) && parity.sources.length) {
+                            auto input = parityExpression(stmt.value, statics, parity.invertedCopy);
+                            if (input !is null && parityInputs(input, statics, parity) && parity.sources.length) {
                                 parity.keys = [projectionSlots++];
                                 parity.copyDependencies = node.keys;
                                 parity.xorCopy = parity.sources.length > 1;

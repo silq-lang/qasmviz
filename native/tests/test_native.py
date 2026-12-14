@@ -2369,6 +2369,18 @@ if (popcount(m) & 1) { t q[257]; }
         self.assertEqual(report['expected-depths']['depth'], {'numerator': 5, 'denominator': 2})
         self.assertEqual(report['mcm-count'], {'lower': 256, 'upper': 256})
 
+    def test_even_and_odd_guard_wrappers_are_complementary(self):
+        source = HEADER + """qubit[18] q; h q[0:15]; bit[16] m = measure q[0:15];
+bool even = 0 == (popcount(m) % 2);
+if (even) { t q[16]; }
+if (%s) { t q[17]; }
+"""
+        for expr, peak in [('bool(popcount(m) % 2)', 1), ('!(popcount(m) & 1)', 2),
+                           ('mod(popcount(m), 2) != 1', 2), ('1 == popcount(m) % 2', 1)]:
+            with self.subTest(expr=expr):
+                report = json.loads(cli(source.replace('%s', expr), '--json').stdout)
+                self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 1, 'denominator': peak})
+
     def test_popcount_parity_cancels_correlated_readouts(self):
         source = HEADER + """qubit[21] q; h q[0:9]; cx q[0:9], q[10:19];
 bit[20] m = measure q[0:19];
@@ -2433,6 +2445,7 @@ if (%s) { t q[80]; } if (m[0]) { t q[81]; }
         for condition, expected in (('int(m) == 1', Fraction(1, 2)),
                                     ('2 == m', Fraction(1, 2) + Fraction(1, 2**80)),
                                     ('m != 0', 1 - Fraction(1, 2**80)),
+                                    ('bool(m)', 1 - Fraction(1, 2**80)),
                                     ('!m', Fraction(1, 2) + Fraction(1, 2**80)),
                                     ('m[7:-1:0] == "10000000"', Fraction(1, 2))):
             with self.subTest(condition=condition):
