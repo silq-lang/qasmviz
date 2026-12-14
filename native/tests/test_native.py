@@ -2320,6 +2320,18 @@ qubit[4] q; x q[0]; pow(0.5) @ pow(2.0) @ own q[0],q[1],q[2],q[3];"""
         self.assertEqual(state['basis'], '1000')
         self.assertAlmostEqual(state['re'], 1)
 
+    def test_readout_guards_use_the_runtime_bit_operations(self):
+        source = HEADER + """qubit[14] q; h q[0:9]; bit[4] m = measure q[0:3];
+if (%s) { t q[10]; }
+"""
+        for condition, hits in (('popcount(m) >= 3', 5), ('popcount(~m) == 2', 6),
+                                ('mod(popcount(m), 2) == 1', 8), ('-int(m) < -12', 3),
+                                ('rotl(m, 1) == "0010"', 1), ('rotr(m, 1) == m', 2)):
+            with self.subTest(condition=condition):
+                report = json.loads(cli(source % condition, '--json').stdout)
+                for value in (report['expected-counts']['t-count'], report['expected-depths']['t-depth']):
+                    self.assertEqual(Fraction(value['numerator'], value['denominator']), Fraction(hits, 16))
+
     def test_packed_readout_guards_use_selection_order(self):
         source = HEADER + """qubit[14] q; h q[0:9]; bit[4] m = measure q[0:3];
 if (%s) { t q[10]; } if (m[1]) { t q[11]; }

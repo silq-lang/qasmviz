@@ -990,25 +990,7 @@ private class Frontend {
             case ExprKind.unary:
                 auto a = known(e.left, shot);
                 if (a is null) return null;
-                switch (e.text) {
-                    case "-":
-                        if (a.timing) return duration(-a.value, a.timing);
-                        if (a.complexValue) return complexNumber(-a.floating, -a.imaginary, a.floatWidth);
-                        if (a.angleWidth) return fromAngleBits(-angleBits(a), a.angleWidth);
-                        if (a.floatWidth) return floatingNumber(-a.floating, a.floatWidth);
-                        if (a.fractional && a.zero) return floatingNumber(-0.0);
-                        if (a.unsignedInt || (a.integerWidth &&
-                                a.value.numerator == -(BigInt(1) << (a.integerWidth - 1)))) return null;
-                        return new Number(-a.value, a.inPi, a.fractional, false, a.integerWidth);
-                    case "!": return new Number(Rational(a.zero));
-                    case "~":
-                        if (a.angleWidth) return fromAngleBits(~angleBits(a), a.angleWidth);
-                        if (a.inPi || a.fractional || !a.integerWidth) return null;
-                        auto flipped = a.unsignedInt ? bitPattern(~a.value.numerator, a.integerWidth) : ~a.value.numerator;
-                        return new Number(Rational(flipped, BigInt(1)), false, false, a.unsignedInt,
-                                          a.integerWidth, double.nan, a.bits);
-                    default: return null;
-                }
+                return unaryNumber(e.text, a);
             case ExprKind.cast_:
                 return e.castDimensions.length ? null : castValue(e, shot);
             case ExprKind.binary:
@@ -1030,6 +1012,28 @@ private class Frontend {
         assert(0);
     }
 
+    static Number* unaryNumber(string operation, Number* a) {
+        switch (operation) {
+            case "-":
+                if (a.timing) return duration(-a.value, a.timing);
+                if (a.complexValue) return complexNumber(-a.floating, -a.imaginary, a.floatWidth);
+                if (a.angleWidth) return fromAngleBits(-angleBits(a), a.angleWidth);
+                if (a.floatWidth) return floatingNumber(-a.floating, a.floatWidth);
+                if (a.fractional && a.zero) return floatingNumber(-0.0);
+                if (a.unsignedInt || (a.integerWidth &&
+                        a.value.numerator == -(BigInt(1) << (a.integerWidth - 1)))) return null;
+                return new Number(-a.value, a.inPi, a.fractional, false, a.integerWidth);
+            case "!": return new Number(Rational(a.zero));
+            case "~":
+                if (a.angleWidth) return fromAngleBits(~angleBits(a), a.angleWidth);
+                if (a.inPi || a.fractional || !a.integerWidth) return null;
+                auto flipped = a.unsignedInt ? bitPattern(~a.value.numerator, a.integerWidth) : ~a.value.numerator;
+                return new Number(Rational(flipped, BigInt(1)), false, false, a.unsignedInt,
+                                  a.integerWidth, double.nan, a.bits);
+            default: return null;
+        }
+    }
+
     static Number* bindingValue(Binding binding, Shot shot) {
         return shot is null || binding.immutableValue && !binding.iterator ? binding.value : shot.values.get(binding, null);
     }
@@ -1041,11 +1045,15 @@ private class Frontend {
         if (call.arguments.length != arity) throw new Diagnostic(call.span, "incorrect argument count for " ~ name);
         auto a = known(call.arguments[0], shot);
         if (a is null || a.inPi || a.fractional) return null;
+        return bitOperation(name, a, arity == 1 ? null : known(call.arguments[1], shot));
+    }
+
+    static Number* bitOperation(string name, Number* a, Number* b = null) {
+        if (a.inPi || a.fractional) return null;
         if (name == "popcount") {
             if (a.value.numerator < 0) return null;
             return new Number(Rational(cast(long)popcount(a.value.numerator)), false, false, true);
         }
-        auto b = known(call.arguments[1], shot);
         if (b is null || b.inPi || b.fractional) return null;
         if (!a.unsignedInt || !a.integerWidth) return null;
         auto width = cast(long) a.integerWidth;
@@ -6313,14 +6321,23 @@ private class Frontend {
             return combineOutcomes(expression.span, expression.text, left,
                                    scalarOutcomes(expression.right, statics, remaining));
         }
-        const negate = expression.kind == ExprKind.unary && expression.text == "!";
-        if (negate || expression.kind == ExprKind.cast_) {
-            auto operand = scalarOutcomes(expression.left, statics, remaining);
+        const builtin = expression.kind == ExprKind.call && expression.text !in externs;
+        if (builtin && expression.arguments.length == 2 && ["rotl", "rotr", "mod", "pow"].canFind(expression.text)) {
+            auto left = scalarOutcomes(expression.arguments[0], statics, remaining);
+            auto right = scalarOutcomes(expression.arguments[1], statics, remaining);
+            auto operation = expression.text == "mod" ? "%" : expression.text == "pow" ? "**" : expression.text;
+            return combineOutcomes(expression.span, operation, left, right);
+        }
+        const count = builtin && expression.text == "popcount" && expression.arguments.length == 1;
+        if (count || expression.kind == ExprKind.unary || expression.kind == ExprKind.cast_) {
+            auto operand = scalarOutcomes(count ? expression.arguments[0] : expression.left, statics, remaining);
             if (!operand.valid()) return operand;
             auto width = castWidths.get(expression, 0);
             operand.values = operand.values.dup;
             foreach (ref value; operand.values) {
-                value = negate ? new Number(Rational(value.zero)) : castNumber(value, expression.castType, width);
+                if (count) value = bitOperation(expression.text, value);
+                else if (expression.kind == ExprKind.unary) value = unaryNumber(expression.text, value);
+                else value = castNumber(value, expression.castType, width);
                 if (value is null) return ScalarOutcomes.init;
             }
             return operand;
@@ -6401,6 +6418,7 @@ private class Frontend {
             // calling binary(), separately for each known left operand.
             if (operation == "&&") return new Number(Rational(!left.zero && !right.zero));
             if (operation == "||") return new Number(Rational(!left.zero || !right.zero));
+            if (operation == "rotl" || operation == "rotr") return bitOperation(operation, left, right);
             return binary(span, operation, left, right);
         }
         auto values = new Number*[1U << keys.length];
