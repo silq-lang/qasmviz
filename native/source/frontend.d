@@ -1157,13 +1157,11 @@ private class Frontend {
             if (pi || fractional || b.value.numerator < 0) return floatingBinary(operation, a, b);
             return new Number(Rational(integerPower(a.value.numerator, b.value.numerator), BigInt(1)));
         case "&", "|", "^":
-            // Individual register elements can enter the expression without a width.
-            if (pi || fractional || (a.value != Rational(0) && a.value != Rational(1)) ||
-                (b.value != Rational(0) && b.value != Rational(1))) return null;
-            if (operation == "&") test = !a.zero && !b.zero;
-            else if (operation == "|") test = !a.zero || !b.zero;
-            else test = a.zero != b.zero;
-            break;
+            // Indexed bits and popcount results can both lack a fixed width.
+            auto x = a.value.numerator, y = b.value.numerator;
+            if (pi || fractional || !a.value.isInteger() || !b.value.isInteger() || x < 0 || y < 0) return null;
+            auto value = operation == "&" ? x & y : operation == "|" ? x | y : x ^ y;
+            return new Number(Rational(value, BigInt(1)));
         case "==": if (!sameUnit) return null; test = a.value == b.value; break;
         case "!=": if (!sameUnit) return null; test = a.value != b.value; break;
         case "<": if (!sameUnit) return null; test = a.value < b.value; break;

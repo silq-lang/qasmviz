@@ -2344,6 +2344,19 @@ if ((m[0] ++ m[2] ++ m[3]) == 2) { t q[11]; }
         self.assertEqual(report['expected-counts']['t-count'], {'numerator': 1, 'denominator': 4})
         self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 1, 'denominator': 8})
 
+    def test_popcount_bit_operations_on_widthless_integers(self):
+        source = HEADER + """qubit[10] q; x q[0:2]; bit[10] m = measure q;
+output int a; output int b; output int c;
+a = popcount(m) & 1; b = popcount(m) | 4; c = popcount(m) ^ 2;
+"""
+        result = json.loads(cli(source, '--run', '--json').stdout)
+        self.assertEqual(result['outputs'], {'a': 1, 'b': 7, 'c': 1})
+        source = HEADER + """qubit[11] q; h q[0:9]; bit[4] m = measure q[0:3];
+if ((popcount(m) & 3) == 2) { t q[10]; }
+"""
+        report = json.loads(cli(source, '--json').stdout)
+        self.assertEqual(report['expected-depths']['t-depth'], {'numerator': 3, 'denominator': 8})
+
     def test_wide_popcount_parity_shares_a_single_guard(self):
         source = HEADER + """qubit[258] q; h q[0:255]; bit[256] m = measure q[0:255];
 bit odd = popcount(m) % 2;
