@@ -192,7 +192,9 @@ private class Expander {
                 }
                 width += extent;
             } else if (stmt.constant && (stmt.type == Type.int_ || stmt.type == Type.uint_)) {
-                names[stmt.name].constantInteger = integerConstant(stmt.value, names);
+                auto binding = Name(stmt.name, stmt.type);
+                binding.constantInteger = integerConstant(stmt.value, names);
+                names[stmt.name] = binding;
             }
         }
         if (bounds.input != size_t.max && bounds.input > width)

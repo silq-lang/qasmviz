@@ -33,10 +33,11 @@ struct Input {
 
 final class Approximation {
     double epsilon;
-    const bool sqrtT, useCycloSynth;
+    const bool sqrtT, useCycloSynth, optimizeControls;
     private string[const(Input)[]] cache;
 
-    this(double epsilon, bool sqrtT, bool useCycloSynth) {
+    this(double epsilon, bool sqrtT, bool useCycloSynth, bool optimizeControls) {
+        this.optimizeControls = optimizeControls;
         this.epsilon = epsilon;
         this.sqrtT = sqrtT;
         this.useCycloSynth = sqrtT || useCycloSynth;

@@ -488,7 +488,7 @@ private class Frontend {
         this.options = options;
         result.sqrtT = options.sqrtT;
         inferGateValues = usesClassicalGateValues(program.statements);
-        if (options.cliffordT) approximation = new Approximation(options.epsilon, options.sqrtT, options.useCycloSynth);
+        if (options.cliffordT) approximation = new Approximation(options.epsilon, options.sqrtT, options.useCycloSynth, options.optimization != 0);
         scopes.length = 1;
         if (program.source.canFind('$')) collectPhysical(program.statements);
     }
@@ -5028,7 +5028,7 @@ private class Frontend {
 
     Approximation rotationApproximation(double epsilon) {
         if (auto cached = epsilon in rotationApproximations) return *cached;
-        auto synthesis = new Approximation(epsilon, options.sqrtT, options.useCycloSynth);
+        auto synthesis = new Approximation(epsilon, options.sqrtT, options.useCycloSynth, options.optimization != 0);
         rotationApproximations[epsilon] = synthesis;
         return synthesis;
     }
