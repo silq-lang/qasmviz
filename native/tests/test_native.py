@@ -891,6 +891,87 @@ broadcast = durationof({ delay[8ns] q[0]; h q; delay[7ns] q[1]; });
         self.assertGreater(result['routed']['value']['numerator'], 132)
         self.assertEqual(result['broadcast'], {'unit': 'ns', 'value': {'numerator': 32, 'denominator': 1}})
 
+    def test_independent_mcx_lowering(self):
+        wires = ' q[0],q[1],q[2],q[3];'
+        for spelling in ('ctrl(3) @ x', 'ctrl(2) @ cx', 'ctrl @ ccx', 'mcx', 'negctrl @ ctrl(2) @ x'):
+            src = HEADER + 'qubit[4] q; ' + spelling + wires
+            with self.subTest(gate=spelling):
+                out = cli(src, '--lower-mcx', '--dump').stdout
+                self.assertEqual(out.count('ccx '), 3)
+                for token in ('measure ', 'reset ', 'ctrl', 'mcx ', 'tdg ', 'h '):
+                    self.assertNotIn(token, out)
+                self.assertIn('--width', cli(src, '--lower-mcx', '--width=4', check=False).stderr)
+                rebased = cli(src, '--lower-mcx', '--cx-u', '--dump').stdout
+                self.assertIn('cx ', rebased)
+                self.assertNotIn('ccx ', rebased)
+        src = HEADER + 'gate mcx a,b,c,d { x d; } qubit[4] q; mcx' + wires
+        self.assertIn('x q[3];', cli(src, '--lower-mcx', '--dump').stdout)
+        src = HEADER + 'qubit[5] q; mcx' + wires
+        clean = cli(src, '--lower-mcx', '--width=5', '--input-width=4', '--dump').stdout
+        dirty = cli(src, '--lower-mcx', '--width=5', '--dump').stdout
+        self.assertEqual((clean.count('ccx '), dirty.count('ccx ')), (3, 4))
+        self.assertNotIn('scratch', clean + dirty)
+        for flag in ('--use-mbu', '--lower-mcx'):
+            self.assertIn('takes no value', cli(src, flag + '=0', check=False).stderr)
+
+    def test_mbu_opt_in_and_width(self):
+        def check(body, flags, expected):
+            report = json.loads(cli(HEADER + body, '--json', '--dump', '--cost', *flags).stdout)
+            self.assertEqual((report['width'], report['t-count']['upper'], report['measurements']['upper']), expected)
+            self.assertEqual(report['resets']['upper'], expected[2])
+            self.assertEqual(report['clbits'], int(expected[2] > 0))
+            self.assertEqual(report['qasm3'].count(' = measure '), expected[2])
+        gate = 'qubit[3] q; ccx q[0],q[1],q[2];'
+        for backend in ('--clifford-t', '--clifford-t-ext', '--clifford-st', '--clifford-st-ext'):
+            check(gate, [backend, '--width=4'], (3, 7, 0))
+            check(gate, [backend, '--use-mbu'], (4, 4, 1))
+            check(gate, [backend, '--use-mbu', '--width=3'], (3, 7, 0))
+        mcx = 'qubit[5] q; ctrl(4) @ x q[0],q[1],q[2],q[3],q[4];'
+        check(mcx, ['--clifford-t', '--lower-mcx'], (6, 23, 0))
+        check(mcx, ['--clifford-t', '--use-mbu'], (6, 19, 1))
+        check(mcx, ['--clifford-t', '--use-mbu', '--width=7'], (7, 15, 2))
+        check(mcx, ['--clifford-t', '--use-mbu', '--width=8'], (8, 12, 3))
+        out = cli(HEADER + mcx, '--lower-mcx', '--use-mbu', '--dump').stdout
+        self.assertEqual((out.count('ccx '), out.count('measure ')), (4, 1))
+        self.assertNotIn('tdg ', out)
+
+    def test_mbu_bit_is_private_and_hygienic(self):
+        src = HEADER + """qubit[3] q; bit __qasmviz_mbu;
+x q[1]; ccx q[0],q[1],q[2]; __qasmviz_mbu = measure q[1];"""
+        report = json.loads(cli(src, '--json', '--use-mbu', '--run', '--cost', '--dump').stdout)
+        self.assertEqual(report['clbits'], 2)
+        self.assertEqual(report['run']['clbits'], '1')
+        self.assertIn('bit __qasmviz__mbu;', report['qasm3'])
+        shots = json.loads(cli(src, '--json', '--use-mbu', '--shots=32', '--seed=1').stdout)
+        self.assertEqual(shots['counts'], {'1': 32})
+
+    def test_control_sharing_and_stopping_points(self):
+        def cost(body, *flags):
+            src = HEADER + 'qubit[6] q; ' + body
+            r = json.loads(cli(src, '--clifford-t', '--json', *flags).stdout)
+            return r['t-count']['upper'], r['measurements']['upper']
+        pair = 'ccx q[0],q[1],q[5]; {} ccx q[1],q[0],q[5];'
+        use = 't q[0]; cx q[5],q[2];'
+        self.assertEqual(cost(pair.format(use)), (9, 0))
+        self.assertEqual(cost(pair.format(use), '--use-mbu'), (9, 0))
+        for option in ('--input-width=5', '--output-width=5'):
+            self.assertEqual(cost(pair.format(use), '--use-mbu', option), (5, 1))
+        self.assertEqual(cost('reset q[5];' + pair.format(use), '--use-mbu'), (5, 1))
+        for fence in ('barrier q;', 'h q[0];', 'x q[5];', 'if (true) { z q[3]; }'):
+            self.assertEqual(cost(pair.format(fence)), (14, 0))
+        self.assertEqual(cost(pair.format('x q[4];')), (0, 0))
+        self.assertEqual(cost('ccx q[0],q[1],q[2]; ccx q[0],q[3],q[2];'), (7, 0))
+        self.assertEqual(cost('ccx q[0],q[1],q[2]; negctrl @ cx q[1],q[0],q[2];'), (0, 0))
+        self.assertEqual(cost('ctrl(2) @ y q[0],q[1],q[2]; ctrl(2) @ z q[1],q[0],q[3];'), (7, 0))
+        overlap = 'ctrl(3) @ x q[0],q[1],q[2],q[3]; {} ctrl(3) @ x q[4],q[1],q[0],q[5];'
+        self.assertEqual(cost(overlap.format('h q[2];'), '--width=7'), (22, 0))
+        # A write to the common control forces two separate ladders.
+        changed = HEADER + 'qubit[6] q; ' + overlap.format('h q[0];')
+        self.assertEqual(cli(changed, '--lower-mcx', '--dump').stdout.count('ccx '), 6)
+        self.assertEqual(cost(overlap.format('barrier q;'), '--width=7'), (30, 0))
+        self.assertEqual(cost(overlap.format('h q[2];'), '--use-mbu'), (18, 1))
+        self.assertEqual(cost(overlap.format('h q[2];'), '--use-mbu', '--width=8'), (12, 3))
+
     def test_toffoli_depth_and_parallel_conjunctions(self):
         def cost(k, *args):
             wires = ','.join(f'q[{i}]' for i in range(k+1))

@@ -504,6 +504,79 @@ h q[3]; sx q[2]; gphase(pi/11);
                                         text=True, capture_output=True, check=True).stdout
                 np.testing.assert_allclose(Operator(parse(output)).data, Operator(reference).data, atol=1e-12, rtol=0)
 
+    def test_shared_predicates_and_toffoli_basis(self):
+        header = 'OPENQASM 3.0; include "stdgates.inc"; '
+        cases = (
+            (4, 'ccx q[0],q[1],q[3]; t q[0]; cx q[3],q[2]; ccx q[1],q[0],q[3];', []),
+            (4, 'ctrl(2) @ y q[0],q[1],q[3]; ctrl(2) @ z q[1],q[0],q[2];', []),
+            (4, 'ccx q[0],q[1],q[2]; negctrl @ cx q[3],q[0],q[2];', []),
+            (4, 'ccx q[0],q[1],q[2]; negctrl @ cx q[1],q[0],q[2];', []),
+            (5, 'ctrl(3) @ x q[0],q[1],q[2],q[3]; ctrl(3) @ x q[1],q[2],q[0],q[4];', []),
+            (6, 'negctrl @ ctrl(2) @ y q[0],q[1],q[2],q[3]; h q[2]; '
+                'negctrl @ ctrl(2) @ z q[0],q[4],q[1],q[5];', ['--width=7']),
+            (6, 'ctrl(3) @ x q[0],q[1],q[2],q[3]; h q[0]; '
+                'ctrl(3) @ x q[4],q[1],q[0],q[5];', ['--width=7']),
+            (6, 'ctrl(5) @ x q[0],q[1],q[2],q[3],q[4],q[5];', ['--lower-mcx']),
+            (5, 'negctrl @ ctrl(2) @ x q[0],q[1],q[2],q[3];', ['--lower-mcx', '--width=5']),
+        )
+        for width, body, flags in cases:
+            with self.subTest(body=body, flags=flags):
+                src = header + f'qubit[{width}] q; ' + body
+                target = [] if '--lower-mcx' in flags else ['--clifford-t']
+                out = subprocess.check_output([BINARY, *target, *flags, '--dump'], input=src, text=True)
+                expected = Operator(parse(src)).data
+                actual = Operator(parse(out)).data[:, :2**width]
+                np.testing.assert_allclose(actual[:len(expected)], expected, atol=1e-12, rtol=0)
+                np.testing.assert_allclose(actual[len(expected):], 0, atol=1e-12, rtol=0)
+
+    def test_every_measured_and_branch(self):
+        from itertools import product
+
+        # Compare full linear maps, including relative phases and scratch
+        # rows. For each readout m the measure/reset pair is |0><m|.
+        def branch(circuit, outcomes):
+            result = Operator(np.eye(2**circuit.num_qubits))
+            readings = iter(outcomes)
+            for inst in circuit.data:
+                gate = inst.operation
+                wires = [circuit.find_bit(q).index for q in inst.qubits]
+                if gate.name == 'measure':
+                    bit = next(readings)
+                    measured = wires
+                    continue
+                if gate.name == 'reset':
+                    self.assertEqual(wires, measured)
+                    gate = Operator([[1-bit, bit], [0, 0]])
+                elif gate.name == 'if_else':
+                    if bit != gate.condition[1]:
+                        continue
+                    gate = Operator(gate.blocks[0])
+                result = result.compose(gate, qargs=wires)
+            return result.data
+
+        cases = (
+            (3, 3, 'ccx q[0],q[1],q[2];', [], 1),
+            (4, 3, 'ccx q[0],q[1],q[3]; t q[3]; cx q[3],q[2]; ccx q[1],q[0],q[3];',
+             ['--input-width=3'], 1),
+            (4, 4, 'negctrl @ ctrl(2) @ y q[0],q[1],q[2],q[3];', ['--width=6'], 2),
+            (5, 5, 'ctrl(4) @ x q[0],q[1],q[2],q[3],q[4];', [], 1),
+            (5, 5, 'ctrl(4) @ x q[0],q[1],q[2],q[3],q[4];', ['--lower-mcx'], 1),
+            (5, 5, 'ctrl(3) @ x q[0],q[1],q[2],q[3]; h q[2]; '
+                   'ctrl(3) @ z q[4],q[1],q[0],q[3];', ['--width=7'], 3),
+        )
+        for width, inputs, body, flags, count in cases:
+            src = f'OPENQASM 3.0; include "stdgates.inc"; qubit[{width}] q; ' + body
+            target = [] if '--lower-mcx' in flags else ['--clifford-t']
+            out = subprocess.check_output([BINARY, '--use-mbu', '--dump', *target, *flags], input=src, text=True)
+            circuit = parse(out)
+            self.assertEqual(circuit.count_ops()['measure'], count)
+            expected = Operator(parse(src)).data[:, :2**inputs] / np.sqrt(2**count)
+            for outcomes in product((0, 1), repeat=count):
+                with self.subTest(body=body, outcomes=outcomes):
+                    actual = branch(circuit, outcomes)[:, :2**inputs]
+                    np.testing.assert_allclose(actual[:len(expected)], expected, atol=1e-12, rtol=0)
+                    np.testing.assert_allclose(actual[len(expected):], 0, atol=1e-12, rtol=0)
+
     def test_clean_and_dirty_control_ladders_preserve_phase(self):
         # Compare every column for a dirty spectator, and every column
         # of the clean input subspace (including all scratch output rows).
