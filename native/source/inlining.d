@@ -424,7 +424,7 @@ private class Expander {
     // operation. CX fanout before and after it removes the old target
     // value, even when all target wires are entangled.
     size_t fanout(Statement[] statements, Name[string] names) {
-        if (!optimizeControls || statements.length < 2 || pool is null || !ancillaInsert) return 0;
+        if (!optimizeControls || pool is null || !ancillaInsert) return 0;
         string[] operands(Statement s) {
             if (s.op != Op.gate || s.annotations.length || s.arguments.length || s.size !is null ||
                 s.modifier.length || s.name in definitions || s.wires.length < 3) return null;
@@ -458,14 +458,30 @@ private class Expander {
             targets[next[$-1]] = true;
             others ~= next[$-1];
         }
-        if (!others.length) return 0;
-        countExpansion(statements[0].span, 2 * others.length);
+        auto target = statements[0].wires[$-1];
+        auto span = statements[0].span;
+        bool compute = pool.boundaryZero(target, position, true);
+        bool erase = !compute && pool.boundaryZero(target, position, false);
+        if (!others.length && !compute && !erase) return 0;
+        countExpansion(span, (compute || erase ? 1 : 2) * others.length);
         // The outer CNOTs can dirty a previously clean suffix wire.
-        reservedTargets = targets;
+        if (!compute) reservedTargets = targets;
         scope(exit) reservedTargets = null;
-        foreach (other; others) writeGate("cx", [], [first[$-1], other]);
-        emitGate(statements[0], names);
-        foreach_reverse (other; others) writeGate("cx", [], [first[$-1], other]);
+        if (!compute) foreach (other; others) writeGate("cx", [], [first[$-1], other]);
+
+        // On a zero target RCCX computes i^(ab)|ab>. Correct the phase
+        // with S-dagger or reverse that exact isometry for a clean exit.
+        void logicalAnd(string[] pair) {
+            countExpansion(span, 1);
+            if (erase) writeGate("s", [], [first[$-1]]);
+            relativeX(pair[0], pair[1], first[$-1], span);
+            if (compute) writeGate("sdg", [], [first[$-1]]);
+        }
+        if ((compute || erase) && first.length == 3) logicalAnd(first[0 .. 2]);
+        else if (!(compute || erase) || !withControls(first[0 .. $-1], span, false, &logicalAnd))
+            emitGate(statements[0], names);
+
+        if (!erase) foreach_reverse (other; others) writeGate("cx", [], [first[$-1], other]);
         return 1 + others.length;
     }
 

@@ -113,6 +113,18 @@ final class ScratchPool {
         return format!"%s[%s]"(reg.name, n.toLong());
     }
 
+    // Only for a single, direct operation on a literal target. An
+    // earlier (later) whole-register use also kills the entry (exit) fact.
+    bool boundaryZero(Reference operand, size_t position, bool atEntry) {
+        if (opaque || !literal(operand).length) return false;
+        auto reg = &registers[lookup[operand.name]];
+        if (reg.aliased) return false;
+        auto i = reg.indexed ? cast(size_t)integerLiteral(operand.index.text, operand.index.span).toLong() : 0;
+        auto use = reg.element.get(i, Lifetime.init);
+        if (atEntry) return reg.start + i >= input && position <= min(reg.whole.first, use.first);
+        return reg.start + i >= output && position >= max(reg.whole.last, use.last);
+    }
+
     string[] available(size_t position, size_t count, bool dirty = false, bool[string] excluded = null) {
         string[] result;
         if (opaque || !count) return result;
