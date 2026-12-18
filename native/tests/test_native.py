@@ -946,7 +946,7 @@ broadcast = durationof({ delay[8ns] q[0]; h q; delay[7ns] q[1]; });
         self.assertEqual(cost('if (true) { ' + gate + ' }', entry), 15)
         pair = 'ccx q[0],q[1],q[4]; cx q[4],q[2]; ccx q[0],q[1],q[4];'
         self.assertEqual(cost(pair, entry, exit_), 8)
-        self.assertEqual(cost(pair), 14)
+        self.assertEqual(cost(pair), 8)  # matched relative phases cancel even on a dirty target
         self.assertEqual(cost('ccx q[0],q[1],q[2]; ccx q[0],q[1],q[3];'), 7)
         self.assertEqual(cost('ccx q[0],q[1],q[2]; ccx q[0],q[1],q[3];', '--input-width=2'), 4)
         self.assertEqual(cost('ccx q[0],q[1],q[2]; barrier q; ccx q[0],q[1],q[3];'), 14)

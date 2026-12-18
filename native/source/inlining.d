@@ -58,11 +58,13 @@ Program expandDefinitions(Program program, size_t limit, size_t maxWidth, bool l
         foreach (stmt; program.statements)
             if (stmt.op == Op.extern_ && stmt.returnsValue) externResults[stmt.name] = true;
     bool repeatedCCX;
-    if (policy.optimizeControls) foreach (idx, s; program.statements)
-        if (idx && s.op == Op.gate && s.name == "ccx" && program.statements[idx-1].name == "ccx") {
-            repeatedCCX = true;
-            break;
+    if (policy.optimizeControls) {
+        bool seen;
+        foreach (s; program.statements) if (s.op == Op.gate && s.name == "ccx") {
+            if (seen) { repeatedCCX = true; break; }
+            seen = true;
         }
+    }
     if (policy.useMBU || policy.lowerMCX || bounds.specified || repeatedCCX || program.qasm2 ||
         needsExpansion(program.statements, legacyU, externResults, policy.optimizeControls && maxWidth != 0)) {
         auto expander = new Expander(program, limit, maxWidth, legacyU, externResults.length != 0, policy, bounds);
@@ -437,60 +439,142 @@ private class Expander {
         return result;
     }
 
-    // Adjacent X gates with identical controls need only one nonlinear
-    // operation. CX fanout before and after it removes the old target
-    // value, even when all target wires are entangled.
-    size_t fanout(Statement[] statements, Name[string] names) {
-        if (!(optimizeControls || useMBU) || pool is null || !ancillaInsert) return 0;
-        string[] operands(Statement s) {
-            if (s.op != Op.gate || s.annotations.length || s.arguments.length || s.size !is null ||
-                s.modifier.length || s.name in definitions || s.wires.length < 3) return null;
-            if (s.name == "ccx") {
-                if (s.wires.length != 3 || s.modifiers.length) return null;
-            } else if (s.name == "x") {
-                if (s.modifiers.length != 1 || s.modifiers[0].name != "ctrl") return null;
-                auto n = s.modifiers[0].parameter;
-                if (n is null || n.kind != ExprKind.integer || integerLiteral(n.text, n.span) != s.wires.length - 1)
-                    return null;
-            } else return null;
-            string[] result;
-            bool[string] seen;
-            foreach (operand; s.wires) {
-                auto w = pool.literal(operand);
-                if (!w.length || w in seen) return null;
-                seen[w] = true;
-                result ~= w;
-            }
-            return result;
+    // Literal, distinct scalar operands only. A leading ! marks a negative
+    // control (not a legal identifier). Never reorder the source operands.
+    struct Site {
+        string gate, target;
+        string[] controls;
+
+        bool pauli() { return gate == "x" || gate == "y" || gate == "z"; }
+        bool diagonal() { return ["z", "s", "sdg", "t", "tdg"].canFind(gate); }
+        bool reads(string wire) { return controls.canFind(wire) || controls.canFind("!" ~ wire); }
+        bool positive() { return !controls.canFind!(c => c[0] == '!'); }
+    }
+
+    Site site(Statement s) {
+        if (s.op != Op.gate || s.annotations.length || s.arguments.length || s.size !is null ||
+            s.name in definitions || !s.wires.length) return Site.init;
+        auto gate = s.name;
+        size_t arity = 1;
+        switch (gate) {
+            case "x", "y", "z", "h", "s", "sdg", "tdg", "t": break;
+            case "cx", "cy", "cz", "ch": gate = gate[1 .. $]; arity = 2; break;
+            case "ccx": gate = "x"; arity = 3; break;
+            case "mcx":
+                if (!lowerMCX) return Site.init;
+                gate = "x"; arity = 2; break;
+            default: return Site.init;
         }
-        auto first = operands(statements[0]);
-        if (!first.length) return 0;
+        string[] literals;
+        bool[string] seen;
+        foreach (operand; s.wires) {
+            auto w = pool.literal(operand);
+            if (!w.length || w in seen) return Site.init;
+            seen[w] = true;
+            literals ~= w;
+        }
+        size_t first;
+        auto mods = s.modifiers;
+        if (s.modifier.length) mods = [GateModifier(s.span, s.modifier)];
+        foreach (mod; mods) {
+            if (mod.name != "ctrl" && mod.name != "negctrl") return Site.init;
+            if (mod.parameter !is null && mod.parameter.kind != ExprKind.integer) return Site.init;
+            auto count = integerModifier(mod, null);
+            if (count <= 0 || count > literals.length - first) return Site.init;
+            foreach (_; 0 .. count) {
+                if (mod.name == "negctrl") literals[first] = "!" ~ literals[first];
+                ++first;
+            }
+        }
+        if (literals.length - first < arity || s.name != "mcx" && literals.length - first != arity)
+            return Site.init;
+        auto controls = literals[0 .. $-1];
+        controls.sort();
+        return Site(gate, literals[$-1], controls);
+    }
+
+    // RCCX differs from CCX by a diagonal on the three participating
+    // wires. The two discrepancies cancel across any block preserving
+    // their computational-basis values, even with an entangled target.
+    size_t sandwich(Statement[] statements, Name[string] names, Site first, Statement previous) {
+        if (!(optimizeControls || useMBU) || first.gate != "x" || first.controls.length != 2 || !first.positive) return 0;
+        auto start = position;
+        auto open = statements[0];
+        bool used;
+        foreach (i; 1 .. min(statements.length, 65)) {
+            auto next = site(statements[i]);
+            if (!next.gate.length) break;
+            if (next == first) {
+                auto target = open.wires[$-1];
+                bool clean = useMBU && (pool.boundaryZero(target, start, true) ||
+                    pool.boundaryZero(target, start + i, false) ||
+                    previous !is null && previous.op == Op.reset && previous.wires.length == 1 &&
+                    pool.literal(previous.wires[0]) == first.target);
+                auto step = AndStep(first.controls[0], first.controls[1], first.target);
+                void emit(bool undo) {
+                    if (!used) return; // The pair commutes through and cancels.
+                    if (clean) cleanAnd(step, open.span, undo);
+                    else relativeX(step.a, step.b, step.target, open.span);
+                }
+                emit(false);
+                block(statements[1 .. i], names, ReturnFrame.init, true, start);
+                emit(true);
+                return i + 1;
+            }
+            if (!next.diagonal && (next.target == first.target || first.reads(next.target))) break;
+            used |= next.target == first.target || next.reads(first.target);
+        }
+        return 0;
+    }
+
+    // Gates with identical controls need only one nonlinear operation.
+    // Conjugate additional Pauli targets into the X basis for CX fanout.
+    size_t fanout(Statement[] statements, Name[string] names, Site root) {
+        if (!root.pauli || root.controls.length < 2 ||
+            !(optimizeControls || useMBU) && (root.gate != "x" || root.controls.length == 2)) return 0;
+        auto first = root.controls ~ root.target;
         bool[string] targets;
         targets[first[$-1]] = true;
-        string[] others;
+        Site[] others;
         foreach (s; statements[1 .. $]) {
-            auto next = operands(s);
-            if (next.length != first.length || next[0 .. $-1] != first[0 .. $-1] ||
-                next[$-1] in targets) break;
-            targets[next[$-1]] = true;
-            others ~= next[$-1];
+            auto next = site(s);
+            if (!next.pauli || next.controls != root.controls || next.target in targets ||
+                !(optimizeControls || useMBU) && next.gate != "x") break;
+            targets[next.target] = true;
+            others ~= next;
         }
         // A positive control is unchanged by the whole group. Either
         // boundary can prove that the group acts as the identity.
-        foreach (ref control; statements[0].wires[0 .. $-1])
+        if (root.positive) foreach (ref control; statements[0].wires[0 .. $-1])
             if (pool.boundaryZero(control, position, true) ||
                 pool.boundaryZero(control, position + others.length, false)) return 1 + others.length;
         auto target = statements[0].wires[$-1];
         auto span = statements[0].span;
         bool compute = pool.boundaryZero(target, position, true);
         bool erase = !compute && pool.boundaryZero(target, position, false);
-        if (lowerMCX && first.length > 3) compute = erase = false;
+        if (!root.positive || root.gate != "x" || lowerMCX && first.length > 3) compute = erase = false;
         if (!others.length && !compute && !erase) return 0;
         countExpansion(span, (compute || erase ? 1 : 2) * others.length);
         // The outer CNOTs can dirty a previously clean suffix wire.
         if (!compute) reservedTargets = targets;
         scope(exit) reservedTargets = null;
-        if (!compute) foreach (other; others) writeGate("cx", [], [first[$-1], other]);
+        void basis(Site item, bool undo) {
+            if (item.gate == "x") return;
+            countExpansion(span, 1);
+            writeGate(item.gate == "z" ? "h" : undo ? "s" : "sdg", [], [item.target]);
+        }
+        // Rotate the pivot only around each fanout, keeping the original
+        // controlled action in its own basis.
+        void spread() {
+            basis(root, false);
+            foreach (other; others) {
+                basis(other, false);
+                writeGate("cx", [], [root.target, other.target]);
+                basis(other, true);
+            }
+            basis(root, true);
+        }
+        if (!compute) spread();
 
         // On a zero target RCCX computes i^(ab)|ab>. Correct the phase
         // with S-dagger or reverse that exact isometry for a clean exit.
@@ -520,21 +604,25 @@ private class Expander {
             if (compute) writeGate("s", [], wire);
         }
 
-        if (!erase) foreach_reverse (other; others) writeGate("cx", [], [first[$-1], other]);
+        if (!erase) spread();
         return 1 + others.length;
     }
 
-    void block(Statement[] statements, Name[string] active, ReturnFrame frame, bool top = false) {
+    void block(Statement[] statements, Name[string] active, ReturnFrame frame, bool top = false, size_t offset = 0) {
         Name[string] names = active.dup;
         bool[string] locals;
         size_t skip;
         foreach (idx, stmt; statements) {
             if (top) {
                 if (idx < skip) continue;
-                position = idx + 1;
+                position = offset + idx + 1;
                 borrowed = null;
-                if (stmt.op == Op.gate && (stmt.name == "ccx" || stmt.name == "x")) {
-                    auto groupSize = fanout(statements[idx .. $], names);
+                if (pool !is null && ancillaInsert && !remainingRegisters &&
+                    stmt.op == Op.gate && stmt.wires.length >= 3) {
+                    auto first = site(stmt);
+                    auto window = statements[idx .. $];
+                    auto groupSize = sandwich(window, names, first, idx ? statements[idx-1] : null);
+                    if (!groupSize) groupSize = fanout(window, names, first);
                     if (groupSize) {
                         skip = idx + groupSize;
                         continue;
