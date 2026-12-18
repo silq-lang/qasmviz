@@ -113,9 +113,10 @@ probabilities requiring more general algebraic values may remain unknown.
 
 ### Logical input, output and workspace
 
-The four Clifford targets accept three independent width options. Wire
-numbers follow global declaration order, with array elements in increasing
-index order. Widths count qubits across all registers.
+The four Clifford targets, `--lower-mcx` and `--use-mbu` accept three
+independent width options. Wire numbers follow global declaration order,
+with array elements in increasing index order. Widths count qubits across
+all registers.
 
 | Option | Meaning |
 | --- | --- |
@@ -126,8 +127,8 @@ index order. Widths count qubits across all registers.
 The first two options are **promises about the original circuit**. Each
 defaults independently to the full declared width. Zero is allowed. A
 smaller output width requires the suffix to be clean on every reachable
-exit. The compiler does not check this promise or reset, drop or renumber
-the suffix. A false promise can change the result. These options affect
+exit. The compiler trusts this promise and keeps the original wire
+numbering. A false promise can change the result. These options affect
 synthesis only. Ideal simulation and expected costs still use zero inputs.
 The usual swap pre-pass on Clifford targets now preserves arbitrary inputs
 unless a permutation affects only a promised zero input suffix.
@@ -144,13 +145,13 @@ ctrl(4) @ x data[0],data[1],data[2],data[3],data[4];
 `--clifford-t` can borrow `work` in an arbitrary state and restore it,
 using 38 T gates. With `--input-width=5`, the clean construction uses
 23 T gates. Both circuits have width six. If the source has no `work`
-declaration, `--width=6` permits adding one clean wire. Omitting
-`--width` never allocates additional wires for control synthesis.
+declaration, `--width=6` permits adding one clean wire. With neither explicit
+lowering option below, omitting `--width` keeps the declared width.
 
 The compiler borrows a promised clean wire before its first use or after
 its last use. It also uses a clean target directly for supported top-level
 controlled X gates. For example, computing a Toffoli into a zero wire or
-erasing it at a promised clean exit costs four T gates. Top-level
+erasing it unitarily at a promised clean exit costs four T gates. Top-level
 statements define conservative use intervals, so a loop or branch counts
 as a single region. Dynamic indexing can extend the interval to the whole
 register. Aliased registers are excluded from borrowing. Logical width
@@ -158,22 +159,91 @@ options require statically sized, declared qubits.
 
 ### Controlled gates
 
-At optimization levels 1 through 3, a full Toffoli uses seven T gates
-in three T layers and seven CX gates. Consecutive literal X operations
-with identical positive controls and distinct targets can share one
-controlled X. For k ≥ 3 controls the compiler prefers a balanced tree
-with k−2 clean wires, then a one-clean-wire construction using
+By default, control lowering is unitary. At optimization levels 1 through
+3, each Clifford target uses seven T gates in three T layers and seven CX
+gates for a full Toffoli. For k ≥ 3 controls the compiler prefers a balanced
+tree with k−2 clean wires, then a one-clean-wire construction using
 [conditionally clean controls](https://arxiv.org/abs/2407.17966).
-Both use 8k−9 T gates for an arbitrary X target before any further
+Both use 8k−9 T gates for an arbitrary X target before further
 simplification. With only a spectator of unknown state, a pair of
-conditional toggles cancels its initial value. These optimizations
-introduce no measurements, resets or feedback.
+conditional toggles cancels its initial value.
 
 Without workspace, general controlled phases split into a rotation
 and a phase on the controls. Pairs of relative-phase flips preserve
 the conditional phase. A multiply controlled X on an arbitrary target
 can still require approximation, subject to the local `--eps` budget.
-`--opt=0` retains the original control decompositions for comparisons.
+For the original control decompositions, use `--opt=0` with neither
+of the following explicit lowering options.
+
+#### Independent lowering options
+
+- `--lower-mcx` reduces X gates with more than two controls to a
+  Toffoli-based circuit. Use it alone for a CCX-level dump, or combine
+  it with a target to continue lowering. It accepts `ctrl(3) @ x`,
+  `ctrl(2) @ cx`, `ctrl @ ccx`, negative controls and the variadic
+  shorthand `mcx a,b,c,t`. A user definition of `mcx` takes precedence.
+  Under a tight cap it can borrow an arbitrary spectator, including a
+  live wire for a direct scalar gate, and restore its state. If no
+  suitable wire exists, the command reports a width error.
+- `--use-mbu` permits measurement-based uncomputation. On a clean
+  temporary wire, compute the AND, use it, then apply H, measure,
+  reset and apply CZ to its two inputs if the outcome is one. This
+  cancels the projection phase on either outcome. Dirty spectators
+  and conditionally clean data are always restored coherently. Without
+  suitable clean space a Toffoli stays unitary. With both options and
+  no Clifford target, the forward AND remains a literal CCX.
+- Either option permits **one** extra reusable clean qubit by default.
+  Set `--width` to the declared width to prevent growth, or raise it
+  to permit a wider tree. The compiler prefers available clean input
+  or output suffix wires. It declares scratch only when used.
+
+For the four-control example above, omit the `work` declaration and
+save the five-wire circuit as `example.qasm`.
+
+```sh
+qasmviz --lower-mcx --dump example.qasm
+qasmviz --lower-mcx --use-mbu --dump example.qasm
+qasmviz --clifford-t --use-mbu --width=8 --cost example.qasm
+```
+
+| Clifford+T options | Width | T gates | Added measurements |
+| --- | ---: | ---: | ---: |
+| `--lower-mcx` | 6 | 23 | 0 |
+| `--use-mbu` | 6 | 19 | 1 |
+| `--use-mbu --width=7` | 7 | 15 | 2 |
+| `--use-mbu --width=8` | 8 | 12 | 3 |
+
+With k−1 clean wires, a full measured tree uses 4(k−1) T gates and
+k−1 measurements. Feedback and reset contribute to the depth. One
+fresh classical bit is reused for corrections. It appears in the
+resource count and exported QASM. In the same invocation, `--run`
+and `--shots` omit it from user bit strings. Reading the dump as a
+new input treats that declaration as an ordinary classical bit.
+
+#### Sharing controls
+
+The compiler recognizes top-level gates on distinct literal scalar
+operands, including reordered controls and matching negative controls.
+It can fan out a single controlled Pauli to multiple targets, move it
+past independent gates and combine two predicates on the same target
+using XOR. For example, `ccx a,b,t` followed by `ccx a,c,t` needs just
+one Toffoli and two CX gates to form and undo the parity of b and c.
+
+Within a lookahead of 64 statements it can also share part of a control
+set across X, Y and Z operations. For example,
+
+```qasm
+ctrl(3) @ x a,b,c,t;
+h c;
+ctrl(3) @ x d,b,a,u;
+```
+
+can compute `a AND b` once, keep the order of both actions and the H,
+and erase the shared result once. A matching pair of Toffolis around
+read-only uses can use inverse relative phases even on an arbitrary
+target. Measuring that target requires a proof of cleanliness, such as
+a boundary promise or an immediately preceding reset. Barriers, unknown
+operations and nonliteral operands stop the search.
 
 ## Test
 
