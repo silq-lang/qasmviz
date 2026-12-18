@@ -96,6 +96,10 @@ struct Wire {
     string text;
 }
 
+bool sqrtTGate(string name) { return name == "st" || name == "stdg"; }
+
+enum sqrtTWeight = 3;
+
 struct Primitive {
     string name;
     Wire[] wires;

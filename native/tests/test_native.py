@@ -1697,6 +1697,27 @@ qubit q; int v = select(1); if (v == 7) { x q; }"""
                             self.assertEqual(a['basis'], b['basis'])
                             self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']))
 
+    def test_sqrt_t_scheduling_tracks_parallel_critical_paths(self):
+        source = HEADER + 'qubit[2] q; t q[0]; p(-pi/8) q[1]; cx q[1],q[0]; t q[0];'
+        report = json.loads(cli(source, '--clifford-st', '--json').stdout)
+        for name, total, depth in [('t', 2, 2), ('st', 1, 1), ('weighted-t', 5, 4)]:
+            self.assertEqual(report[name + '-count'], {'lower': total, 'upper': total})
+            self.assertEqual(report[name + '-depth'], depth)
+        raw = json.loads(cli(HEADER + 'qubit q; t q;', '--clifford-t', '--json').stdout)
+        self.assertNotIn('st-count', raw)
+        self.assertNotIn('weighted-t-depth', raw)
+
+    def test_sqrt_t_feedback_counts_join_before_weighting_bounds(self):
+        source = HEADER + """qubit[3] q; h q[0]; bit c = measure q[0];
+if (c) { p(pi/8) q[1]; } else { t q[2]; }
+"""
+        report = json.loads(cli(source, '--clifford-st-ext', '--json').stdout)
+        self.assertEqual(report['weighted-t-count'], {'lower': 1, 'upper': 3})
+        for name, denominator in [('st', 2), ('t', 2), ('weighted-t', 1)]:
+            value = {'numerator': 2 if name == 'weighted-t' else 1, 'denominator': denominator}
+            self.assertEqual(report['expected-counts'][name + '-count'], value)
+            self.assertEqual(report['expected-depths'][name + '-depth'], value)
+
     def test_sqrt_t_target_validation(self):
         for other in ('--clifford-t', '--cx-u', '--clifford-st-ext'):
             self.assertIn('at most one target', cli('', '--clifford-st', other, check=False).stderr)

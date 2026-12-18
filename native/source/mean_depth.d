@@ -662,7 +662,7 @@ Rational* expectedDepth(ScheduleNode[] nodes, FeedbackResult feedback,
             if (!(layer.metrics & (1U << metric))) continue;
             Depth[] incoming;
             foreach (wire; layer.wires) incoming ~= state.get(wire, zero);
-            auto finish = expressions.add(expressions.latest(incoming), cast(long) layer.work[metric]);
+            auto finish = expressions.add(expressions.latest(incoming), cast(long) layer.weight(metric));
             foreach (wire; layer.wires) state[wire] = finish;
         }
         return true;

@@ -1,9 +1,10 @@
 module schedule;
 
-import gates : Primitive;
+import gates : Primitive, sqrtTWeight;
 import std.algorithm : max, min;
 
-enum Metric : size_t { logical, t, two }
+enum Metric : size_t { logical, t, two, st, weightedT }
+private alias Times = ulong[Metric.max + 1];
 enum LayerKind { gates, measure, reset, fence, choice, copy }
 
 enum guardWidthLimit = 4;
@@ -12,10 +13,17 @@ struct Layer {
     size_t[] wires;
     ulong[3] work;
     bool unknownT;
-    ubyte metrics = 0b111;
+    ubyte metrics = 0b11111;
+    bool sqrtT;
 
-    static Layer operation(size_t[] wires, ulong tWeight, bool tUnknown = false) {
-        return Layer(wires, [1, tWeight, cast(ulong)(wires.length == 2)], tUnknown);
+    ulong weight(size_t metric) const {
+        if (metric == Metric.st) return sqrtT;
+        if (metric == Metric.weightedT) return work[Metric.t] + sqrtTWeight * sqrtT;
+        return work[metric];
+    }
+
+    static Layer operation(size_t[] wires, ulong tWeight, bool tUnknown = false, bool sqrtT = false) {
+        return Layer(wires, [1, tWeight, cast(ulong)(wires.length == 2)], tUnknown, 0b11111, sqrtT);
     }
 }
 
@@ -52,7 +60,7 @@ final class ScheduleNode {
 }
 
 struct Clock {
-    private ulong[3][size_t] qubits, bits;
+    private Times[size_t] qubits, bits;
     bool unknownT;
 
     Clock copy() {
@@ -64,13 +72,13 @@ struct Clock {
     }
 
     void apply(Layer layer) {
-        ulong[3] finish;
+        Times finish;
         unknownT |= layer.unknownT;
-        foreach (wire; layer.wires) mergeMax(finish, qubits.get(wire, ulong[3].init));
-        foreach (i; 0 .. finish.length) finish[i] += layer.work[i];
+        foreach (wire; layer.wires) mergeMax(finish, qubits.get(wire, Times.init));
+        foreach (i; 0 .. finish.length) finish[i] += layer.weight(i);
         foreach (wire; layer.wires) {
-            auto previous = qubits.get(wire, ulong[3].init);
-            foreach (i; 0 .. 3)
+            auto previous = qubits.get(wire, Times.init);
+            foreach (i; 0 .. Times.length)
                 if (layer.metrics & (1U << i)) previous[i] = finish[i];
             qubits[wire] = previous;
         }
@@ -81,42 +89,42 @@ struct Clock {
     }
 
     void sync(size_t[] wires, size_t[] guard) {
-        ulong[3] ready;
-        foreach (key; guard) mergeMax(ready, bits.get(key, ulong[3].init));
+        Times ready;
+        foreach (key; guard) mergeMax(ready, bits.get(key, Times.init));
         foreach (wire; wires) {
-            auto prior = qubits.get(wire, ulong[3].init);
+            auto prior = qubits.get(wire, Times.init);
             mergeMax(prior, ready);
             qubits[wire] = prior;
         }
     }
 
     void copyBits(size_t[] source, size_t[] target, bool freshStorage = false) {
-        ulong[3] ready;
-        foreach (key; source) mergeMax(ready, bits.get(key, ulong[3].init));
-        if (!freshStorage) foreach (key; target) mergeMax(ready, bits.get(key, ulong[3].init));
+        Times ready;
+        foreach (key; source) mergeMax(ready, bits.get(key, Times.init));
+        if (!freshStorage) foreach (key; target) mergeMax(ready, bits.get(key, Times.init));
         foreach (key; target) bits[key] = ready;
     }
 
     void copyCells(size_t[][] sources, size_t[] targets) {
-        auto times = new ulong[3][targets.length];
+        auto times = new Times[targets.length];
         foreach (i, ref ready; times) {
-            ready = bits.get(targets[i], ulong[3].init);
-            foreach (source; sources[i]) mergeMax(ready, bits.get(source, ulong[3].init));
+            ready = bits.get(targets[i], Times.init);
+            foreach (source; sources[i]) mergeMax(ready, bits.get(source, Times.init));
         }
         foreach (i, target; targets) bits[target] = times[i];
     }
 
     void measure(size_t wire, size_t[] keys, ulong depth = 1) {
-        auto ready = qubits.get(wire, ulong[3].init);
-        foreach (key; keys) mergeMax(ready, bits.get(key, ulong[3].init));
+        auto ready = qubits.get(wire, Times.init);
+        foreach (key; keys) mergeMax(ready, bits.get(key, Times.init));
         ready[Metric.logical] += depth;
         qubits[wire] = ready;
         foreach (key; keys) bits[key] = ready;
     }
 
     void capture(size_t[] wires, size_t key) {
-        auto ready = bits.get(key, ulong[3].init);
-        foreach (wire; wires) mergeMax(ready, qubits.get(wire, ulong[3].init));
+        auto ready = bits.get(key, Times.init);
+        foreach (wire; wires) mergeMax(ready, qubits.get(wire, Times.init));
         bits[key] = ready;
     }
 
@@ -151,15 +159,15 @@ struct Clock {
                     Clock alternative;
                     foreach (wire; node.wires) alternative.qubits[wire] = qubits[wire];
                     foreach (key; node.branchKeys)
-                        alternative.bits[key] = bits.get(key, ulong[3].init);
+                        alternative.bits[key] = bits.get(key, Times.init);
                     alternative.visit(node.no, upper, measurementDepth);
                     visit(node.yes, upper, measurementDepth);
                     unknownT |= alternative.unknownT;
-                    void merge(ref ulong[3][size_t] state, ulong[3][size_t] other, size_t[] keys) {
+                    void merge(ref Times[size_t] state, Times[size_t] other, size_t[] keys) {
                         foreach (key; keys) {
-                            auto selected = state.get(key, ulong[3].init);
-                            auto competing = other.get(key, ulong[3].init);
-                            foreach (i; 0 .. 3)
+                            auto selected = state.get(key, Times.init);
+                            auto competing = other.get(key, Times.init);
+                            foreach (i; 0 .. Times.length)
                                 selected[i] = upper ? max(selected[i], competing[i]) : min(selected[i], competing[i]);
                             state[key] = selected;
                         }
@@ -171,13 +179,13 @@ struct Clock {
         }
     }
 
-    ulong[3] peak() const {
-        ulong[3] result;
+    Times peak() const {
+        Times result;
         foreach (ready; qubits) mergeMax(result, ready);
         return result;
     }
 }
 
-private void mergeMax(ref ulong[3] destination, ulong[3] source) {
+private void mergeMax(ref Times destination, Times source) {
     foreach (i; 0 .. destination.length) destination[i] = max(destination[i], source[i]);
 }

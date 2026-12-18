@@ -1,6 +1,7 @@
 module frontend;
 
 import approximation : Approximation;
+import gates : sqrtTGate, sqrtTWeight;
 import array_views : ArrayAxis, ArraySection, IndexSpan;
 import basis_facts : diagonal;
 import feedback : FeedbackResult, analyzeFeedback, traceReadouts;
@@ -50,7 +51,7 @@ struct Bound {
 struct Result {
     string qasm, qasm2, diagram;
     size_t width, clbits;
-    bool dynamic;
+    bool dynamic, sqrtT;
     JSONValue run;
     Bound[string] counts;
     JSONValue[string] expectations, expectedDepths;
@@ -65,9 +66,10 @@ struct Result {
             result["width"] = JSONValue(width);
             result["clbits"] = JSONValue(clbits);
             JSONValue[string] depths;
-            foreach (metric; ["depth", "t-depth", "2q-depth", "mcm-depth"]) {
+            foreach (metric; ["depth", "t-depth", "2q-depth", "st-depth", "weighted-t-depth", "mcm-depth"]) {
                 auto interval = metric in depthBounds;
                 if (metric == "mcm-depth" && interval is null) continue;
+                if (!sqrtT && (metric == "st-depth" || metric == "weighted-t-depth")) continue;
                 const fixed = interval !is null && !interval.unknownUpper && interval.lower == interval.upper;
                 result[metric] = fixed ? JSONValue(interval.lower) : JSONValue(null);
                 if (interval !is null) depths[metric] = interval.json();
@@ -90,7 +92,11 @@ struct Result {
         return JSONValue(result);
     }
 
-    static immutable metrics = ["gate-count", "t-count", "cx-count", "2q-count", "measurements", "resets", "delays"];
+    const(string)[] metrics() const {
+        static immutable names = ["gate-count", "t-count", "cx-count", "2q-count", "measurements",
+                                  "resets", "delays", "st-count", "weighted-t-count"];
+        return sqrtT ? names : names[0 .. $-2];
+    }
 }
 
 private enum TimingUnit { none, ns, dt }
@@ -476,6 +482,7 @@ private class Frontend {
     this(Program program, Options options) {
         this.program = program;
         this.options = options;
+        result.sqrtT = options.sqrtT;
         inferGateValues = usesClassicalGateValues(program.statements);
         if (options.cliffordT) approximation = new Approximation(options.epsilon, options.sqrtT);
         scopes.length = 1;
@@ -778,7 +785,7 @@ private class Frontend {
 
     static long primitiveT(Primitive primitive) {
         if (primitive.name == "t" || primitive.name == "tdg") return 1;
-        if (primitive.name == "st" || primitive.name == "stdg") return 0;
+        if (sqrtTGate(primitive.name)) return 0;
         if (primitive.name == "gphase" || cliffordNames.canFind(primitive.name)) return 0;
         double[] angles;
         auto p = primitive.parameters;
@@ -807,7 +814,7 @@ private class Frontend {
     }
 
     string primitiveLabel(Primitive primitive) {
-        if (primitive.name == "st" || primitive.name == "stdg")
+        if (sqrtTGate(primitive.name))
             return "p(" ~ unshadowedPhase(primitive.name == "st" ? "pi / 8" : "-pi / 8") ~ ")";
         if (!primitive.parameters.length) return primitive.name;
         string[] arguments;
@@ -6108,6 +6115,11 @@ private class Frontend {
                 add(counts, "t-count", 0);
                 counts["t-count"].unknownUpper = true;
             } else if (weight) add(counts, "t-count", cast(ulong) weight);
+            if (options.sqrtT) {
+                if (sqrtTGate(name)) add(counts, "st-count", 1);
+                if (weight || sqrtTGate(name)) add(counts, "weighted-t-count",
+                    sqrtTGate(name) ? sqrtTWeight : cast(ulong)weight);
+            }
             addGate(counts, name, operands.length, 1);
             addedGates = true;
             if (nonstandardCliffords.canFind(name) || namedTargetGates.canFind(name)) definitionsNeeded[name] = true;
@@ -6155,12 +6167,20 @@ private class Frontend {
         }
         auto t = result.counts.get("t-count", Bound.init);
         auto two = result.counts.get("2q-count", Bound.init);
+        if (options.sqrtT) foreach (prefix; ["st", "weighted-t"]) {
+            auto bound = result.counts.get(prefix ~ "-count", Bound.init);
+            if (!serial) bound.lower = 0;
+            if (prefix ~ "-depth" !in result.depthBounds) result.depthBounds[prefix ~ "-depth"] = bound;
+        }
         if (!serial) total.lower = t.lower = two.lower = 0;
         foreach (name, bound; ["depth": total, "t-depth": t, "2q-depth": two])
             if (name !in result.depthBounds) result.depthBounds[name] = bound;
     }
 
-    static immutable depthNames = ["depth", "t-depth", "2q-depth"];
+    const(string)[] depthNames() const {
+        static immutable names = ["depth", "t-depth", "2q-depth", "st-depth", "weighted-t-depth"];
+        return options.sqrtT ? names : names[0 .. 3];
+    }
 
     size_t[] guardBits(Expr expression, Shot shot) {
         size_t[] result;
@@ -6280,7 +6300,7 @@ private class Frontend {
             foreach (wire; primitive.wires) wires ~= wire.id;
             auto cost = primitiveT(primitive);
             auto weight = cost < 0 ? 0UL : cast(ulong) cost;
-            layers ~= targeted ? Layer.operation(wires, weight, cost < 0) : Layer(wires, [0, weight, 0], false, 0b010);
+            layers ~= targeted ? Layer.operation(wires, weight, cost < 0, sqrtTGate(primitive.name)) : Layer(wires, [0, weight, 0], false, 0b010);
         }
         return layers;
     }
@@ -7131,6 +7151,11 @@ private class Frontend {
                                 auto cost = primitiveT(operation);
                                 if (cost < 0) node.unknownT = true;
                                 else node.counts["t-count"] += cast(ulong) cost;
+                                if (options.sqrtT) {
+                                    if (sqrtTGate(operation.name)) ++node.counts["st-count"];
+                                    node.counts["weighted-t-count"] += sqrtTGate(operation.name) ?
+                                        sqrtTWeight : cast(ulong)cost;
+                                }
                             }
                             if (cliffordT) {
                                 node.diagonalEffect = exactControlledPhase(stmt, arguments.angles);
@@ -7314,7 +7339,7 @@ private class Frontend {
     void attachFeedbackCounts(FeedbackResult streamed) {
         auto report = ["initial-state": JSONValue("zero")];
         JSONValue[string] gates;
-        foreach (metric; Result.metrics) {
+        foreach (metric; result.metrics) {
             Rational* cost = streamed.counts.get(metric, new Rational(0));
             report[metric] = cost is null ? JSONValue(null) : fraction(Quadratic(1) * *cost);
         }
@@ -7389,7 +7414,8 @@ private class Frontend {
                 sumWeight = sumWeight + probability.rational;
                 sumRoot = sumRoot + probability.root;
                 if (!serial && !depthUnavailable) {
-                    foreach (i, depth; shot.clock.peak()) {
+                    auto peaks = shot.clock.peak();
+                    foreach (i, depth; peaks[0 .. depthNames.length]) {
                         auto key = "depth:" ~ depthNames[i];
                         sums[key] = sums.get(key, Quadratic(0)) + probability * Rational(cast(long) depth);
                     }
@@ -7407,7 +7433,7 @@ private class Frontend {
             auto expected = ["initial-state": JSONValue("zero")];
             bool exact = true;
             JSONValue[string] gates;
-            foreach (metric; Result.metrics) {
+            foreach (metric; result.metrics) {
                 auto value = fraction(sums.get(metric, Quadratic(0)));
                 if (value.isNull) value = result.expectations.get(metric, value);
                 exact &= !value.isNull;
@@ -7435,6 +7461,10 @@ private class Frontend {
                                       sums.get("resets", Quadratic(0)) + sums.get("delays", Quadratic(0));
                 sums["depth:t-depth"] = sums.get("t-count", Quadratic(0));
                 sums["depth:2q-depth"] = Quadratic(0);
+                if (options.sqrtT) {
+                    sums["depth:st-depth"] = sums.get("st-count", Quadratic(0));
+                    sums["depth:weighted-t-depth"] = sums.get("weighted-t-count", Quadratic(0));
+                }
             }
             foreach (i, name; depthNames) {
                 auto interval = name in result.depthBounds;
@@ -8535,7 +8565,14 @@ private class Frontend {
                     size_t[] actual;
                     foreach (wire; primitive.wires) actual ~= wire.id;
                     shot.exact.gate(primitive.name, actual);
-                    if (cliffordT) countGate(shot, primitive.name, actual.length);
+                    if (cliffordT) {
+                        countGate(shot, primitive.name, actual.length);
+                        if (options.sqrtT) {
+                            if (sqrtTGate(primitive.name)) ++shot.counts["st-count"];
+                            shot.counts["weighted-t-count"] += sqrtTGate(primitive.name) ?
+                                sqrtTWeight : cast(ulong)primitiveT(primitive);
+                        }
+                    }
                     else if (primitive.name == "t" || primitive.name == "tdg") ++shot.counts["t-count"];
                 }
                 if (!cliffordT) countGate(shot, stmt.name, wires.length, false);

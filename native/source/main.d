@@ -286,17 +286,17 @@ private void printCosts(ref Result result) {
         auto breakdown = (*gateSummary)["breakdown"].str;
         rows ~= Row("gates", breakdown.length ? view ~ "  (" ~ breakdown ~ ")" : view);
     }
-    foreach (name; Result.metrics)
+    foreach (name; result.metrics)
         if ((name != "gate-count" || gateSummary is null) && (name != "delays" || name in result.counts))
             rows ~= metric(name, result.counts.get(name, Bound.init), name in result.expectations);
     if (auto value = "mcm-count" in result.counts) rows ~= metric("mcm-count", *value, null);
-    foreach (name; ["depth", "t-depth", "2q-depth", "mcm-depth"])
+    foreach (name; ["depth", "t-depth", "2q-depth", "st-depth", "weighted-t-depth", "mcm-depth"])
         if (auto depth = name in result.depthBounds) rows ~= metric(name, *depth, name in result.expectedDepths);
     auto details = result.staticDetails.keys;
     details.sort();
     foreach (name; details) {
         auto value = result.staticDetails[name];
-        if (value.type != JSONType.uinteger || Result.metrics.canFind(name) || name in result.depthBounds) continue;
+        if (value.type != JSONType.uinteger || result.metrics.canFind(name) || name in result.depthBounds) continue;
         rows ~= Row(name, format!"%s"(value.uinteger));
     }
     if (auto rotations = "rotations" in result.staticDetails) {
