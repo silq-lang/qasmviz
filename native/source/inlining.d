@@ -1,6 +1,7 @@
 module inlining;
 
 import syntax;
+import scratch : Boundaries, ScratchPool;
 import conjunction : AndStep, ControlPair, reduceControls;
 import array_views : ArrayAxis, ArraySection, IndexSpan;
 import classical : integerLiteral, integerPower;
@@ -42,15 +43,17 @@ private bool needsExpansion(Statement[] statements, bool legacyU, bool[string] e
     return false;
 }
 
-Program expandDefinitions(Program program, size_t limit, size_t maxWidth, bool legacyU, bool specialize, bool optimizeControls, bool sqrtT) {
+Program expandDefinitions(Program program, size_t limit, size_t maxWidth, bool legacyU, bool specialize,
+                          bool optimizeControls, bool sqrtT, ref Boundaries bounds) {
     bool[string] externResults;
     if (specialize)
         foreach (stmt; program.statements)
             if (stmt.op == Op.extern_ && stmt.returnsValue) externResults[stmt.name] = true;
-    if (program.qasm2 || optimizeControls && maxWidth && program.statements.canFind!(
+    if (bounds.specified || program.qasm2 || optimizeControls && maxWidth && program.statements.canFind!(
             s => s.op == Op.gate && (s.modifier.length || ["cp", "cu1", "cphase"].canFind(s.name))) ||
         needsExpansion(program.statements, legacyU, externResults))
-        return parse(new Expander(program, limit, maxWidth, legacyU, externResults.length != 0, optimizeControls, sqrtT).run());
+        return parse(new Expander(program, limit, maxWidth, legacyU, externResults.length != 0,
+                                  optimizeControls, sqrtT, bounds).run());
     return program;
 }
 
@@ -137,13 +140,17 @@ private class Expander {
     string prefix = "__qasmviz_";
     size_t nextName, limit, generated;
     size_t spareWidth, usedAncillas, ancillaInsert, remainingRegisters;
+    ScratchPool pool;
+    size_t position;
+    string[] borrowed;
     Definition[string] definitions;
     bool[Statement] retained;
     RetainedGate[] retainedGates;
     string[] callStack;
     typeof(appender!string()) source;
 
-    this(Program program, size_t limit, size_t maxWidth, bool legacyU, bool specializeExternAngles, bool optimizeControls, bool sqrtT) {
+    this(Program program, size_t limit, size_t maxWidth, bool legacyU, bool specializeExternAngles,
+         bool optimizeControls, bool sqrtT, ref Boundaries bounds) {
         this.optimizeControls = optimizeControls;
         this.sqrtT = sqrtT;
         this.program = program;
@@ -152,10 +159,13 @@ private class Expander {
         this.specializeExternAngles = specializeExternAngles;
         while (program.source.canFind(prefix)) prefix ~= "_";
         source = appender!string();
-        if (maxWidth && !program.source.canFind('$')) setSpareWidth(maxWidth);
+        if (program.source.canFind('$')) {
+            if (bounds.specified) throw new Exception("logical widths require declared qubits");
+        } else if (maxWidth || bounds.specified) setSpareWidth(maxWidth, bounds);
     }
 
-    void setSpareWidth(size_t maxWidth) {
+    void setSpareWidth(size_t maxWidth, ref Boundaries bounds) {
+        if (bounds.specified && optimizeControls) pool = new ScratchPool;
         Name[string] names;
         size_t width;
         foreach (stmt; program.statements) {
@@ -163,13 +173,26 @@ private class Expander {
             if (stmt.type == Type.qubit) {
                 ++remainingRegisters;
                 auto size = stmt.size is null ? new BigInt(1) : integerConstant(stmt.size, names);
-                if (size is null || *size <= 0 || *size > maxWidth - width) return;
-                width += cast(size_t)size.toLong();
+                if (size is null || *size <= 0 || *size > int.max) {
+                    if (bounds.specified) throw new Diagnostic(stmt.span, "logical widths require static register sizes");
+                    return;
+                }
+                auto extent = cast(size_t)size.toLong();
+                if (pool !is null) {
+                    pool.add(stmt.name, width, extent, stmt.size !is null);
+                    bounds.extents[stmt.name] = extent;
+                }
+                width += extent;
             } else if (stmt.constant && (stmt.type == Type.int_ || stmt.type == Type.uint_)) {
                 names[stmt.name].constantInteger = integerConstant(stmt.value, names);
             }
         }
-        spareWidth = maxWidth - width;
+        if (bounds.input != size_t.max && bounds.input > width)
+            throw new Exception(format!"--input-width exceeds the declared width of %s"(width));
+        if (bounds.output != size_t.max && bounds.output > width)
+            throw new Exception(format!"--output-width exceeds the declared width of %s"(width));
+        if (pool !is null) pool.analyze(program, bounds);
+        if (maxWidth > width) spareWidth = maxWidth - width;
     }
 
     string run() {
@@ -193,11 +216,17 @@ private class Expander {
 
     string ancillaName() const { return prefix ~ "scratch"; }
 
-    string ancilla(size_t index) const { return format!"%s[%s]"(ancillaName, index); }
+    string ancilla(size_t index) const {
+        if (index < borrowed.length) return borrowed[index];
+        return format!"%s[%s]"(ancillaName, index - borrowed.length);
+    }
 
     bool reserveAncillas(size_t count) {
-        if (!ancillaInsert || remainingRegisters || count > spareWidth) return false;
-        if (count > usedAncillas) usedAncillas = count;
+        if (!ancillaInsert || remainingRegisters) return false;
+        if (pool !is null && borrowed.length < count) borrowed = pool.available(position, count);
+        auto added = count > borrowed.length ? count - borrowed.length : 0;
+        if (added > spareWidth) return false;
+        if (added > usedAncillas) usedAncillas = added;
         return true;
     }
 
@@ -386,7 +415,11 @@ private class Expander {
     void block(Statement[] statements, Name[string] active, ReturnFrame frame, bool top = false) {
         Name[string] names = active.dup;
         bool[string] locals;
-        foreach (stmt; statements) {
+        foreach (idx, stmt; statements) {
+            if (top) {
+                position = idx + 1;
+                borrowed = null;
+            }
             spend(stmt.span);
             bool group;
             if (stmt.annotations.length) {

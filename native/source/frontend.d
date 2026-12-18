@@ -14,6 +14,7 @@ import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, can
 import host : HostLibrary;
 import matrix_lowering : lowerConditionalPhase, lowerMatrix;
 import syntax;
+import scratch : Boundaries;
 import target : NativeTarget, ParametricGate, namedTargetGates, targetDefinitions;
 import simulation : Statevector, newStatevector;
 import schedule : Clock, Layer, LayerKind, Metric, ScheduleNode, guardWidthLimit;
@@ -402,6 +403,7 @@ struct Options {
     size_t maxLoopVariants = 256;
     size_t maxInlineStatements = 10_000;
     size_t maxWidth;
+    Boundaries boundaries;
     uint optimization = 3;
     size_t shots;
     Nullable!uint seed;
@@ -413,7 +415,8 @@ struct Options {
 Result analyze(Program program, Options options) {
     auto analysis = new Frontend(expandDefinitions(program, options.maxInlineStatements, options.maxWidth,
                                                    options.legacyU, options.cliffordT || options.hardware.flag.length != 0,
-                                                   options.cliffordT && options.optimization != 0, options.sqrtT),
+                                                   options.cliffordT && options.optimization != 0, options.sqrtT,
+                                                   options.boundaries),
                                  options);
     return analysis.run();
 }
@@ -731,6 +734,11 @@ private class Frontend {
         } catch (AnalysisUnavailable) {
             return "";
         }
+        // A nontrivial entry permutation is safe only inside a promised
+        // zero suffix. Full Clifford circuits have arbitrary inputs by default.
+        if (options.cliffordT)
+            foreach (id, wire; permutation)
+                if (id != wire.id && id < options.boundaries.input) return "";
         return changes.length ? applyEdits(program.source, changes) : "";
     }
 
@@ -4197,6 +4205,8 @@ private class Frontend {
         if (stmt.type == Type.qubit) {
             if (scopes.length != 1 || stmt.constant || stmt.value !is null || stmt.wires.length)
                 throw new Diagnostic(stmt.span, "qubits require uninitialized global declarations");
+            if (auto expected = stmt.name in options.boundaries.extents)
+                if (*expected != binding.size) throw new Diagnostic(stmt.span, "inconsistent logical register size");
             binding.first = result.width;
             result.width += binding.size;
             lastQubitDeclaration = stmt.span.end;

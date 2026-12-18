@@ -86,6 +86,16 @@ int main(string[] args) {
                         options.optimization = level;
                         break;
                     case "--width": options.maxWidth = positive(); break;
+                    case "--input-width", "--output-width":
+                        auto argument = value();
+                        size_t width;
+                        try { width = to!size_t(argument); }
+                        catch (Exception) { throw new Exception(flag ~ " requires a nonnegative integer"); }
+                        if (width == size_t.max || !argument.length || argument[0] == '-')
+                            throw new Exception(flag ~ " requires a nonnegative logical width");
+                        if (flag == "--input-width") options.boundaries.input = width;
+                        else options.boundaries.output = width;
+                        break;
                     case "--max-inline-statements": options.maxInlineStatements = positive(); break;
                     case "-I", "--include-dir":
                         auto directory = value();
@@ -152,6 +162,8 @@ int main(string[] args) {
                 }
             } else paths ~= arg;
         }
+        if (options.boundaries.specified && !options.cliffordT)
+            throw new Exception("--input-width and --output-width require --clifford-t or --clifford-st");
         if (options.useCycloSynth && !options.cliffordT)
             throw new Exception("--use-cyclosynth requires --clifford-t or --clifford-st");
         if (options.useCycloSynth && !hasCycloSynth)
@@ -247,6 +259,8 @@ private void printHelp() {
     writeln("  --eps E                      Per-rotation approximation budget (default 1e-10).");
     writeln("  --opt N                      Optimization level from 0 through 3 (default 3).");
     writeln("  --width N                    Limit circuit width including ancillas.");
+    writeln("  --input-width N              Promise wires after the first N start in |0>.");
+    writeln("  --output-width N             Promise wires after the first N finish in |0>.");
     writeln("  --max-loop-variants N        Limit generated specialization cases (default 256).");
     writeln("  --max-inline-statements N    Set the inlining work limit (default 10000).");
     writeln("  --no-cancel-swaps            Keep swaps in the all-zero initialization pre-pass.");
