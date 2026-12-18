@@ -47,7 +47,7 @@ private bool needsExpansion(Statement[] statements, bool legacyU, bool[string] e
 }
 
 Program expandDefinitions(Program program, size_t limit, size_t maxWidth, bool legacyU, bool specialize,
-                          bool optimizeControls, bool sqrtT, ref Boundaries bounds) {
+                          bool cliffordT, bool optimizeControls, bool sqrtT, ref Boundaries bounds) {
     bool[string] externResults;
     if (specialize)
         foreach (stmt; program.statements)
@@ -61,7 +61,7 @@ Program expandDefinitions(Program program, size_t limit, size_t maxWidth, bool l
     if (bounds.specified || repeatedCCX || program.qasm2 ||
         needsExpansion(program.statements, legacyU, externResults, optimizeControls && maxWidth != 0))
         return parse(new Expander(program, limit, maxWidth, legacyU, externResults.length != 0,
-                                  optimizeControls, sqrtT, bounds).run());
+                                  cliffordT, optimizeControls, sqrtT, bounds).run());
     return program;
 }
 
@@ -144,7 +144,7 @@ private struct ReturnFrame {
 
 private class Expander {
     Program program;
-    bool legacyU, specializeExternAngles, captureExternValues, optimizeControls, sqrtT;
+    bool legacyU, specializeExternAngles, captureExternValues, cliffordT, optimizeControls, sqrtT;
     string prefix = "__qasmviz_";
     size_t nextName, limit, generated;
     size_t spareWidth, usedAncillas, ancillaInsert, remainingRegisters;
@@ -159,7 +159,8 @@ private class Expander {
     typeof(appender!string()) source;
 
     this(Program program, size_t limit, size_t maxWidth, bool legacyU, bool specializeExternAngles,
-         bool optimizeControls, bool sqrtT, ref Boundaries bounds) {
+         bool cliffordT, bool optimizeControls, bool sqrtT, ref Boundaries bounds) {
+        this.cliffordT = cliffordT;
         this.optimizeControls = optimizeControls;
         this.sqrtT = sqrtT;
         this.program = program;
@@ -2106,6 +2107,15 @@ private class Expander {
         if (!undo) toggle();
     }
 
+    // Halve in radians so integer and fixed-width angle arguments retain
+    // their low bit. asFloat keeps symbolic multiples of pi exact. Leave
+    // portable exports free of casts unsupported by some QASM readers.
+    string radians(string theta) const {
+        return (cliffordT ? "float[64](" : "(") ~ theta ~ ")";
+    }
+
+    string halfAngle(string theta) const { return radians(theta) ~ "/2"; }
+
     void conditionalRz(string theta, string[] controls, string target, Span span) {
         assert(controls.length >= 2);
         if (controls.length >= 3 && withControls(controls, span, true, (flag) =>
@@ -2114,7 +2124,7 @@ private class Expander {
         // With a clean wire, reduce to two controls even when there is
         // insufficient space to compute the entire conjunction.
         void two(string[] pair) {
-            auto half = "(" ~ theta ~ ")/2";
+            auto half = halfAngle(theta);
             countExpansion(span, 2);
             writeGate("rz", [half], [target]);
             relativeX(pair[0], pair[1], target, span);
@@ -2128,7 +2138,7 @@ private class Expander {
         // phase. Use it and its adjoint to keep only two inexact angles
         // and to keep half-pi rotations exact even for many controls.
         if (controls.length >= 4 && theta != piLiteral) {
-            auto half = "(" ~ theta ~ ")/2";
+            auto half = halfAngle(theta);
             countExpansion(span, 6);
             foreach (undo; [false, true]) {
                 writeGate("rz", [undo ? "-(" ~ half ~ ")" : half], [target]);
@@ -2149,7 +2159,7 @@ private class Expander {
         auto selected = direct ? controls : controls[0 .. $-1];
         auto wires = direct ? [target] : [controls[$-1], target];
         auto gate = direct ? "rz" : "crz";
-        auto half = (inverse ? "-(" : "(") ~ theta ~ ")/2";
+        auto half = (inverse ? "-" : "") ~ halfAngle(theta);
         countExpansion(span, 2);
         writeGate(gate, [half], wires);
         borrowedFlip(selected, controls[$-1], target, span, false);
@@ -2171,7 +2181,7 @@ private class Expander {
         if (wires.length > 2 && withControls(wires, span, false, (pair) => writeGate("cp", [theta], pair))) return;
         while (wires.length > 2) {
             conditionalRz(theta, wires[0 .. $-1], wires[$-1], span);
-            theta = "(" ~ theta ~ ")/2";
+            theta = halfAngle(theta);
             wires = wires[0 .. $-1];
         }
         writeGate("cp", [theta], wires);
@@ -2189,7 +2199,7 @@ private class Expander {
             throw new Diagnostic(span, "large multi-controlled phases require clean ancillas via --width");
         // For Boolean bits, their product is the alternating sum of nonempty
         // subset parities divided by 2^(n-1).
-        auto unit = format!"(%s)/%s"(angle, 1UL << (wires.length - 1));
+        auto unit = format!"%s/%s"(radians(angle), 1UL << (wires.length - 1));
         foreach (subset; 1UL .. (1UL << wires.length)) {
             import core.bitop : bsr, popcnt;
             auto target = bsr(subset);
@@ -2282,14 +2292,14 @@ private class Expander {
                 if (name != "rz") writeGate("h", [], operands);
                 if (optimizeControls) conditionalRz(args[0], controls, operands[0], span);
                 else {
-                    phaseWhenAll("-(" ~ args[0] ~ ")/2", controls, span);
+                    phaseWhenAll("-" ~ halfAngle(args[0]), controls, span);
                     phaseWhenAll(args[0], controls ~ operands, span);
                 }
                 if (name != "rz") writeGate("h", [], operands);
                 if (name == "ry") writeGate("s", [], operands);
                 return;
             case "U", "u3", "u2":
-                if (name == "U") phaseWhenAll("(" ~ args[0] ~ ")/2", controls, span);
+                if (name == "U") phaseWhenAll(halfAngle(args[0]), controls, span);
                 phaseWhenAll(args[$-1], controls ~ operands, span);
                 positiveControls("ry", name == "u2" ? [piLiteral ~ "/2"] : args[0 .. 1], operands, controls, span);
                 phaseWhenAll(args[$-2], controls ~ operands, span);

@@ -555,6 +555,23 @@ h q[3]; sx q[2]; gphase(pi/11);
                 actual = Operator(parse(out)).data
                 np.testing.assert_allclose(actual[:, :2**width], reference[:, :2**width], atol=1e-12, rtol=0)
 
+    def test_controlled_half_angles_do_not_truncate(self):
+        if 'Approximate synthesis: available' not in subprocess.check_output([BINARY, '--help'], text=True):
+            self.skipTest('GridSynth is disabled')
+        header = 'OPENQASM 3.0; include "stdgates.inc"; qubit[3] q; '
+        for gate in ('rz', 'p'):
+            for decl, arg, expected in (('', '1', '1.0'), ('const angle[4] a = pi/8; ', 'a', 'pi/8')):
+                with self.subTest(gate=gate, arg=arg):
+                    op = 'ctrl(2) @ ' + gate + '({}) q[0],q[1],q[2];'
+                    src = header + decl + op.format(arg)
+                    compiled = subprocess.check_output(
+                        [BINARY, '--clifford-t', '--dump'], input=src, text=True)
+                    # The Qiskit importer rejects even unused const declarations.
+                    gates = '\n'.join(line for line in compiled.splitlines() if not line.startswith('const '))
+                    actual = Operator(parse(gates)).data
+                    reference = Operator(parse(header + op.format(expected))).data
+                    self.assertLess(np.linalg.norm(actual - reference, 2), 1e-9)
+
     def test_recursive_controlled_phases_without_workspace(self):
         if 'Approximate synthesis: available' not in subprocess.check_output([BINARY, '--help'], text=True):
             self.skipTest('GridSynth is disabled')
