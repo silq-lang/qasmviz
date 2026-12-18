@@ -49,7 +49,13 @@ Program expandDefinitions(Program program, size_t limit, size_t maxWidth, bool l
     if (specialize)
         foreach (stmt; program.statements)
             if (stmt.op == Op.extern_ && stmt.returnsValue) externResults[stmt.name] = true;
-    if (bounds.specified || program.qasm2 || optimizeControls && maxWidth && program.statements.canFind!(
+    bool repeatedCCX;
+    if (optimizeControls) foreach (idx, s; program.statements)
+        if (idx && s.op == Op.gate && s.name == "ccx" && program.statements[idx-1].name == "ccx") {
+            repeatedCCX = true;
+            break;
+        }
+    if (bounds.specified || repeatedCCX || program.qasm2 || optimizeControls && maxWidth && program.statements.canFind!(
             s => s.op == Op.gate && (s.modifier.length || ["cp", "cu1", "cphase"].canFind(s.name))) ||
         needsExpansion(program.statements, legacyU, externResults))
         return parse(new Expander(program, limit, maxWidth, legacyU, externResults.length != 0,
@@ -143,6 +149,7 @@ private class Expander {
     ScratchPool pool;
     size_t position;
     string[] borrowed;
+    bool[string] reservedTargets;
     Definition[string] definitions;
     bool[Statement] retained;
     RetainedGate[] retainedGates;
@@ -224,7 +231,7 @@ private class Expander {
 
     bool reserveAncillas(size_t count) {
         if (!ancillaInsert || remainingRegisters) return false;
-        if (pool !is null && borrowed.length < count) borrowed = pool.available(position, count);
+        if (pool !is null && borrowed.length < count) borrowed = pool.available(position, count, false, reservedTargets);
         auto added = count > borrowed.length ? count - borrowed.length : 0;
         if (added > spareWidth) return false;
         if (added > usedAncillas) usedAncillas = added;
@@ -413,13 +420,71 @@ private class Expander {
         return result;
     }
 
+    // Adjacent X gates with identical controls need only one nonlinear
+    // operation. CX fanout before and after it removes the old target
+    // value, even when all target wires are entangled.
+    size_t fanout(Statement[] statements, Name[string] names) {
+        if (!optimizeControls || statements.length < 2 || pool is null || !ancillaInsert) return 0;
+        string[] operands(Statement s) {
+            if (s.op != Op.gate || s.annotations.length || s.arguments.length || s.size !is null ||
+                s.modifier.length || s.name in definitions || s.wires.length < 3) return null;
+            if (s.name == "ccx") {
+                if (s.wires.length != 3 || s.modifiers.length) return null;
+            } else if (s.name == "x") {
+                if (s.modifiers.length != 1 || s.modifiers[0].name != "ctrl") return null;
+                auto n = s.modifiers[0].parameter;
+                if (n is null || n.kind != ExprKind.integer || integerLiteral(n.text, n.span) != s.wires.length - 1)
+                    return null;
+            } else return null;
+            string[] result;
+            bool[string] seen;
+            foreach (operand; s.wires) {
+                auto w = pool.literal(operand);
+                if (!w.length || w in seen) return null;
+                seen[w] = true;
+                result ~= w;
+            }
+            return result;
+        }
+        auto first = operands(statements[0]);
+        if (!first.length) return 0;
+        bool[string] targets;
+        targets[first[$-1]] = true;
+        string[] others;
+        foreach (s; statements[1 .. $]) {
+            auto next = operands(s);
+            if (next.length != first.length || next[0 .. $-1] != first[0 .. $-1] ||
+                next[$-1] in targets) break;
+            targets[next[$-1]] = true;
+            others ~= next[$-1];
+        }
+        if (!others.length) return 0;
+        countExpansion(statements[0].span, 2 * others.length);
+        // The outer CNOTs can dirty a previously clean suffix wire.
+        reservedTargets = targets;
+        scope(exit) reservedTargets = null;
+        foreach (other; others) writeGate("cx", [], [first[$-1], other]);
+        emitGate(statements[0], names);
+        foreach_reverse (other; others) writeGate("cx", [], [first[$-1], other]);
+        return 1 + others.length;
+    }
+
     void block(Statement[] statements, Name[string] active, ReturnFrame frame, bool top = false) {
         Name[string] names = active.dup;
         bool[string] locals;
+        size_t skip;
         foreach (idx, stmt; statements) {
             if (top) {
+                if (idx < skip) continue;
                 position = idx + 1;
                 borrowed = null;
+                if (stmt.op == Op.gate && (stmt.name == "ccx" || stmt.name == "x")) {
+                    auto groupSize = fanout(statements[idx .. $], names);
+                    if (groupSize) {
+                        skip = idx + groupSize;
+                        continue;
+                    }
+                }
             }
             spend(stmt.span);
             bool group;

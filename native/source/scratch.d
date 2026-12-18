@@ -1,7 +1,7 @@
 module scratch;
 
 import classical : integerLiteral;
-import syntax : Expr, ExprKind, Op, Program, Statement;
+import syntax : Expr, ExprKind, Op, Program, Reference, Statement;
 import std.algorithm : min, max;
 import std.format : format;
 
@@ -102,7 +102,18 @@ final class ScratchPool {
         }
     }
 
-    string[] available(size_t position, size_t count, bool dirty = false) {
+    string literal(Reference operand) {
+        auto id = operand.name in lookup;
+        if (id is null) return "";
+        auto reg = &registers[*id];
+        if (!reg.indexed) return operand.index is null ? reg.name : "";
+        if (operand.index is null || operand.index.kind != ExprKind.integer) return "";
+        auto n = integerLiteral(operand.index.text, operand.index.span);
+        if (n < 0 || n >= reg.size) return "";
+        return format!"%s[%s]"(reg.name, n.toLong());
+    }
+
+    string[] available(size_t position, size_t count, bool dirty = false, bool[string] excluded = null) {
         string[] result;
         if (opaque || !count) return result;
         foreach (ref reg; registers) {
@@ -115,7 +126,9 @@ final class ScratchPool {
                 auto use = reg.element.get(i, Lifetime.init);
                 if (reg.start + i >= entry && position < use.first ||
                     reg.start + i >= exitWidth && position > use.last) {
-                    result ~= reg.indexed ? format!"%s[%s]"(reg.name, i) : reg.name;
+                    auto name = reg.indexed ? format!"%s[%s]"(reg.name, i) : reg.name;
+                    if (name in excluded) continue;
+                    result ~= name;
                     if (result.length == count) return result;
                 }
             }
