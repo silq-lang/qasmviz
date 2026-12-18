@@ -47,7 +47,9 @@ Program expandDefinitions(Program program, size_t limit, size_t maxWidth, bool l
     if (specialize)
         foreach (stmt; program.statements)
             if (stmt.op == Op.extern_ && stmt.returnsValue) externResults[stmt.name] = true;
-    if (program.qasm2 || needsExpansion(program.statements, legacyU, externResults))
+    if (program.qasm2 || optimizeControls && maxWidth && program.statements.canFind!(
+            s => s.op == Op.gate && (s.modifier.length || ["cp", "cu1", "cphase"].canFind(s.name))) ||
+        needsExpansion(program.statements, legacyU, externResults))
         return parse(new Expander(program, limit, maxWidth, legacyU, externResults.length != 0, optimizeControls, sqrtT).run());
     return program;
 }
@@ -1417,6 +1419,18 @@ private class Expander {
             throw new Diagnostic(stmt.span, "an extern cannot be used as a quantum gate");
         auto gateName = program.qasm2 && stmt.name == "cu1" ? "cp" : stmt.name;
         if (gateName == "U" && legacyU) gateName = "u3";
+        if (optimizeControls && definition is null && arguments.length == 1 &&
+            (controls.length || gateName == "cp" || gateName == "cu1" || gateName == "cphase") &&
+            !("pi" in names) && !("π" in names)) {
+            // Only recognize unshadowed literal constants. Other expressions
+            // retain their normal evaluation, including parameter bindings.
+            auto literal = arguments[0];
+            if (literal == "pi" || literal == "π") arguments[0] = piLiteral;
+            else foreach (divisor; ["2", "4", "8"]) {
+                if (literal == "(pi / " ~ divisor ~ ")" || literal == "(π / " ~ divisor ~ ")")
+                    arguments[0] = piLiteral ~ "/" ~ divisor;
+            }
+        }
         if (program.qasm2 && gateName == "cu3") {
             gateName = "cu";
             arguments ~= "0";
@@ -1475,7 +1489,8 @@ private class Expander {
                 inlineGate(stmt, *definition, scope_, actual, arguments, selected, inverse, repetitions);
             } else foreach (_; 0 .. repetitions) {
                 if (stmt.modifiers.length) countExpansion(stmt.span, 1);
-                builtinGate(gateName, arguments, wires(actual, scope_), selected, inverse, stmt.span, symbolicBroadcast);
+                builtinGate(gateName, arguments, wires(actual, scope_), selected, inverse, stmt.span, symbolicBroadcast || (vectorControl || vectorTarget) && !controlledMulti &&
+                            controls.length <= 1 && !variablePower && repetitions == 1);
             }
         }
         if ((vectorControl || vectorTarget) && (variablePower || controls.length > 1 || repetitions != 1 ||
@@ -1797,7 +1812,20 @@ private class Expander {
                 default: break; // The remaining supported built-ins are involutions.
             }
         }
-        if (!controls.length) {
+        bool phasePair = optimizeControls && !symbolicBroadcast && (
+            !controls.length && (name == "cp" || name == "cu1") && operands.length == 2 && args.length == 1 ||
+            controls.length == 1 && operands.length == 1 &&
+            (name == "t" || name == "tdg" || name == "p" || name == "u1"));
+        if (phasePair && !sqrtT && (name == "t" || name == "tdg" ||
+                args[0] == piLiteral ~ "/4" || args[0] == piLiteral ~ "/8") && reserveAncillas(1)) {
+            auto flip = controls.length && controls[0].negative;
+            auto pair = controls.length ? [controls[0].wire] ~ operands : operands;
+            if (pair[0] == pair[1]) throw new Diagnostic(span, "overlapping control and target operands");
+            if (flip) writeGate("x", [], [pair[0]]);
+            auto theta = name == "t" ? piLiteral ~ "/4" : name == "tdg" ? "-" ~ piLiteral ~ "/4" : args[0];
+            conditionalPhase(theta, pair, span);
+            if (flip) writeGate("x", [], [pair[0]]);
+        } else if (!controls.length) {
             writeGate(name, args, operands);
         } else if (controls.length == 1 && (operands.length <= 1 || symbolicBroadcast)) {
             auto control = controls[0];
@@ -1888,8 +1916,120 @@ private class Expander {
         writeGate("ccx", [], controls[0 .. 2] ~ [ancilla(0)]);
     }
 
+    // Toggle the target up to a diagonal phase. We only use this inside
+    // V D V†, where D is diagonal. For >=4 controls the last rotation
+    // control is available as a dirty flag and must be restored even on
+    // superpositions. The two target toggles XOR out its initial value.
+    void borrowedFlip(string[] controls, string borrowed, string target, Span span, bool undo) {
+        if (controls.length == 2) {
+            relativeX(controls[0], controls[1], target, span);
+            return;
+        }
+        if (controls.length == 3) {
+            // Relative-phase C3X. The inner four phases are conjugated
+            // by two H-T-CX-Tdg-H blocks. Reverse the whole word for V†.
+            auto a = controls[0], b = controls[1], c = controls[2];
+            string[] word = ["h","t","c","tdg","h","a","t","b","tdg",
+                             "a","t","b","tdg","h","t","c","tdg","h"];
+            countExpansion(span, word.length);
+            foreach (i; 0 .. word.length) {
+                auto gate = word[undo ? $ - 1 - i : i];
+                if (gate == "a" || gate == "b" || gate == "c")
+                    writeGate("cx", [], [gate == "a" ? a : gate == "b" ? b : c, target]);
+                else writeGate(undo && gate != "h" ? (gate == "t" ? "tdg" : "t") : gate, [], [target]);
+            }
+            return;
+        }
+        auto pair = reduceControls(controls, [borrowed]);
+        auto first = pair.steps[0];
+        void toggle() {
+            applySteps(pair.steps[1 .. $], span, false);
+            relativeX(pair.left, pair.right, target, span);
+            applySteps(pair.steps[1 .. $], span, true);
+        }
+        // When the first pair is not set the two toggles are identical,
+        // even if the conditionally clean wires contain arbitrary values.
+        if (undo) toggle();
+        relativeX(first.a, first.b, first.target, span);
+        toggle();
+        relativeX(first.a, first.b, first.target, span);
+        if (!undo) toggle();
+    }
+
+    void conditionalRz(string theta, string[] controls, string target, Span span) {
+        assert(controls.length >= 2);
+        if (controls.length >= 3 && withControls(controls, span, true, (flag) =>
+            writeGate("crz", [theta], flag ~ target))) return;
+
+        // With a clean wire, reduce to two controls even when there is
+        // insufficient space to compute the entire conjunction.
+        void two(string[] pair) {
+            auto half = "(" ~ theta ~ ")/2";
+            countExpansion(span, 2);
+            writeGate("rz", [half], [target]);
+            relativeX(pair[0], pair[1], target, span);
+            writeGate("rz", ["-(" ~ half ~ ")"], [target]);
+            relativeX(pair[0], pair[1], target, span);
+        }
+        if (controls.length == 2) { two(controls); return; }
+        if (withControls(controls, span, false, &two)) return;
+
+        // A pi rotation conjugated by H is X up to a control-only
+        // phase. Use it and its adjoint to keep only two inexact angles
+        // and to keep half-pi rotations exact even for many controls.
+        if (controls.length >= 4 && theta != piLiteral) {
+            auto half = "(" ~ theta ~ ")/2";
+            countExpansion(span, 6);
+            foreach (undo; [false, true]) {
+                writeGate("rz", [undo ? "-(" ~ half ~ ")" : half], [target]);
+                writeGate("h", [], [target]);
+                splitRotation(piLiteral, controls, target, span, undo);
+                writeGate("h", [], [target]);
+            }
+            return;
+        }
+        splitRotation(theta, controls, target, span, false);
+    }
+
+    void splitRotation(string theta, string[] controls, string target, Span span, bool inverse) {
+        // The half rotations cancel except when both the last control
+        // and all preceding controls are set. Negating the angle gives
+        // the adjoint because the conjugated rotations are diagonal.
+        bool direct = controls.length == 3 && theta != piLiteral;
+        auto selected = direct ? controls : controls[0 .. $-1];
+        auto wires = direct ? [target] : [controls[$-1], target];
+        auto gate = direct ? "rz" : "crz";
+        auto half = (inverse ? "-(" : "(") ~ theta ~ ")/2";
+        countExpansion(span, 2);
+        writeGate(gate, [half], wires);
+        borrowedFlip(selected, controls[$-1], target, span, false);
+        writeGate(gate, ["-(" ~ half ~ ")"], wires);
+        borrowedFlip(selected, controls[$-1], target, span, true);
+    }
+
+    // P(theta) = exp(i theta/2) Rz(theta). The scalar becomes a phase
+    // on the controls, so peel one wire at a time down to a single CP.
+    void conditionalPhase(string theta, string[] wires, Span span) {
+        assert(wires.length >= 2);
+        if (theta == piLiteral && (wires.length == 3 || wires.length > 3 && reserveAncillas(1))) {
+            positiveControls("z", [], wires[$-1 .. $], wires[0 .. $-1], span);
+            return;
+        }
+        bool cheapPair = theta == piLiteral || theta == piLiteral ~ "/2" || theta == "-" ~ piLiteral ~ "/2" ||
+                         sqrtT && (theta == piLiteral ~ "/4" || theta == "-" ~ piLiteral ~ "/4");
+        if (!cheapPair && withControls(wires, span, true, (flag) => writeGate("p", [theta], flag))) return;
+        if (wires.length > 2 && withControls(wires, span, false, (pair) => writeGate("cp", [theta], pair))) return;
+        while (wires.length > 2) {
+            conditionalRz(theta, wires[0 .. $-1], wires[$-1], span);
+            theta = "(" ~ theta ~ ")/2";
+            wires = wires[0 .. $-1];
+        }
+        writeGate("cp", [theta], wires);
+    }
+
     void phaseWhenAll(string angle, string[] wires, Span span) {
         if (wires.length == 1) { writeGate("p", [angle], wires); return; }
+        if (optimizeControls) { conditionalPhase(angle, wires, span); return; }
         if (wires.length == 2) { writeGate("cp", [angle], wires); return; }
         if (reserveAncillas(wires.length - 2)) {
             conjunction(wires[0 .. $-1], span, (control) => writeGate("cp", [angle], [control, wires[$-1]]));
@@ -1976,8 +2116,11 @@ private class Expander {
             case "rx", "ry", "rz":
                 if (name == "ry") writeGate("sdg", [], operands);
                 if (name != "rz") writeGate("h", [], operands);
-                phaseWhenAll("-(" ~ args[0] ~ ")/2", controls, span);
-                phaseWhenAll(args[0], controls ~ operands, span);
+                if (optimizeControls) conditionalRz(args[0], controls, operands[0], span);
+                else {
+                    phaseWhenAll("-(" ~ args[0] ~ ")/2", controls, span);
+                    phaseWhenAll(args[0], controls ~ operands, span);
+                }
                 if (name != "rz") writeGate("h", [], operands);
                 if (name == "ry") writeGate("s", [], operands);
                 return;
