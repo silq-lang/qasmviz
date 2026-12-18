@@ -116,11 +116,12 @@ h q[3]; sx q[2]; gphase(pi/11);
                                        atol=2e-13, rtol=0)
 
     def test_joint_cyclosynth_operator_error(self):
-        if 'available (cyclosynth)' not in subprocess.check_output([BINARY, '--help'], text=True):
+        if 'Cyclosynth: available' not in subprocess.check_output([BINARY, '--help'], text=True):
             self.skipTest('cyclosynth is disabled')
         source = 'OPENQASM 3.0; include "stdgates.inc"; qubit q; U(0.82,-0.4,0.315) q;'
         for flag in ['--clifford-t-ext', '--clifford-st-ext']:
-            actual = subprocess.check_output([BINARY, flag, '--eps=1e-4', '--dump'], input=source, text=True)
+            backend = ['--use-cyclosynth'] if flag == '--clifford-t-ext' else []
+            actual = subprocess.check_output([BINARY, flag, *backend, '--eps=1e-4', '--dump'], input=source, text=True)
             expected = np.exp(0.41j) * Operator(parse(source)).data
             error = np.linalg.norm(Operator(parse(actual)).data - expected, 2)
             self.assertLessEqual(error, 1e-4)

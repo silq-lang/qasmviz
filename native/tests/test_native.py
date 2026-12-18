@@ -1662,15 +1662,62 @@ qubit q; int v = select(1); if (v == 7) { x q; }"""
             self.assertEqual(reply.returncode, 2)
             self.assertIn('--eps', reply.stderr)
 
+    def test_cyclosynth_flag_requires_a_supported_target_and_build(self):
+        help_text = cli('', '--help').stdout
+        self.assertIn('--use-cyclosynth', help_text)
+        for args in ([], ['--cx-u']):
+            error = cli('', *args, '--use-cyclosynth', check=False)
+            self.assertEqual(error.returncode, 2)
+            self.assertIn('--use-cyclosynth requires --clifford-t', error.stderr)
+        error = cli('', '--clifford-t', '--use-cyclosynth=false', check=False)
+        self.assertIn('takes no value', error.stderr)
+        if 'Cyclosynth: available' not in help_text:
+            source = HEADER + 'qubit q; rz(pi/7) q;'
+            for flags in (['--use-cyclosynth', '--clifford-t'], ['--clifford-st']):
+                error = cli(source, *flags, '--dump', check=False)
+                self.assertEqual(error.returncode, 2)
+                self.assertIn('CYCLOSYNTH=1', error.stderr)
+
+    def test_gridsynth_default_and_joint_cyclosynth_in_one_executable(self):
+        help_text = cli('', '--help').stdout
+        if 'Cyclosynth: available' not in help_text:
+            self.skipTest('cyclosynth is disabled')
+        source = HEADER + 'qubit q; U(0.82,-0.4,0.315) q;'
+        opts = ('--eps=1e-4', '--opt=0', '--json')
+        joint = json.loads(cli(source, '--use-cyclosynth', '--clifford-t', *opts).stdout)
+        if 'Approximate synthesis: available' not in help_text:
+            error = cli(source, '--clifford-t', *opts, check=False)
+            self.assertEqual(error.returncode, 2)
+            self.assertIn('--use-cyclosynth', error.stderr)
+            return
+        # Default lowering still decomposes U into three axial rotations.
+        axial = HEADER + 'qubit q; p(0.315) q; ry(0.82) q; p(-0.4) q; gphase(0.41);'
+        default = json.loads(cli(source, '--clifford-t', *opts).stdout)
+        self.assertEqual(default, json.loads(cli(axial, '--clifford-t', *opts).stdout))
+        self.assertLess(joint['t-count']['upper'], default['t-count']['lower'])
+
+    def test_cyclosynth_selection_survives_runtime_angle_budget_split(self):
+        if 'Cyclosynth: available' not in cli('', '--help').stdout:
+            self.skipTest('cyclosynth is disabled')
+        args = ('--clifford-t-ext', '--use-cyclosynth', '--opt=0', '--dump')
+        source = HEADER + 'input angle[4] a; qubit q; h q; p(a) q;'
+        dynamic = cli(source, *args, '--eps=1e-3', '--max-loop-variants=1').stdout
+        # The least significant bit contributes pi/8. Four bits and four
+        # shares per bit give it 1/16 of the original precision budget.
+        static = cli(HEADER + 'qubit q; h q; p(pi/8) q;', *args, '--eps=6.25e-5').stdout
+        block = dynamic.split('if (a[0]) {', 1)[1].split('}', 1)[0]
+        self.assertEqual(block.split(), static.split('h q;', 1)[1].split())
+
     def test_cyclosynth_phase_sensitive_unitaries(self):
-        if 'available (cyclosynth)' not in cli('', '--help').stdout:
+        if 'Cyclosynth: available' not in cli('', '--help').stdout:
             self.skipTest('cyclosynth is disabled')
         for flag in ('--clifford-t', '--clifford-st'):
             for op in ('rz(-pi/7)', 'U(0.39,-0.75,1.12)'):
                 with self.subTest(flag=flag, op=op):
                     source = HEADER + f'qubit q; h q; {op} q;'
                     raw = json.loads(cli(source, '--run', '--json').stdout)['statevector']
-                    result = json.loads(cli(source, flag, '--eps=1e-4', '--dump', '--run', '--json').stdout)
+                    backend = ['--use-cyclosynth'] if flag == '--clifford-t' else []
+                    result = json.loads(cli(source, flag, *backend, '--eps=1e-4', '--dump', '--run', '--json').stdout)
                     replay = json.loads(cli(result['qasm3'], '--run', '--json').stdout)
                     for state in (result['run']['statevector'], replay['statevector']):
                         error = sum(abs(complex(a['re'], a['im']) - complex(b['re'], b['im']))**2

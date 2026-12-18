@@ -14,34 +14,34 @@ make -C native GRIDSYNTH=0 FEZ=0
 native/build/qasmviz --help
 ```
 
-The full build uses [cyclosynth](https://github.com/mtweiden/cyclosynth)
-for approximate synthesis and the pinned FakeFez data for device routing and
-timing. It requires Rust, Cargo, a C toolchain and m4. Cargo builds the
-multiprecision libraries from source by default. To link compatible installed
-GMP, MPFR and MPC development libraries, pass `SYSTEM_LIBS=1`.
+The full build includes [GridSynth](https://github.com/qiskit-community/rsgridsynth)
+and [cyclosynth](https://github.com/mtweiden/cyclosynth) in one executable,
+plus the pinned FakeFez data for device routing and timing. It requires Rust,
+Cargo, a C toolchain and m4. Cargo builds the multiprecision libraries for
+cyclosynth from source by default. To link compatible installed GMP, MPFR
+and MPC development libraries, pass `SYSTEM_LIBS=1`.
 
 ```sh
-git submodule update --init native/vendor/cyclosynth native/vendor/qiskit-ibm-runtime
+git submodule update --init native/vendor/rsgridsynth native/vendor/cyclosynth native/vendor/qiskit-ibm-runtime
 make -C native
 make -C native install PREFIX="$HOME/.local"
 ```
 
-The install target copies the executable and C host header into `PREFIX`
-and includes the cyclosynth notices for builds using it. Use `DESTDIR` for
-staging. You can set `FEZ=0` independently.
+Make includes each initialized backend automatically. To require both,
+pass `GRIDSYNTH=1 CYCLOSYNTH=1`. For GridSynth alone, pass `GRIDSYNTH=1`.
+For cyclosynth alone, pass `GRIDSYNTH=0 CYCLOSYNTH=1`. An explicit
+`GRIDSYNTH=0` or `GRIDSYNTH=1` disables automatic detection of cyclosynth
+for compatibility with existing builds. Check availability with
+`qasmviz --help`. You can set `FEZ=0` independently.
 
-With no explicit backend choice, Make prefers an initialized cyclosynth
-submodule, falls back to an initialized rsgridsynth submodule and otherwise
-builds the exact-only version. Use `CYCLOSYNTH=1` to require cyclosynth.
-For the legacy Clifford+T backend, initialize `native/vendor/rsgridsynth`
-and pass `GRIDSYNTH=1`. An explicit `GRIDSYNTH=0` retains the previous
-exact-only build unless you also specify `CYCLOSYNTH=1`.
-Check the backend with `qasmviz --help`.
+The install target copies the executable, C host header and notices for
+the included backends into `PREFIX`. Use `DESTDIR` for staging.
 
 ## Compile, inspect, and simulate
 
 ```sh
 qasmviz --clifford-t --dump circuit.qasm
+qasmviz --clifford-t --use-cyclosynth --eps=1e-4 --dump circuit.qasm
 qasmviz --clifford-st --dump --cost --json circuit.qasm
 qasmviz --clifford-st-ext=[s,sx,ecr] --eps=1e-6 --dump circuit.qasm
 qasmviz --fez --show --fold=100 --cost circuit.qasm
@@ -77,14 +77,23 @@ generator list. Both families allow T and T†. The second family also allows
 √T and √T†, reported as `st` and `stdg`. They are emitted as `p(±pi / 8)`
 in OpenQASM 3 and as `u1` in OpenQASM 2. Exact eighth turns work without Rust.
 
-For an approximate U, u2 or u3 with multiple inexact Euler angles,
-cyclosynth tries joint synthesis at `--eps` ≥ 1e-10 for Clifford+T and
-≥ 1e-8 for Clifford+√T. For tighter budgets or a failed joint search,
+For inexact rotations, `--clifford-t` and `--clifford-t-ext` use GridSynth
+by default. Add `--use-cyclosynth` to select cyclosynth for that invocation.
+This opt-in is required even in a cyclosynth-only build. The two √T modes
+select cyclosynth automatically. If the requested backend is missing, the
+CLI reports it when approximation is needed. An explicit `--use-cyclosynth`
+requires a build with cyclosynth even for an exact circuit.
+
+GridSynth synthesizes each Euler component separately. For an approximate
+U, u2 or u3 with multiple inexact Euler angles, cyclosynth tries joint
+synthesis at `--eps` ≥ 1e-10 for Clifford+T and ≥ 1e-8 for Clifford+√T.
+For tighter budgets or a failed joint search,
 qasmviz synthesizes the Euler components separately. The default remains
 1e-10 per synthesized rotation. This is a local tolerance and errors may
-accumulate across a circuit. Joint searches can take longer than axial
-synthesis. Single-axis calls pass rational multiples of π as exact ratios
-when they fit signed 64-bit integers. Other angles use double precision.
+accumulate across a circuit. Joint searches can be much slower than axial
+synthesis at tight tolerances. Single-axis cyclosynth calls pass rational
+multiples of π as exact ratios when they fit signed 64-bit integers.
+Other angles use double precision.
 The bridge checks the returned distance, reverses the matrix-product
 word for execution and recovers its phase against the requested unitary.
 
