@@ -1,6 +1,7 @@
 module inlining;
 
 import syntax;
+import conjunction : AndStep, ControlPair, reduceControls;
 import array_views : ArrayAxis, ArraySection, IndexSpan;
 import classical : integerLiteral, integerPower;
 import gates : Signature, canonicalName, signature;
@@ -41,13 +42,13 @@ private bool needsExpansion(Statement[] statements, bool legacyU, bool[string] e
     return false;
 }
 
-Program expandDefinitions(Program program, size_t limit, size_t maxWidth, bool legacyU, bool specialize) {
+Program expandDefinitions(Program program, size_t limit, size_t maxWidth, bool legacyU, bool specialize, bool optimizeControls, bool sqrtT) {
     bool[string] externResults;
     if (specialize)
         foreach (stmt; program.statements)
             if (stmt.op == Op.extern_ && stmt.returnsValue) externResults[stmt.name] = true;
     if (program.qasm2 || needsExpansion(program.statements, legacyU, externResults))
-        return parse(new Expander(program, limit, maxWidth, legacyU, externResults.length != 0).run());
+        return parse(new Expander(program, limit, maxWidth, legacyU, externResults.length != 0, optimizeControls, sqrtT).run());
     return program;
 }
 
@@ -130,7 +131,7 @@ private struct ReturnFrame {
 
 private class Expander {
     Program program;
-    bool legacyU, specializeExternAngles, captureExternValues;
+    bool legacyU, specializeExternAngles, captureExternValues, optimizeControls, sqrtT;
     string prefix = "__qasmviz_";
     size_t nextName, limit, generated;
     size_t spareWidth, usedAncillas, ancillaInsert, remainingRegisters;
@@ -140,7 +141,9 @@ private class Expander {
     string[] callStack;
     typeof(appender!string()) source;
 
-    this(Program program, size_t limit, size_t maxWidth, bool legacyU, bool specializeExternAngles) {
+    this(Program program, size_t limit, size_t maxWidth, bool legacyU, bool specializeExternAngles, bool optimizeControls, bool sqrtT) {
+        this.optimizeControls = optimizeControls;
+        this.sqrtT = sqrtT;
         this.program = program;
         this.limit = limit;
         this.legacyU = legacyU || program.qasm2;
@@ -1820,9 +1823,63 @@ private class Expander {
         generated += amount;
     }
 
+    // Self-adjoint relative-phase Toffoli. The diagonal discrepancy cancels
+    // only in matched compute/uncompute pairs around a control or phase.
+    void relativeX(string a, string b, string target, Span span) {
+        countExpansion(span, 9);
+        writeGate("h", [], [target]);
+        writeGate("t", [], [target]);
+        writeGate("cx", [], [b, target]);
+        writeGate("tdg", [], [target]);
+        writeGate("cx", [], [a, target]);
+        writeGate("t", [], [target]);
+        writeGate("cx", [], [b, target]);
+        writeGate("tdg", [], [target]);
+        writeGate("h", [], [target]);
+    }
+
+    void applySteps(AndStep[] steps, Span span, bool undo) {
+        foreach (i; 0 .. steps.length) {
+            auto step = steps[undo ? $ - 1 - i : i];
+            if (step.inverted) countExpansion(span, 1);
+            if (undo && step.inverted) writeGate("x", [], [step.target]);
+            relativeX(step.a, step.b, step.target, span);
+            if (!undo && step.inverted) writeGate("x", [], [step.target]);
+        }
+    }
+
+    // For a final controlled operation use one extra clean wire to hold
+    // the conjunction. A final Toffoli can consume the two flags directly.
+    bool withControls(string[] controls, Span span, bool single,
+                      scope void delegate(string[]) action) {
+        assert(controls.length >= 2);
+        auto extra = single ? 1 : 0;
+        auto full = controls.length - 2 + extra;
+        auto count = full;
+        if (!reserveAncillas(count)) {
+            count = 1 + extra;
+            if (count >= full || !reserveAncillas(count)) return false;
+        }
+        string[] scratch;
+        foreach (i; 0 .. count) scratch ~= ancilla(i);
+        ControlPair pair;
+        if (controls.length == 2) pair = ControlPair(null, controls[0], controls[1]);
+        else pair = reduceControls(controls, scratch[0 .. $ - extra]);
+        if (single) pair.steps ~= AndStep(pair.left, pair.right, scratch[$-1]);
+        applySteps(pair.steps, span, false);
+        action(single ? [scratch[$-1]] : [pair.left, pair.right]);
+        applySteps(pair.steps, span, true);
+        return true;
+    }
+
     /// Compute a conjunction on a clean ancilla, let a gate consume it as a
     /// control, then reverse the computation.
     void conjunction(string[] controls, Span span, scope void delegate(string) controlledGate) {
+        if (optimizeControls) {
+            bool ok = withControls(controls, span, true, (wires) => controlledGate(wires[0]));
+            assert(ok);
+            return;
+        }
         countExpansion(span, 2 * (controls.length - 1));
         writeGate("ccx", [], controls[0 .. 2] ~ [ancilla(0)]);
         foreach (i; 2 .. controls.length) writeGate("ccx", [], [ancilla(i-2), controls[i], ancilla(i-1)]);
@@ -1867,6 +1924,14 @@ private class Expander {
         switch (name) {
             case "id": return;
             case "x", "y", "z":
+                if (optimizeControls && controls.length > 2 &&
+                    withControls(controls, span, false, (pair) {
+                        if (name == "y") writeGate("sdg", [], operands);
+                        if (name == "z") writeGate("h", [], operands);
+                        writeGate("ccx", [], pair ~ operands);
+                        if (name == "z") writeGate("h", [], operands);
+                        if (name == "y") writeGate("s", [], operands);
+                    })) return;
                 auto toffoli = controls.length == 2 || reserveAncillas(controls.length - 2);
                 if (name == "y") writeGate("sdg", [], operands);
                 auto conjugate = toffoli ? name == "z" : name != "z";

@@ -301,6 +301,27 @@ struct Synthesis {
     }
 
     void ccx(Wire a, Wire b, Wire c) {
+        if (approximation !is null) {
+            // CCZ has +T on the odd subsets and -T on the pairs.
+            // Visit the seven parities in three T layers, restoring a,b,c.
+            emit("h", c);
+            emit("t", a);
+            emit("t", b);
+            emit("t", c);
+            emit("cx", a, b);
+            emit("tdg", b);
+            emit("cx", c, a);
+            emit("tdg", a);
+            emit("cx", b, c);
+            emit("t", c);
+            emit("cx", b, a);
+            emit("tdg", a);
+            emit("cx", c, a);
+            emit("cx", b, c);
+            emit("cx", a, b);
+            emit("h", c);
+            return;
+        }
         emit("h", c);
         emit("cx", b, c);
         emit("tdg", c);

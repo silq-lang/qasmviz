@@ -412,7 +412,8 @@ struct Options {
 
 Result analyze(Program program, Options options) {
     auto analysis = new Frontend(expandDefinitions(program, options.maxInlineStatements, options.maxWidth,
-                                                   options.legacyU, options.cliffordT || options.hardware.flag.length != 0),
+                                                   options.legacyU, options.cliffordT || options.hardware.flag.length != 0,
+                                                   options.cliffordT && options.optimization != 0, options.sqrtT),
                                  options);
     return analysis.run();
 }
