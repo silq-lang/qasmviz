@@ -554,14 +554,17 @@ h q[3]; sx q[2]; gphase(pi/11);
                         continue
                     gate = Operator(gate.blocks[0])
                 result = result.compose(gate, qargs=wires)
-            return result.data
+            return np.exp(1j * float(circuit.global_phase)) * result.data
 
         cases = (
             (3, 3, 'ccx q[0],q[1],q[2];', [], 1),
             (4, 3, 'ccx q[0],q[1],q[3]; t q[3]; cx q[3],q[2]; ccx q[1],q[0],q[3];',
              ['--input-width=3'], 1),
+            (4, 3, 'ccx q[0],q[1],q[3]; cx q[3],q[2]; ccx q[1],q[0],q[3];',
+             ['--output-width=3'], 1),
             (4, 4, 'negctrl @ ctrl(2) @ y q[0],q[1],q[2],q[3];', ['--width=6'], 2),
             (5, 5, 'ctrl(4) @ x q[0],q[1],q[2],q[3],q[4];', [], 1),
+            (5, 5, 'ctrl(4) @ x q[0],q[1],q[2],q[3],q[4];', ['--width=7'], 2),
             (5, 5, 'ctrl(4) @ x q[0],q[1],q[2],q[3],q[4];', ['--lower-mcx'], 1),
             (5, 5, 'ctrl(3) @ x q[0],q[1],q[2],q[3]; h q[2]; '
                    'ctrl(3) @ z q[4],q[1],q[0],q[3];', ['--width=7'], 3),
