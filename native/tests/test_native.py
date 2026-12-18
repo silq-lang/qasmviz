@@ -911,6 +911,10 @@ broadcast = durationof({ delay[8ns] q[0]; h q; delay[7ns] q[1]; });
         dirty = cli(src, '--lower-mcx', '--width=5', '--dump').stdout
         self.assertEqual((clean.count('ccx '), dirty.count('ccx ')), (3, 4))
         self.assertNotIn('scratch', clean + dirty)
+        live = HEADER + 'qubit[5] q; h q[4]; mcx' + wires + ' h q[4];'
+        out = cli(live, '--lower-mcx', '--width=5', '--use-mbu', '--dump').stdout
+        self.assertEqual(out.count('ccx '), 4)
+        self.assertNotIn('measure ', out)
         for flag in ('--use-mbu', '--lower-mcx'):
             self.assertIn('takes no value', cli(src, flag + '=0', check=False).stderr)
 
@@ -960,6 +964,9 @@ x q[1]; ccx q[0],q[1],q[2]; __qasmviz_mbu = measure q[1];"""
         for fence in ('barrier q;', 'h q[0];', 'x q[5];', 'if (true) { z q[3]; }'):
             self.assertEqual(cost(pair.format(fence)), (14, 0))
         self.assertEqual(cost(pair.format('x q[4];')), (0, 0))
+        gap = 'ccx q[0],q[1],q[2]; {} ccx q[1],q[0],q[3];'
+        self.assertEqual(cost(gap.format('h q[2]; cx q[0],q[4];')), (7, 0))
+        self.assertEqual(cost(gap.format('h q[3];')), (14, 0))
         self.assertEqual(cost('ccx q[0],q[1],q[2]; ccx q[0],q[3],q[2];'), (7, 0))
         self.assertEqual(cost('ccx q[0],q[1],q[2]; negctrl @ cx q[1],q[0],q[2];'), (0, 0))
         self.assertEqual(cost('ctrl(2) @ y q[0],q[1],q[2]; ctrl(2) @ z q[1],q[0],q[3];'), (7, 0))

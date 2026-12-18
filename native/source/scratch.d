@@ -125,6 +125,21 @@ final class ScratchPool {
         return reg.start + i >= output && position >= max(reg.whole.last, use.last);
     }
 
+    // Only for an isolated operation whose complete, literal operand set
+    // is known. A dirty spectator is restored exactly, even in the middle
+    // of its lifetime. Never infer cleanliness from this query.
+    string spectator(bool[string] active) {
+        if (opaque) return "";
+        foreach (ref reg; registers) {
+            if (reg.aliased) continue;
+            foreach (i; 0 .. reg.size) {
+                auto name = reg.indexed ? format!"%s[%s]"(reg.name, i) : reg.name;
+                if (name !in active) return name;
+            }
+        }
+        return "";
+    }
+
     string[] available(size_t position, size_t count, bool dirty = false, bool[string] excluded = null) {
         string[] result;
         if (opaque || !count) return result;

@@ -536,18 +536,40 @@ private class Expander {
         bool[string] targets;
         targets[first[$-1]] = true;
         Site[] others;
-        foreach (s; statements[1 .. $]) {
+        Statement[] gaps;
+        bool[string] touched;
+        size_t consumed = 1, kept;
+        foreach (i, s; statements[1 .. $]) {
             auto next = site(s);
+            if (!next.gate.length) break;
+            // Pull a later action forward only through primitive gates
+            // that preserve its controls and never access its target.
+            if (next.controls.length < 2) {
+                if (gaps.length == 64 || s.modifier.length || s.modifiers.length ||
+                    !next.diagonal && root.reads(next.target)) break;
+                gaps ~= s;
+                touched[next.target] = true;
+                foreach (c; next.controls) touched[wireOf(c)] = true;
+                continue;
+            }
             if (!next.pauli || next.controls != root.controls || next.target in targets ||
-                !(optimizeControls || useMBU) && next.gate != "x") break;
+                next.target in touched || !(optimizeControls || useMBU) && next.gate != "x") break;
             targets[next.target] = true;
             others ~= next;
+            consumed = i + 2;
+            kept = gaps.length;
+        }
+        void emitGaps() {
+            foreach (s; gaps[0 .. kept]) emitGate(s, names);
         }
         // A positive control is unchanged by the whole group. Either
         // boundary can prove that the group acts as the identity.
         if (root.positive) foreach (ref control; statements[0].wires[0 .. $-1])
             if (pool.boundaryZero(control, position, true) ||
-                pool.boundaryZero(control, position + others.length, false)) return 1 + others.length;
+                pool.boundaryZero(control, position + consumed - 1, false)) {
+                emitGaps();
+                return consumed;
+            }
         auto target = statements[0].wires[$-1];
         auto span = statements[0].span;
         bool compute = pool.boundaryZero(target, position, true);
@@ -605,7 +627,8 @@ private class Expander {
         }
 
         if (!erase) spread();
-        return 1 + others.length;
+        emitGaps();
+        return consumed;
     }
 
     static string wireOf(string c) { return c[0] == '!' ? c[1 .. $] : c; }
@@ -2565,6 +2588,11 @@ private class Expander {
                     foreach (wire; controls) active[wire] = true;
                     active[operands[0]] = true;
                     auto dirty = pool.available(position, 1, true, active);
+                    if (!dirty.length && lowerMCX && !remainingRegisters && position &&
+                        site(program.statements[position-1]).gate.length) {
+                        auto spectator = pool.spectator(active);
+                        if (spectator.length) dirty = [spectator];
+                    }
                     if (dirty.length) {
                         if (name == "y") writeGate("sdg", [], operands);
                         if (name == "z") writeGate("h", [], operands);

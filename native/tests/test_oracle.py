@@ -508,6 +508,8 @@ h q[3]; sx q[2]; gphase(pi/11);
         header = 'OPENQASM 3.0; include "stdgates.inc"; '
         cases = (
             (4, 'ccx q[0],q[1],q[3]; t q[0]; cx q[3],q[2]; ccx q[1],q[0],q[3];', []),
+            (5, 'ccx q[0],q[1],q[2]; h q[2]; cx q[0],q[4]; ccx q[1],q[0],q[3];', []),
+            (5, 'h q[4]; ctrl(3) @ x q[0],q[1],q[2],q[3]; h q[4];', ['--lower-mcx', '--width=5']),
             (4, 'ctrl(2) @ y q[0],q[1],q[3]; ctrl(2) @ z q[1],q[0],q[2];', []),
             (4, 'ccx q[0],q[1],q[2]; negctrl @ cx q[3],q[0],q[2];', []),
             (4, 'ccx q[0],q[1],q[2]; negctrl @ cx q[1],q[0],q[2];', []),
