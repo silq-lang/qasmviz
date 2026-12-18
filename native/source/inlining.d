@@ -16,7 +16,7 @@ private bool scalarIndex(Expr index) {
     return index !is null && ![ExprKind.range, ExprKind.set, ExprKind.subscripts].canFind(index.kind);
 }
 
-private bool needsExpansion(Statement[] statements, bool legacyU, bool[string] externResults) {
+private bool needsExpansion(Statement[] statements, bool legacyU, bool[string] externResults, bool phasePairs) {
     bool callsExtern(Expr expression) {
         if (expression is null) return false;
         if (expression.kind == ExprKind.call && expression.text in externResults) return true;
@@ -32,13 +32,16 @@ private bool needsExpansion(Statement[] statements, bool legacyU, bool[string] e
                     index.arguments.canFind!(item => item !is null && item.kind != ExprKind.integer)) return true;
             }
         }
+        if (phasePairs && stmt.op == Op.gate &&
+            (stmt.modifier.length || ["cp", "cu1", "cphase"].canFind(stmt.name))) return true;
         if (stmt.op == Op.subroutine || stmt.op == Op.gateDef || stmt.modifiers.length ||
             stmt.modifier.length && stmt.wires.length > 2 ||
             (legacyU && stmt.op == Op.gate && stmt.name == "U") ||
             (externResults.length && stmt.op == Op.gate && stmt.arguments.canFind!(arg => callsExtern(arg))) ||
-            needsExpansion(stmt.body, legacyU, externResults) || needsExpansion(stmt.alternative, legacyU, externResults))
+            needsExpansion(stmt.body, legacyU, externResults, phasePairs) ||
+            needsExpansion(stmt.alternative, legacyU, externResults, phasePairs))
             return true;
-        foreach (arm; stmt.cases) if (needsExpansion(arm.body, legacyU, externResults)) return true;
+        foreach (arm; stmt.cases) if (needsExpansion(arm.body, legacyU, externResults, phasePairs)) return true;
     }
     return false;
 }
@@ -55,9 +58,8 @@ Program expandDefinitions(Program program, size_t limit, size_t maxWidth, bool l
             repeatedCCX = true;
             break;
         }
-    if (bounds.specified || repeatedCCX || program.qasm2 || optimizeControls && maxWidth && program.statements.canFind!(
-            s => s.op == Op.gate && (s.modifier.length || ["cp", "cu1", "cphase"].canFind(s.name))) ||
-        needsExpansion(program.statements, legacyU, externResults))
+    if (bounds.specified || repeatedCCX || program.qasm2 ||
+        needsExpansion(program.statements, legacyU, externResults, optimizeControls && maxWidth != 0))
         return parse(new Expander(program, limit, maxWidth, legacyU, externResults.length != 0,
                                   optimizeControls, sqrtT, bounds).run());
     return program;
@@ -460,6 +462,11 @@ private class Expander {
             targets[next[$-1]] = true;
             others ~= next[$-1];
         }
+        // A positive control is unchanged by the whole group. Either
+        // boundary can prove that the group acts as the identity.
+        foreach (ref control; statements[0].wires[0 .. $-1])
+            if (pool.boundaryZero(control, position, true) ||
+                pool.boundaryZero(control, position + others.length, false)) return 1 + others.length;
         auto target = statements[0].wires[$-1];
         auto span = statements[0].span;
         bool compute = pool.boundaryZero(target, position, true);
@@ -1956,8 +1963,8 @@ private class Expander {
             !controls.length && (name == "cp" || name == "cu1") && operands.length == 2 && args.length == 1 ||
             controls.length == 1 && operands.length == 1 &&
             (name == "t" || name == "tdg" || name == "p" || name == "u1"));
-        if (phasePair && !sqrtT && (name == "t" || name == "tdg" ||
-                args[0] == piLiteral ~ "/4" || args[0] == piLiteral ~ "/8") && reserveAncillas(1)) {
+        if (phasePair && (!sqrtT && (name == "t" || name == "tdg" || args[0] == piLiteral ~ "/4") ||
+                args.length && args[0] == piLiteral ~ "/8") && reserveAncillas(1)) {
             auto flip = controls.length && controls[0].negative;
             auto pair = controls.length ? [controls[0].wire] ~ operands : operands;
             if (pair[0] == pair[1]) throw new Diagnostic(span, "overlapping control and target operands");
