@@ -16,7 +16,7 @@ struct Pauli {
 private alias Terms = Quadratic[Pauli];
 
 bool diagonal(string name) {
-    return ["id", "z", "s", "sdg", "t", "tdg", "rz", "p", "u1", "cp", "cu1", "cz", "diagonal", "gphase"].canFind(name);
+    return ["id", "z", "s", "sdg", "t", "tdg", "st", "stdg", "rz", "p", "u1", "cp", "cu1", "cz", "diagonal", "gphase"].canFind(name);
 }
 
 ulong support(Primitive gate) {

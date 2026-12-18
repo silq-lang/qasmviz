@@ -109,6 +109,8 @@ Matrix unitary(string name, const(double)[] args = null) {
         case "sdg": m.at(1, 1) = -imaginary; return m;
         case "t": m.at(1, 1) = cis(PI / 4); return m;
         case "tdg": m.at(1, 1) = cis(-PI / 4); return m;
+        case "st": m.at(1, 1) = cis(PI / 8); return m;
+        case "stdg": m.at(1, 1) = cis(-PI / 8); return m;
         case "sx", "sxdg":
             auto d = Complex64(0.5, name == "sx" ? 0.5 : -0.5);
             auto o = Complex64(d.re, -d.im);

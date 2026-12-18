@@ -54,11 +54,11 @@ int main(string[] args) {
                     case "-h", "--help":
                         printHelp();
                         return 0;
-                    case "--clifford-t":
-                    case "--clifford-t-ext":
+                    case "--clifford-t", "--clifford-t-ext", "--clifford-st", "--clifford-st-ext":
                         if (options.cliffordT || options.hardware.flag.length) throw new Exception("at most one target may be specified");
                         options.cliffordT = true;
-                        if (flag == "--clifford-t-ext") {
+                        options.sqrtT = flag == "--clifford-st" || flag == "--clifford-st-ext";
+                        if (flag == "--clifford-t-ext" || flag == "--clifford-st-ext") {
                             auto choices = "all";
                             if (split >= 0) choices = value();
                             else if (i + 1 < args.length) {
@@ -68,7 +68,7 @@ int main(string[] args) {
                                     ++i;
                                 }
                             }
-                            options.basis = parseBasis(choices);
+                            options.basis = parseBasis(choices, options.sqrtT);
                         }
                         break;
                     case "--cx-u", "--tk2", "--cx-sx", "--cz-sx", "--ecr-sx", "--iswap-rx", "--rzz-rx",
@@ -148,8 +148,8 @@ int main(string[] args) {
                 }
             } else paths ~= arg;
         }
-        if (epsilonSet && !options.cliffordT) throw new Exception("--eps requires --clifford-t");
-        if (loopLimit && !options.cliffordT) throw new Exception("--max-loop-variants requires --clifford-t");
+        if (epsilonSet && !options.cliffordT) throw new Exception("--eps requires --clifford-t or --clifford-st");
+        if (loopLimit && !options.cliffordT) throw new Exception("--max-loop-variants requires --clifford-t or --clifford-st");
         if (!options.seed.isNull && !options.simulate) throw new Exception("--seed requires --run or --shots");
         if (hostLibrary.length) options.host = new HostLibrary(hostLibrary);
         scope(exit) if (options.host !is null) options.host.close();
@@ -214,6 +214,7 @@ private void printHelp() {
     writeln();
     writeln("Select at most one target");
     writeln("  --clifford-t  --clifford-t-ext[=GATES]  --cx-u  --tk2");
+    writeln("  --clifford-st --clifford-st-ext[=GATES]  Clifford + sqrt(T)");
     writeln("  --cx-sx  --cz-sx  --ecr-sx  --iswap-rx  --rzz-rx  --rxx-rx  --cx-rx  --cz-rx");
     writeln("  --xxphase-rx  --sqrtiswap-phxz  --ibm-eagle  --ibm-heron  --ibm-heron-frac");
     writeln("  --rigetti  --aqt  --iqm  --quantinuum-h  --quera-gemini  --ionq-aria  --ionq-forte");

@@ -63,6 +63,10 @@ final class Qasm2Writer {
     }
 
     void gate(string name, size_t[] wires, double[] angles, string guard = "", string modifier = "") {
+        if (name == "st" || name == "stdg") {
+            angles = [cast(double)(name == "st" ? PI / 8 : -PI / 8)];
+            name = "u1";
+        }
         name = canonicalName(name);
         if (modifier.length) {
             auto open = modifier == "negctrl";

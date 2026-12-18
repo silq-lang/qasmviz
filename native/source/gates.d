@@ -136,8 +136,25 @@ struct Synthesis {
 
     // Both backends write matrix products, so the last letter executes first.
     void emitWord(string word, Wire wire) {
-        int omega;
+        int omega, eighths;
+        void flush() {
+            if (eighths) p(Angle(Rational(eighths) / Rational(8)), wire);
+            eighths = 0;
+        }
         foreach_reverse (letter; word) {
+            // Absorb T next to sqrt(T) into an inverse sqrt(T) and S.
+            if (approximation.sqrtT) {
+                switch (letter) {
+                    case 'Q': ++eighths; continue;
+                    case 'q': --eighths; continue;
+                    case 'T': eighths += 2; continue;
+                    case 't': eighths -= 2; continue;
+                    case 'S': eighths += 4; continue;
+                    case 's': eighths -= 4; continue;
+                    case 'Z': eighths += 8; continue;
+                    default: flush(); break;
+                }
+            }
             switch (letter) {
                 case 'I': break;
                 case 'H': emit("h", wire); break;
@@ -152,6 +169,7 @@ struct Synthesis {
                 default: throw new SynthesisError(span, "unexpected gate in synthesis word");
             }
         }
+        flush();
         if (omega) phase(Angle(Rational(omega) / Rational(4)));
     }
 
@@ -188,8 +206,23 @@ struct Synthesis {
         alignedWord(word, wire, inputs);
     }
 
+    bool exactPhase(Angle angle) {
+        if (!angle.exact) return false;
+        return (angle.turnsOfPi * Rational(approximation !is null && approximation.sqrtT ? 8 : 4)).isInteger();
+    }
+
     void p(Angle angle, Wire wire) {
         auto k = quarters(angle);
+        if (k < 0 && exactPhase(angle)) {
+            // Odd eighths need one sqrt(T) and a Clifford correction.
+            // Choose the sign giving the cheapest remaining quarter-turn.
+            auto eighths = angle.turnsOfPi * Rational(8);
+            auto residue = (eighths.numerator % 16 + 16) % 16;
+            int sign = residue % 4 == 3 ? -1 : 1;
+            emit(sign == 1 ? "st" : "stdg", wire);
+            p(angle.add(Angle(Rational(-sign) / Rational(8))), wire);
+            return;
+        }
         if (k < 0) {
             approximateRz(angle, wire);
             phase(angle.half());
@@ -223,7 +256,7 @@ struct Synthesis {
         }
         if (name == "ry") emit("sdg", w);
         if (name != "rz") emit("h", w);
-        if (k < 0) approximateRz(angle, w);
+        if (k < 0 && !exactPhase(angle)) approximateRz(angle, w);
         else {
             p(angle, w);
             phase(angle.half().negated());

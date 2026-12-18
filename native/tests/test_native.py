@@ -1662,6 +1662,29 @@ qubit q; int v = select(1); if (v == 7) { x q; }"""
             self.assertEqual(reply.returncode, 2)
             self.assertIn('--eps', reply.stderr)
 
+    def test_exact_sqrt_t_targets_and_exports(self):
+        for flag in ('--clifford-st', '--clifford-st-ext', '--clifford-st-ext=[s,sx,ecr]'):
+            for k in (1, -1, 3, 7, 9, -11):
+                with self.subTest(flag=flag, k=k):
+                    source = HEADER + f'qubit q; ry({k}*pi/8) q;'
+                    raw = json.loads(cli(source, '--run', '--json').stdout)['statevector']
+                    result = json.loads(cli(source, flag, '--cost', '--dump', '--dump2', '--run', '--json').stdout)
+                    counts = result['gates']['gates']
+                    self.assertEqual(counts.get('st', 0) + counts.get('stdg', 0), 1)
+                    self.assertEqual(result['t-count']['upper'], 0)
+                    states = [result['run']['statevector']]
+                    for fmt in ('qasm3', 'qasm2'):
+                        states.append(json.loads(cli(result[fmt], '--run', '--json').stdout)['statevector'])
+                    for state in states:
+                        for a, b in zip(raw, state, strict=True):
+                            self.assertEqual(a['basis'], b['basis'])
+                            self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']))
+
+    def test_sqrt_t_target_validation(self):
+        for other in ('--clifford-t', '--cx-u', '--clifford-st-ext'):
+            self.assertIn('at most one target', cli('', '--clifford-st', other, check=False).stderr)
+        self.assertIn('bracketed', cli('', '--clifford-st-ext=bad', check=False).stderr)
+
     def test_approximation_is_never_assumed_in_unsynthesized_costs(self):
         source = HEADER + 'qubit q; rz(0.7853981633974484) q;'
         out = json.loads(cli(source, '--json').stdout)

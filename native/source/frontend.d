@@ -388,7 +388,7 @@ private class Shot {
 }
 
 struct Options {
-    bool cliffordT, simulate, dump2, show, defaultShow, noCancelSwaps, legacyU;
+    bool cliffordT, sqrtT, simulate, dump2, show, defaultShow, noCancelSwaps, legacyU;
     bool skipCosts, skipQasm3, compact;
     long folding = -1;
     CliffordBasis basis;
@@ -477,7 +477,7 @@ private class Frontend {
         this.program = program;
         this.options = options;
         inferGateValues = usesClassicalGateValues(program.statements);
-        if (options.cliffordT) approximation = new Approximation(options.epsilon);
+        if (options.cliffordT) approximation = new Approximation(options.epsilon, options.sqrtT);
         scopes.length = 1;
         if (program.source.canFind('$')) collectPhysical(program.statements);
     }
@@ -778,6 +778,7 @@ private class Frontend {
 
     static long primitiveT(Primitive primitive) {
         if (primitive.name == "t" || primitive.name == "tdg") return 1;
+        if (primitive.name == "st" || primitive.name == "stdg") return 0;
         if (primitive.name == "gphase" || cliffordNames.canFind(primitive.name)) return 0;
         double[] angles;
         auto p = primitive.parameters;
@@ -805,7 +806,9 @@ private class Frontend {
         return total;
     }
 
-    static string primitiveLabel(Primitive primitive) {
+    string primitiveLabel(Primitive primitive) {
+        if (primitive.name == "st" || primitive.name == "stdg")
+            return "p(" ~ unshadowedPhase(primitive.name == "st" ? "pi / 8" : "-pi / 8") ~ ")";
         if (!primitive.parameters.length) return primitive.name;
         string[] arguments;
         foreach (value; primitive.parameters) arguments ~= format!"%.17g"(value);
@@ -5007,7 +5010,7 @@ private class Frontend {
 
     Approximation rotationApproximation(double epsilon) {
         if (auto cached = epsilon in rotationApproximations) return *cached;
-        auto synthesis = new Approximation(epsilon);
+        auto synthesis = new Approximation(epsilon, options.sqrtT);
         rotationApproximations[epsilon] = synthesis;
         return synthesis;
     }

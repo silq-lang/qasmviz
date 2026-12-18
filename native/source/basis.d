@@ -129,15 +129,16 @@ final class CliffordBasis {
     private bool[string] supported;
     private Description[string] replacements;
 
-    this(string[] requested) {
+    this(string[] requested, bool sqrtT = false) {
         string[] allowed;
         foreach (name; requested) {
-            if (name == "t" || name == "tdg") continue;
+            if (name == "t" || name == "tdg" || sqrtT && (name == "st" || name == "stdg")) continue;
             if (!cliffordNames.canFind(name)) throw new Exception("unsupported Clifford generator " ~ name);
             if (name !in supported) allowed ~= name;
             supported[name] = true;
         }
         supported["t"] = supported["tdg"] = true;
+        if (sqrtT) supported["st"] = supported["stdg"] = true;
         string[] one, two;
         foreach (name; cliffordNames) {
             if (name in supported) continue;
@@ -164,11 +165,11 @@ final class CliffordBasis {
     }
 }
 
-CliffordBasis parseBasis(string specification) {
-    if (specification == "all") return new CliffordBasis(cliffordNames.dup);
+CliffordBasis parseBasis(string specification, bool sqrtT = false) {
+    if (specification == "all") return new CliffordBasis(cliffordNames.dup, sqrtT);
     specification = specification.strip();
     if (specification.length < 2 || specification[0] != '[' || specification[$-1] != ']')
-        throw new Exception("--clifford-t-ext expects a bracketed gate list");
+        throw new Exception((sqrtT ? "--clifford-st-ext" : "--clifford-t-ext") ~ " expects a bracketed gate list");
     auto names = specification[1 .. $-1].split(",");
     if (names.length && !names[$-1].strip().length) names = names[0 .. $-1];
     foreach (ref name; names) {
@@ -176,7 +177,7 @@ CliffordBasis parseBasis(string specification) {
         if (name.length > 1 && (name[0] == '\'' || name[0] == '"') && name[$-1] == name[0])
             name = name[1 .. $-1];
     }
-    return new CliffordBasis(names);
+    return new CliffordBasis(names, sqrtT);
 }
 
 string cliffordDefinitions(string[] requested) {
