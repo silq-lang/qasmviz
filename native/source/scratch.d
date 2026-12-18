@@ -102,13 +102,13 @@ final class ScratchPool {
         }
     }
 
-    string[] available(size_t position, size_t count) {
+    string[] available(size_t position, size_t count, bool dirty = false) {
         string[] result;
         if (opaque || !count) return result;
         foreach (ref reg; registers) {
             if (reg.aliased) continue;
-            auto entry = position < reg.whole.first ? input : size_t.max;
-            auto exitWidth = position > reg.whole.last ? output : size_t.max;
+            auto entry = position < reg.whole.first ? (dirty ? 0 : input) : size_t.max;
+            auto exitWidth = position > reg.whole.last ? (dirty ? 0 : output) : size_t.max;
             auto first = max(reg.start, min(entry, exitWidth));
             if (first >= reg.start + reg.size) continue;
             foreach (i; first - reg.start .. reg.size) {

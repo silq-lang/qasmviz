@@ -161,11 +161,11 @@ private class Expander {
         source = appender!string();
         if (program.source.canFind('$')) {
             if (bounds.specified) throw new Exception("logical widths require declared qubits");
-        } else if (maxWidth || bounds.specified) setSpareWidth(maxWidth, bounds);
+        } else if (maxWidth || bounds.specified || optimizeControls) setSpareWidth(maxWidth, bounds);
     }
 
     void setSpareWidth(size_t maxWidth, ref Boundaries bounds) {
-        if (bounds.specified && optimizeControls) pool = new ScratchPool;
+        if (optimizeControls) pool = new ScratchPool;
         Name[string] names;
         size_t width;
         foreach (stmt; program.statements) {
@@ -174,13 +174,14 @@ private class Expander {
                 ++remainingRegisters;
                 auto size = stmt.size is null ? new BigInt(1) : integerConstant(stmt.size, names);
                 if (size is null || *size <= 0 || *size > int.max) {
+                    pool = null;
                     if (bounds.specified) throw new Diagnostic(stmt.span, "logical widths require static register sizes");
                     return;
                 }
                 auto extent = cast(size_t)size.toLong();
                 if (pool !is null) {
                     pool.add(stmt.name, width, extent, stmt.size !is null);
-                    bounds.extents[stmt.name] = extent;
+                    if (bounds.specified) bounds.extents[stmt.name] = extent;
                 }
                 width += extent;
             } else if (stmt.constant && (stmt.type == Type.int_ || stmt.type == Type.uint_)) {
@@ -1783,6 +1784,10 @@ private class Expander {
         if (wires > 2 && !fitsUnitary(wires, limit))
             throw new Diagnostic(span, "powered unitary exceeds the matrix budget from --max-inline-statements");
         if (gate in retained) return;
+        // Retained gate definitions cannot capture top-level workspace.
+        auto insert = ancillaInsert;
+        ancillaInsert = 0;
+        scope(exit) ancillaInsert = insert;
         auto previous = source;
         source = appender!string();
         scope(exit) source = previous;
@@ -1953,12 +1958,12 @@ private class Expander {
     // V D V†, where D is diagonal. For >=4 controls the last rotation
     // control is available as a dirty flag and must be restored even on
     // superpositions. The two target toggles XOR out its initial value.
-    void borrowedFlip(string[] controls, string borrowed, string target, Span span, bool undo) {
-        if (controls.length == 2) {
+    void borrowedFlip(string[] controls, string borrowed, string target, Span span, bool undo, bool exact = false) {
+        if (!exact && controls.length == 2) {
             relativeX(controls[0], controls[1], target, span);
             return;
         }
-        if (controls.length == 3) {
+        if (!exact && controls.length == 3) {
             // Relative-phase C3X. The inner four phases are conjugated
             // by two H-T-CX-Tdg-H blocks. Reverse the whole word for V†.
             auto a = controls[0], b = controls[1], c = controls[2];
@@ -1977,7 +1982,10 @@ private class Expander {
         auto first = pair.steps[0];
         void toggle() {
             applySteps(pair.steps[1 .. $], span, false);
-            relativeX(pair.left, pair.right, target, span);
+            if (exact) {
+                countExpansion(span, 1);
+                writeGate("ccx", [], [pair.left, pair.right, target]);
+            } else relativeX(pair.left, pair.right, target, span);
             applySteps(pair.steps[1 .. $], span, true);
         }
         // When the first pair is not set the two toggles are identical,
@@ -2105,6 +2113,20 @@ private class Expander {
                         if (name == "z") writeGate("h", [], operands);
                         if (name == "y") writeGate("s", [], operands);
                     })) return;
+                // Even an arbitrary (possibly entangled) spectator can
+                // serve as a dirty flag. Two exact closing Toffolis remove
+                // the dependence on its initial value and preserve phase.
+                if (optimizeControls && controls.length > 2 && pool !is null && ancillaInsert) {
+                    auto dirty = pool.available(position, 1, true);
+                    if (dirty.length) {
+                        if (name == "y") writeGate("sdg", [], operands);
+                        if (name == "z") writeGate("h", [], operands);
+                        borrowedFlip(controls, dirty[0], operands[0], span, false, true);
+                        if (name == "z") writeGate("h", [], operands);
+                        if (name == "y") writeGate("s", [], operands);
+                        return;
+                    }
+                }
                 auto toffoli = controls.length == 2 || reserveAncillas(controls.length - 2);
                 if (name == "y") writeGate("sdg", [], operands);
                 auto conjugate = toffoli ? name == "z" : name != "z";
