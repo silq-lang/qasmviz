@@ -479,9 +479,28 @@ private class Expander {
             relativeX(pair[0], pair[1], first[$-1], span);
             if (compute) writeGate("sdg", [], [first[$-1]]);
         }
-        if ((compute || erase) && first.length == 3) logicalAnd(first[0 .. 2]);
-        else if (!(compute || erase) || !withControls(first[0 .. $-1], span, false, &logicalAnd))
-            emitGate(statements[0], names);
+        auto controls = first[0 .. $-1];
+        if (!compute && !erase) emitGate(statements[0], names);
+        else if (controls.length == 2) logicalAnd(controls);
+        else if (controls.length == 3) {
+            // On target zero the relative C3X adds i^(ab + abc).
+            // One controlled S-dagger and one S-dagger remove it.
+            countExpansion(span, 2);
+            if (erase) writeGate("s", [], [first[$-1]]);
+            borrowedFlip(controls, "", first[$-1], span, erase);
+            writeGate("cp", [(erase ? "" : "-") ~ piLiteral ~ "/2"], controls[0 .. 2]);
+            if (compute) writeGate("sdg", [], [first[$-1]]);
+        } else if (!withControls(controls, span, false, &logicalAnd)) {
+            // H Rz(pi) H = -i X. On the promised subspace the target
+            // itself records whether the conditional phase needs repair.
+            auto wire = first[$-1 .. $];
+            countExpansion(span, 3);
+            if (erase) writeGate("sdg", [], wire);
+            writeGate("h", [], wire);
+            splitRotation(piLiteral, controls, wire[0], span, erase);
+            writeGate("h", [], wire);
+            if (compute) writeGate("s", [], wire);
+        }
 
         if (!erase) foreach_reverse (other; others) writeGate("cx", [], [first[$-1], other]);
         return 1 + others.length;
