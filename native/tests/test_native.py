@@ -136,7 +136,7 @@ p(a*pi/2 + b*b*pi/4) q;
 
     def test_nonbinary_angle_period_specializes_negative_and_positive_residues(self):
         if 'Approximate synthesis: available' not in cli('', '--help').stdout:
-            self.skipTest('GridSynth submodule build is disabled')
+            self.skipTest('Approximate synthesis is disabled')
         source = HEADER + 'input int[64] cycles; qubit q; h q; p(cycles*pi*2/3) q;'
         report = json.loads(cli(source, '--clifford-t', '--max-loop-variants=3', '--eps=1e-7',
                                 '--dump', '--cost', '--json').stdout)
@@ -152,7 +152,7 @@ p(a*pi/2 + b*b*pi/4) q;
 
     def test_nondyadic_angle_feedback_reduces_wide_integer_terms_before_approximation(self):
         if 'Approximate synthesis: available' not in cli('', '--help').stdout:
-            self.skipTest('GridSynth submodule build is disabled')
+            self.skipTest('Approximate synthesis is disabled')
         source = HEADER + """input int[128] n; qubit[2] q; h q;
 crz((n*n+1)*pi/7 + (n-1)*pi/3) q[0],q[1];
 """
@@ -182,7 +182,7 @@ crz((n*n+1)*pi/7 + (n-1)*pi/3) q[0],q[1];
 
     def test_wide_fixed_point_controlled_rotation_replays_within_epsilon(self):
         if 'Approximate synthesis: available' not in cli('', '--help').stdout:
-            self.skipTest('GridSynth submodule build is disabled')
+            self.skipTest('Approximate synthesis is disabled')
         source = HEADER + 'input angle[12] turn; qubit[2] q; h q; crz(turn) q[0],q[1];'
         lowered = cli(source, '--clifford-t', '--eps=1e-6', '--max-loop-variants=8', '--dump').stdout
         self.assertIn('if (turn[11])', lowered)
@@ -195,7 +195,7 @@ crz((n*n+1)*pi/7 + (n-1)*pi/3) q[0],q[1];
 
     def test_continuous_runtime_rotations_compile_and_keep_phase_for_large_angles(self):
         if 'Approximate synthesis: available' not in cli('', '--help').stdout:
-            self.skipTest('GridSynth submodule build is disabled')
+            self.skipTest('Approximate synthesis is disabled')
         source = HEADER + 'input float[64] theta; qubit q; h q; rz(theta) q;'
         flags = ('--clifford-t', '--eps=1e-5', '--max-loop-variants=1')
         lowered = cli(source, *flags, '--dump').stdout
@@ -217,7 +217,7 @@ crz((n*n+1)*pi/7 + (n-1)*pi/3) q[0],q[1];
 
     def test_runtime_euler_rotation_preserves_global_and_controlled_phases(self):
         if 'Approximate synthesis: available' not in cli('', '--help').stdout:
-            self.skipTest('GridSynth submodule build is disabled')
+            self.skipTest('Approximate synthesis is disabled')
         inputs = 'input float[64] theta; input float[64] phi; qubit[2] q;'
         cases = [
             'OPENQASM 3.0; ' + inputs + 'U(theta,phi,-theta) q[0];',
@@ -257,7 +257,7 @@ ctrl @ U(turn, pi, -turn) q[0],q[1];
 
     def test_runtime_clifford_t_rotations_broadcast_on_fixed_and_runtime_ranges(self):
         if 'Approximate synthesis: available' not in cli('', '--help').stdout:
-            self.skipTest('GridSynth submodule build is disabled')
+            self.skipTest('Approximate synthesis is disabled')
         source = HEADER + (
             'input float[64] theta; input int[32] last; qubit[4] q; h q; '
             'negctrl @ ry(theta) q[0:1], q[3]; ctrl @ U(theta,pi/2,0) q[{0,1}], q[2]; '
@@ -275,7 +275,7 @@ ctrl @ U(turn, pi, -turn) q[0],q[1];
 
     def test_clifford_t_accepts_runtime_array_elements_casts_and_math_functions(self):
         if 'Approximate synthesis: available' not in cli('', '--help').stdout:
-            self.skipTest('GridSynth submodule build is disabled')
+            self.skipTest('Approximate synthesis is disabled')
         source = HEADER + """input int[64] index; qubit q; h q;
 array[float[64], 2] samples = {0.7, -0.3};
 complex[float[64]] value = complex[float[64]](samples[index]) + 0.2im;
@@ -439,7 +439,7 @@ h q[0]; p(int(selected[-3])*pi/4) q[0];
 
     def test_continuous_controlled_euler_broadcast_preserves_lane_order(self):
         if 'Approximate synthesis: available' not in cli('', '--help').stdout:
-            self.skipTest('GridSynth submodule build is disabled')
+            self.skipTest('Approximate synthesis is disabled')
         source = HEADER + """input int[64] last; input float[64] theta; qubit[3] q; qubit tail; qubit target;
 let picked = q[0:last] ++ tail; h picked;
 ctrl @ U(theta,pi/2,0) picked,target;
@@ -1707,7 +1707,7 @@ qubit q; int v = select(1); if (v == 7) { x q; }"""
         self.assertNotIn('st-count', raw)
         self.assertNotIn('weighted-t-depth', raw)
 
-    def test_sqrt_t_feedback_counts_join_before_weighting_bounds(self):
+    def test_sqrt_t_feedback_combines_weights_before_joining_branches(self):
         source = HEADER + """qubit[3] q; h q[0]; bit c = measure q[0];
 if (c) { p(pi/8) q[1]; } else { t q[2]; }
 """
@@ -2251,7 +2251,7 @@ pow(int(m)/2.0) @ x q[1];"""
 
     def test_continuous_powers_of_fixed_one_qubit_gates_lower_with_their_phases(self):
         if 'Approximate synthesis: available' not in cli('', '--help').stdout:
-            self.skipTest('GridSynth submodule build is disabled')
+            self.skipTest('Approximate synthesis is disabled')
         source = HEADER + """input float[64] exponent; qubit[2] q; h q;
 pow(exponent) @ U(0.71,-0.23,0.4) q[1];
 negctrl @ pow(exponent) @ U(0.93,0.4,-0.7) q[0],q[1];
@@ -2270,7 +2270,7 @@ negctrl @ pow(exponent) @ U(0.93,0.4,-0.7) q[0],q[1];
 
     def test_continuous_powers_of_diagonal_gates_keep_exact_pi_ratios(self):
         if 'Approximate synthesis: available' not in cli('', '--help').stdout:
-            self.skipTest('GridSynth submodule build is disabled')
+            self.skipTest('Approximate synthesis is disabled')
         source = HEADER + """input float[64] exponent; qubit[2] q; h q;
 pow(exponent) @ U(0,pi/3,pi/5) q[1];
 pow(exponent) @ cu(0,pi/3,pi/5,pi/4) q[0],q[1];
@@ -2288,7 +2288,7 @@ pow(exponent) @ cu(0,pi/3,pi/5,pi/4) q[0],q[1];
 
     def test_continuous_powers_resolve_static_inner_modifiers_in_order(self):
         if 'Approximate synthesis: available' not in cli('', '--help').stdout:
-            self.skipTest('GridSynth submodule build is disabled')
+            self.skipTest('Approximate synthesis is disabled')
         source = HEADER + """input float[64] exponent; qubit[2] q; h q;
 negctrl @ inv @ pow(exponent) @ pow(2.0) @ U(0,0,3*pi/4) q[0],q[1];
 pow(exponent) @ inv @ pow(1.25) @ dcx q[0],q[1];
@@ -2306,7 +2306,7 @@ pow(exponent) @ inv @ pow(1.25) @ dcx q[0],q[1];
 
     def test_continuous_powers_of_fixed_two_qubit_gates_replay_in_clifford_t(self):
         if 'Approximate synthesis: available' not in cli('', '--help').stdout:
-            self.skipTest('GridSynth submodule build is disabled')
+            self.skipTest('Approximate synthesis is disabled')
         source = HEADER + """input float[64] exponent; qubit[2] q;
 gate twist a,b { h b; rx(0.37) a; cx a,b; t b; }
 x q[0]; h q[1];
@@ -2325,7 +2325,7 @@ pow(exponent) @ twist q[0],q[1];
 
     def test_continuous_controlled_two_qubit_powers_preserve_both_control_branches(self):
         if 'Approximate synthesis: available' not in cli('', '--help').stdout:
-            self.skipTest('GridSynth submodule build is disabled')
+            self.skipTest('Approximate synthesis is disabled')
         source = HEADER + """input float[64] exponent; qubit[3] q;
 h q[0]; x q[1]; h q[2];
 negctrl @ pow(exponent) @ dcx q[0],q[1],q[2];
@@ -2343,7 +2343,7 @@ negctrl @ pow(exponent) @ dcx q[0],q[1],q[2];
 
     def test_continuous_powers_of_wider_user_unitaries_respect_the_matrix_budget(self):
         if 'Approximate synthesis: available' not in cli('', '--help').stdout:
-            self.skipTest('GridSynth submodule build is disabled')
+            self.skipTest('Approximate synthesis is disabled')
         source = HEADER + """input float[64] exponent; qubit[3] q;
 gate phase_ladder a,b,c { p(pi/4) a; cp(pi/3) b,c; }
 h q; pow(exponent) @ phase_ladder q[0],q[1],q[2];

@@ -6,9 +6,13 @@ INSTALL = install
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 INCLUDEDIR ?= $(PREFIX)/include
+DOCDIR ?= $(PREFIX)/share/doc/qasmviz
 # An explicit GRIDSYNTH setting preserves the legacy build interface.
-CYCLOSYNTH ?= $(if $(filter undefined,$(origin GRIDSYNTH)),$(if $(wildcard vendor/cyclosynth/Cargo.toml),1,0),0)
-CYCLOSYNTH := $(CYCLOSYNTH)
+ifeq ($(origin GRIDSYNTH),undefined)
+CYCLOSYNTH ?= $(if $(wildcard vendor/cyclosynth/Cargo.toml),1,0)
+else
+CYCLOSYNTH ?= 0
+endif
 GRIDSYNTH ?= $(if $(filter 1,$(CYCLOSYNTH)),0,$(if $(wildcard vendor/rsgridsynth/Cargo.toml),1,0))
 SYSTEM_LIBS ?= 0
 FEZ_DATA_DIR = vendor/qiskit-ibm-runtime/qiskit_ibm_runtime/fake_provider/backends/fez
@@ -65,6 +69,10 @@ install: $(BINARY)
 	$(INSTALL) -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(INCLUDEDIR)"
 	$(INSTALL) -m 0755 $(BINARY) "$(DESTDIR)$(BINDIR)/qasmviz"
 	$(INSTALL) -m 0644 include/qasmviz_host.h "$(DESTDIR)$(INCLUDEDIR)/qasmviz_host.h"
+ifeq ($(CYCLOSYNTH),1)
+	$(INSTALL) -d "$(DESTDIR)$(DOCDIR)/cyclosynth"
+	$(INSTALL) -m 0644 vendor/cyclosynth/LICENSE vendor/cyclosynth/THIRD_PARTY.md "$(DESTDIR)$(DOCDIR)/cyclosynth/"
+endif
 
 test: $(PROGRAM)
 	$(PYTHON) tests/test_native.py $(PROGRAM)

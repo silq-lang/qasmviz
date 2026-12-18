@@ -1,37 +1,49 @@
 # Native qasmviz
 
-The D executable reads OpenQASM 2 and OpenQASM 3, lowers circuits to Clifford+T
-or hardware gate sets, draws circuits, estimates resource costs, and simulates
+The D executable reads OpenQASM 2 and OpenQASM 3, lowers circuits to Clifford+T,
+Clifford+√T, or hardware gate sets, draws circuits, estimates resource costs, and simulates
 classical feedback. The executable runs independently of Python.
 
 ## Build and install
 
-The minimal build uses LDC and GNU Make. It includes exact Clifford+T synthesis
-and the portable and hardware-family gate sets.
+The minimal build uses LDC and GNU Make. It includes exact Clifford+T and
+Clifford+√T synthesis and the portable and hardware-family gate sets.
 
 ```sh
 make -C native GRIDSYNTH=0 FEZ=0
 native/build/qasmviz --help
 ```
 
-The full build adds approximate synthesis through GridSynth and routing and
-timing for the pinned FakeFez device. It also requires Cargo and Rust. CI uses
-LDC 1.41.0 and Rust 1.100.1.
+The full build uses [cyclosynth](https://github.com/mtweiden/cyclosynth)
+for approximate synthesis and the pinned FakeFez data for device routing and
+timing. It requires Rust, Cargo, a C toolchain and m4. Cargo builds the
+multiprecision libraries from source by default. To link compatible installed
+GMP, MPFR and MPC development libraries, pass `SYSTEM_LIBS=1`.
 
 ```sh
-git submodule update --init native/vendor/rsgridsynth native/vendor/qiskit-ibm-runtime
-make -C native GRIDSYNTH=1 FEZ=1
-make -C native GRIDSYNTH=1 FEZ=1 install PREFIX="$HOME/.local"
+git submodule update --init native/vendor/cyclosynth native/vendor/qiskit-ibm-runtime
+make -C native
+make -C native install PREFIX="$HOME/.local"
 ```
 
-The install target copies the executable and C host header into `PREFIX`.
-Use `DESTDIR` to stage installation for packaging. `GRIDSYNTH` and `FEZ`
-default to enabled when their respective submodules are available.
+The install target copies the executable and C host header into `PREFIX`
+and includes the cyclosynth notices for builds using it. Use `DESTDIR` for
+staging. You can set `FEZ=0` independently.
+
+With no explicit backend choice, Make prefers an initialized cyclosynth
+submodule, falls back to an initialized rsgridsynth submodule and otherwise
+builds the exact-only version. Use `CYCLOSYNTH=1` to require cyclosynth.
+For the legacy Clifford+T backend, initialize `native/vendor/rsgridsynth`
+and pass `GRIDSYNTH=1`. An explicit `GRIDSYNTH=0` retains the previous
+exact-only build unless you also specify `CYCLOSYNTH=1`.
+Check the backend with `qasmviz --help`.
 
 ## Compile, inspect, and simulate
 
 ```sh
 qasmviz --clifford-t --dump circuit.qasm
+qasmviz --clifford-st --dump --cost --json circuit.qasm
+qasmviz --clifford-st-ext=[s,sx,ecr] --eps=1e-6 --dump circuit.qasm
 qasmviz --fez --show --fold=100 --cost circuit.qasm
 qasmviz --run --seed=7 --json circuit.qasm
 qasmviz --shots=1000 --seed=7 --json circuit.qasm
@@ -56,6 +68,39 @@ qasmviz --shots=1000 --seed=7 --json circuit.qasm
 - `--host-library FILE` loads a POSIX shared library for typed extern calls
   and ideal calibration models. The request and reply formats are documented
   in [qasmviz_host.h](include/qasmviz_host.h).
+
+## Clifford synthesis and costs
+
+`--clifford-t` and `--clifford-st` use H, S, S† and CX for the Clifford
+part. The corresponding `-ext` flags accept the same optional Clifford
+generator list. Both families allow T and T†. The second family also allows
+√T and √T†, reported as `st` and `stdg`. They are emitted as `p(±pi / 8)`
+in OpenQASM 3 and as `u1` in OpenQASM 2. Exact eighth turns work without Rust.
+
+For an approximate U, u2 or u3 with multiple inexact Euler angles,
+cyclosynth tries joint synthesis at `--eps` ≥ 1e-10 for Clifford+T and
+≥ 1e-8 for Clifford+√T. For tighter budgets or a failed joint search,
+qasmviz synthesizes the Euler components separately. The default remains
+1e-10 per synthesized rotation. This is a local tolerance and errors may
+accumulate across a circuit. Joint searches can take longer than axial
+synthesis. Single-axis calls pass rational multiples of π as exact ratios
+when they fit signed 64-bit integers. Other angles use double precision.
+The bridge checks the returned distance, reverses the matrix-product
+word for execution and recovers its phase against the requested unitary.
+
+In both √T modes, `t-count` and `t-depth` still refer to T and T†.
+The extra metrics are
+
+- `st-count` and `st-depth` for √T and √T†.
+- `weighted-t-count` for T-count plus three times √T-count, using
+  cyclosynth's default relative cost.
+- `weighted-t-depth` for the critical path with T weight 1 and √T
+  weight 3. For example, a T and a √T on independent wires cost 4 in
+  total and have weighted depth 3.
+
+These metrics also participate in dynamic bounds and expectations.
+The exact statevector proof uses the Clifford+T number field, so feedback
+probabilities requiring more general algebraic values may remain unknown.
 
 ## Test
 

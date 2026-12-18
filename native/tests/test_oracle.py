@@ -87,7 +87,7 @@ h q[3]; sx q[2]; gphase(pi/11);
     def test_approximate_rotation_error_bounds_include_global_phase(self):
         help_text = subprocess.check_output([BINARY, '--help'], text=True)
         if 'Approximate synthesis: available' not in help_text:
-            self.skipTest('GridSynth submodule build is disabled')
+            self.skipTest('Approximate synthesis is disabled')
         case, = [case for case in MANIFEST['cases'] if case['name'] == 'per-rotation-approximation-budget']
         run_case(case, [BINARY])
         from qiskit import QuantumCircuit
@@ -416,7 +416,7 @@ h q[3]; sx q[2]; gphase(pi/11);
 
     def test_fractional_two_qubit_target_approximation_preserves_phase(self):
         if 'Approximate synthesis: available' not in subprocess.check_output([BINARY, '--help'], text=True):
-            self.skipTest('GridSynth submodule build is disabled')
+            self.skipTest('Approximate synthesis is disabled')
         from qiskit import QuantumCircuit
 
         base = QuantumCircuit(2)
