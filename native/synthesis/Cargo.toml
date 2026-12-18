@@ -1,0 +1,17 @@
+[package]
+name = "qasmviz-synthesis"
+version = "0.1.0"
+edition = "2021"
+license = "BSL-1.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+system-libs = ["gmp-mpfr-sys/use-system-libs"]
+
+[dependencies]
+rsgridsynth = { path = "../vendor/rsgridsynth" }
+cyclosynth = { path = "../vendor/cyclosynth" }
+gmp-mpfr-sys = { version = "1.7", optional = true }

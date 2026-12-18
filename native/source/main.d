@@ -106,6 +106,10 @@ int main(string[] args) {
                         hostLibrary = value();
                         if (!hostLibrary.length) throw new Exception("--host-library requires a file path");
                         break;
+                    case "--use-cyclosynth":
+                        if (split >= 0) throw new Exception("--use-cyclosynth takes no value");
+                        options.useCycloSynth = true;
+                        break;
                     case "--eps":
                         auto epsilon = to!double(value());
                         if (!isFinite(epsilon) || epsilon < 0 || epsilon > 1)
@@ -148,6 +152,10 @@ int main(string[] args) {
                 }
             } else paths ~= arg;
         }
+        if (options.useCycloSynth && !options.cliffordT)
+            throw new Exception("--use-cyclosynth requires --clifford-t or --clifford-st");
+        if (options.useCycloSynth && !hasCycloSynth)
+            throw new Exception("--use-cyclosynth requires a build with CYCLOSYNTH=1");
         if (epsilonSet && !options.cliffordT) throw new Exception("--eps requires --clifford-t or --clifford-st");
         if (loopLimit && !options.cliffordT) throw new Exception("--max-loop-variants requires --clifford-t or --clifford-st");
         if (!options.seed.isNull && !options.simulate) throw new Exception("--seed requires --run or --shots");
@@ -235,6 +243,7 @@ private void printHelp() {
     writeln("  --input NAME=VALUE           Bind an OpenQASM input.");
     writeln("  --host-library FILE          Load extern implementations and ideal calibration models.");
     writeln("  --legacy-u                   Use the OpenQASM 2 phase convention for U.");
+    writeln("  --use-cyclosynth             Opt into cyclosynth for Clifford+T (automatic for sqrt(T)).");
     writeln("  --eps E                      Per-rotation approximation budget (default 1e-10).");
     writeln("  --opt N                      Optimization level from 0 through 3 (default 3).");
     writeln("  --width N                    Limit circuit width including ancillas.");
@@ -242,8 +251,9 @@ private void printHelp() {
     writeln("  --max-inline-statements N    Set the inlining work limit (default 10000).");
     writeln("  --no-cancel-swaps            Keep swaps in the all-zero initialization pre-pass.");
     writeln();
-    writeln("Approximate synthesis: ", hasCycloSynth ? "available (cyclosynth)" :
-            hasGridSynth ? "available (GridSynth)" : "build with CYCLOSYNTH=1");
+    writeln("Approximate synthesis: ", hasGridSynth ? "available (GridSynth, default for Clifford+T)" :
+            "build with GRIDSYNTH=1 for default Clifford+T synthesis");
+    writeln("Cyclosynth: ", hasCycloSynth ? "available" : "build with CYCLOSYNTH=1");
     writeln("FakeFez routing: ", hasFakeFez ? "available" : "build with FEZ=1");
 }
 

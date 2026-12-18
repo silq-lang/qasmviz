@@ -33,12 +33,17 @@ struct Input {
 
 final class Approximation {
     double epsilon;
-    bool sqrtT;
+    const bool sqrtT, useCycloSynth;
     private string[const(Input)[]] cache;
 
-    this(double epsilon, bool sqrtT = false) {
+    this(double epsilon, bool sqrtT, bool useCycloSynth) {
         this.epsilon = epsilon;
         this.sqrtT = sqrtT;
+        this.useCycloSynth = sqrtT || useCycloSynth;
+    }
+
+    bool jointAvailable() const {
+        return hasCycloSynth && useCycloSynth && epsilon >= (sqrtT ? 1e-8 : 1e-10);
     }
 
     bool synthesize(const(Input)[] inputs, out string word) {
@@ -48,13 +53,18 @@ final class Approximation {
         }
         char[4096] buffer;
         ptrdiff_t size;
-        version (CycloSynth) {
-            size = qasmviz_cyclosynth(inputs.ptr, inputs.length, epsilon, sqrtT, buffer.ptr, buffer.length);
-        } else version (GridSynth) {
-            if (sqrtT) throw new Exception("approximate Clifford+sqrt(T) synthesis requires CYCLOSYNTH=1");
-            size = qasmviz_gridsynth(inputs[0].radians, epsilon, buffer.ptr, buffer.length);
+        if (useCycloSynth) {
+            version (CycloSynth)
+                size = qasmviz_cyclosynth(inputs.ptr, inputs.length, epsilon, sqrtT, buffer.ptr, buffer.length);
+            else
+                throw new Exception("rotation requires approximate synthesis (build with CYCLOSYNTH=1)");
         } else {
-            throw new Exception("rotation requires approximate synthesis (build with CYCLOSYNTH=1)");
+            assert(inputs.length == 1);
+            version (GridSynth)
+                size = qasmviz_gridsynth(inputs[0].radians, epsilon, buffer.ptr, buffer.length);
+            else
+                throw new Exception("rotation requires approximate synthesis (build with GRIDSYNTH=1" ~
+                                    (hasCycloSynth ? " or pass --use-cyclosynth)" : ")"));
         }
         if (size < 0 || size > buffer.length) return false;
         word = buffer[0 .. cast(size_t) size].idup;

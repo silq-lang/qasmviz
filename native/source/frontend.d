@@ -394,7 +394,7 @@ private class Shot {
 }
 
 struct Options {
-    bool cliffordT, sqrtT, simulate, dump2, show, defaultShow, noCancelSwaps, legacyU;
+    bool cliffordT, sqrtT, useCycloSynth, simulate, dump2, show, defaultShow, noCancelSwaps, legacyU;
     bool skipCosts, skipQasm3, compact;
     long folding = -1;
     CliffordBasis basis;
@@ -484,7 +484,7 @@ private class Frontend {
         this.options = options;
         result.sqrtT = options.sqrtT;
         inferGateValues = usesClassicalGateValues(program.statements);
-        if (options.cliffordT) approximation = new Approximation(options.epsilon, options.sqrtT);
+        if (options.cliffordT) approximation = new Approximation(options.epsilon, options.sqrtT, options.useCycloSynth);
         scopes.length = 1;
         if (program.source.canFind('$')) collectPhysical(program.statements);
     }
@@ -5017,7 +5017,7 @@ private class Frontend {
 
     Approximation rotationApproximation(double epsilon) {
         if (auto cached = epsilon in rotationApproximations) return *cached;
-        auto synthesis = new Approximation(epsilon, options.sqrtT);
+        auto synthesis = new Approximation(epsilon, options.sqrtT, options.useCycloSynth);
         rotationApproximations[epsilon] = synthesis;
         return synthesis;
     }

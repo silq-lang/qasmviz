@@ -1,6 +1,6 @@
 module gates;
 
-import approximation : Approximation, Input, hasCycloSynth;
+import approximation : Approximation, Input;
 import exact : Rational;
 import syntax : Diagnostic, Span;
 import std.format : format;
@@ -186,7 +186,7 @@ struct Synthesis {
         import unitary : Matrix, unitary;
         auto start = operations.length;
         emitWord(word, wire);
-        static if (hasCycloSynth) {
+        if (approximation.useCycloSynth) {
             auto actual = Matrix.identity(2);
             foreach (gate; operations[start .. $])
                 actual = unitary(gate.name) * actual;
@@ -436,17 +436,15 @@ struct Synthesis {
                 // Joint lattice synthesis is useful when several independent
                 // rotations would require approximation. Keep the exact fast
                 // path and the axial construction outside the joint range.
-                static if (hasCycloSynth) {
-                    if (approximation !is null && approximation.epsilon >= (approximation.sqrtT ? 1e-8 : 1e-10) &&
-                        !exactPhase(theta) + !exactPhase(phi) + !exactPhase(lambda) >= 2) {
-                        auto inputs = [Input.fromAngle(theta), Input.fromAngle(phi), Input.fromAngle(lambda)];
-                        string word;
-                        if (approximation.synthesize(inputs, word)) {
-                            alignedWord(word, qs[0], inputs);
-                            phase(phi.add(lambda).half());
-                            if (name == "U") phase(theta.half());
-                            break;
-                        }
+                if (approximation !is null && approximation.jointAvailable &&
+                    !exactPhase(theta) + !exactPhase(phi) + !exactPhase(lambda) >= 2) {
+                    auto inputs = [Input.fromAngle(theta), Input.fromAngle(phi), Input.fromAngle(lambda)];
+                    string word;
+                    if (approximation.synthesize(inputs, word)) {
+                        alignedWord(word, qs[0], inputs);
+                        phase(phi.add(lambda).half());
+                        if (name == "U") phase(theta.half());
+                        break;
                     }
                 }
                 p(lambda, qs[0]);
