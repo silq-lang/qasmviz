@@ -210,12 +210,25 @@ struct Synthesis {
         alignedWord(word, wire, inputs);
     }
 
+    // Serialized rotations (including QASM 2 u1 exports) can spell an
+    // eighth turn as its nearest double. Never snap a nearby value.
+    Angle recognizeEighth(Angle angle) {
+        import std.math : round;
+        if (angle.exact || approximation is null || !approximation.sqrtT) return angle;
+        double step = cast(double)PI / 8;
+        auto k = round(angle.radians / step);
+        if (abs(k) <= 1_000_000 && angle.radians == k * step)
+            return Angle(Rational(cast(long)k) / Rational(8));
+        return angle;
+    }
+
     bool exactPhase(Angle angle) {
         if (!angle.exact) return false;
         return (angle.turnsOfPi * Rational(approximation !is null && approximation.sqrtT ? 8 : 4)).isInteger();
     }
 
     void p(Angle angle, Wire wire) {
+        angle = recognizeEighth(angle);
         auto k = quarters(angle);
         if (k < 0 && exactPhase(angle)) {
             // Odd eighths need one sqrt(T) and a Clifford correction.
@@ -253,6 +266,7 @@ struct Synthesis {
     }
 
     void rotate(string name, Angle angle, Wire w) {
+        angle = recognizeEighth(angle);
         auto k = quarters(angle);
         if (k == 0) {
             phase(angle.half().negated());
@@ -416,8 +430,9 @@ struct Synthesis {
             case "rx", "ry", "rz": rotate(name, args[0], qs[0]); break;
             case "U", "u3", "u2":
                 auto theta = name == "u2" ? Angle(Rational(1) / Rational(2)) : args[0];
-                auto phi = args[$-2];
-                auto lambda = args[$-1];
+                theta = recognizeEighth(theta);
+                auto phi = recognizeEighth(args[$-2]);
+                auto lambda = recognizeEighth(args[$-1]);
                 // Joint lattice synthesis is useful when several independent
                 // rotations would require approximation. Keep the exact fast
                 // path and the axial construction outside the joint range.

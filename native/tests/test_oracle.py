@@ -103,6 +103,28 @@ h q[3]; sx q[2]; gphase(pi/11);
                     error = np.linalg.norm(Operator(parse(outcome.stdout.replace(f"const float[64] theta = {angle};", ""))).data - Operator(reference).data, 2)
                     self.assertLessEqual(error, eps)
 
+    def test_sqrt_t_unitaries_include_global_phase(self):
+        header = 'OPENQASM 3.0; include "stdgates.inc"; qubit[2] q; '
+        exact = header + ('ry(3*pi/8) q[0]; ctrl @ t q[0], q[1]; '
+                          'rz(-15*pi/8) q[1]; U(pi/8,pi/4,-pi/8) q[0];')
+        # The importer uses the legacy U convention. Native OpenQASM 3
+        # includes an additional exp(i theta/2) factor.
+        expected = np.exp(1j * np.pi / 16) * Operator(parse(exact)).data
+        for flag in ['--clifford-st', '--clifford-st-ext=[s,sx,ecr]']:
+            actual = subprocess.check_output([BINARY, flag, '--dump'], input=exact, text=True)
+            np.testing.assert_allclose(Operator(parse(actual)).data, expected,
+                                       atol=2e-13, rtol=0)
+
+    def test_joint_cyclosynth_operator_error(self):
+        if 'available (cyclosynth)' not in subprocess.check_output([BINARY, '--help'], text=True):
+            self.skipTest('cyclosynth is disabled')
+        source = 'OPENQASM 3.0; include "stdgates.inc"; qubit q; U(0.82,-0.4,0.315) q;'
+        for flag in ['--clifford-t-ext', '--clifford-st-ext']:
+            actual = subprocess.check_output([BINARY, flag, '--eps=1e-4', '--dump'], input=source, text=True)
+            expected = np.exp(0.41j) * Operator(parse(source)).data
+            error = np.linalg.norm(Operator(parse(actual)).data - expected, 2)
+            self.assertLessEqual(error, 1e-4)
+
     def test_gate_definition_substitutes_parameters_and_wire_order(self):
         source = ('OPENQASM 3.0; include "stdgates.inc"; '
                   'gate own(a) c,t { p(a) t; cx c,t; gphase(-pi/4); } '

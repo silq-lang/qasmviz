@@ -1718,6 +1718,14 @@ if (c) { p(pi/8) q[1]; } else { t q[2]; }
             self.assertEqual(report['expected-counts'][name + '-count'], value)
             self.assertEqual(report['expected-depths'][name + '-depth'], value)
 
+    def test_sqrt_t_decimal_and_controlled_phases(self):
+        source = HEADER + """qubit[2] q; h q; ctrl @ t q[0],q[1]; p(0.39269908169872414) q[0];"""
+        report = json.loads(cli(source, '--clifford-st', '--opt=0', '--cost', '--run', '--json').stdout)
+        self.assertEqual(report['st-count'], {'lower': 4, 'upper': 4})
+        expected = json.loads(cli(source, '--run', '--json').stdout)['statevector']
+        for a, b in zip(expected, report['run']['statevector'], strict=True):
+            self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']))
+
     def test_sqrt_t_target_validation(self):
         for other in ('--clifford-t', '--cx-u', '--clifford-st-ext'):
             self.assertIn('at most one target', cli('', '--clifford-st', other, check=False).stderr)
