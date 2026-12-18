@@ -47,12 +47,12 @@ private bool needsExpansion(Statement[] statements, bool legacyU, bool[string] e
 }
 
 struct ControlPolicy {
-    bool cliffordT, optimizeControls, sqrtT, lowerMCX;
-    bool plan() const { return optimizeControls || lowerMCX; }
+    bool cliffordT, optimizeControls, sqrtT, lowerMCX, useMBU;
+    bool plan() const { return optimizeControls || lowerMCX || useMBU; }
 }
 
 Program expandDefinitions(Program program, size_t limit, size_t maxWidth, bool legacyU, bool specialize,
-                          ControlPolicy policy, ref Boundaries bounds) {
+                          ControlPolicy policy, ref Boundaries bounds, out string mbuBit) {
     bool[string] externResults;
     if (specialize)
         foreach (stmt; program.statements)
@@ -63,10 +63,13 @@ Program expandDefinitions(Program program, size_t limit, size_t maxWidth, bool l
             repeatedCCX = true;
             break;
         }
-    if (policy.lowerMCX || bounds.specified || repeatedCCX || program.qasm2 ||
-        needsExpansion(program.statements, legacyU, externResults, policy.optimizeControls && maxWidth != 0))
-        return parse(new Expander(program, limit, maxWidth, legacyU, externResults.length != 0,
-                                  policy, bounds).run());
+    if (policy.useMBU || policy.lowerMCX || bounds.specified || repeatedCCX || program.qasm2 ||
+        needsExpansion(program.statements, legacyU, externResults, policy.optimizeControls && maxWidth != 0)) {
+        auto expander = new Expander(program, limit, maxWidth, legacyU, externResults.length != 0, policy, bounds);
+        auto source = expander.run();
+        mbuBit = expander.mbuBit;
+        return parse(source);
+    }
     return program;
 }
 
@@ -158,6 +161,7 @@ private class Expander {
     ScratchPool pool;
     size_t position;
     string[] borrowed;
+    string mbuBit;
     bool[string] reservedTargets;
     Definition[string] definitions;
     bool[Statement] retained;
@@ -211,7 +215,7 @@ private class Expander {
             throw new Exception(format!"--output-width exceeds the declared width of %s"(width));
         if (pool !is null) pool.analyze(program, bounds);
         if (maxWidth > width) spareWidth = maxWidth - width;
-        else if (!maxWidth && lowerMCX) spareWidth = 1;
+        else if (!maxWidth && (lowerMCX || useMBU)) spareWidth = 1;
     }
 
     string run() {
@@ -221,6 +225,8 @@ private class Expander {
         auto result = source.data;
         if (usedAncillas)
             retainedGates ~= RetainedGate(ancillaInsert, 0, format!"qubit[%s] %s;\n"(usedAncillas, ancillaName));
+        if (mbuBit.length)
+            retainedGates ~= RetainedGate(ancillaInsert, 0, "bit " ~ mbuBit ~ ";\n");
         if (!retainedGates.length) return result;
         auto combined = appender!string();
         size_t cursor;
@@ -435,7 +441,7 @@ private class Expander {
     // operation. CX fanout before and after it removes the old target
     // value, even when all target wires are entangled.
     size_t fanout(Statement[] statements, Name[string] names) {
-        if (!optimizeControls || pool is null || !ancillaInsert) return 0;
+        if (!(optimizeControls || useMBU) || pool is null || !ancillaInsert) return 0;
         string[] operands(Statement s) {
             if (s.op != Op.gate || s.annotations.length || s.arguments.length || s.size !is null ||
                 s.modifier.length || s.name in definitions || s.wires.length < 3) return null;
@@ -489,10 +495,7 @@ private class Expander {
         // On a zero target RCCX computes i^(ab)|ab>. Correct the phase
         // with S-dagger or reverse that exact isometry for a clean exit.
         void logicalAnd(string[] pair) {
-            countExpansion(span, 1);
-            if (erase) writeGate("s", [], [first[$-1]]);
-            relativeX(pair[0], pair[1], first[$-1], span);
-            if (compute) writeGate("sdg", [], [first[$-1]]);
+            cleanAnd(AndStep(pair[0], pair[1], first[$-1]), span, erase);
         }
         auto controls = first[0 .. $-1];
         if (!compute && !erase) emitGate(statements[0], names);
@@ -1994,6 +1997,9 @@ private class Expander {
             conditionalPhase(theta, pair, span);
             if (flip) writeGate("x", [], [pair[0]]);
         } else if (!controls.length) {
+            if (useMBU && name == "ccx" && !symbolicBroadcast && operands.length == 3 &&
+                !args.length && operands[0] != operands[1] && !operands[0 .. 2].canFind(operands[2]) &&
+                measuredX(operands[0 .. 2], operands[2], span)) return;
             writeGate(name, args, operands);
         } else if (controls.length == 1 && (operands.length <= 1 || symbolicBroadcast)) {
             auto control = controls[0];
@@ -2022,7 +2028,7 @@ private class Expander {
     // Self-adjoint relative-phase Toffoli. The diagonal discrepancy cancels
     // only in matched compute/uncompute pairs around a control or phase.
     void relativeX(string a, string b, string target, Span span) {
-        if (!cliffordT) {
+        if (!cliffordT && (!useMBU || lowerMCX)) {
             countExpansion(span, 1);
             writeGate("ccx", [], [a, b, target]);
             return;
@@ -2039,9 +2045,45 @@ private class Expander {
         writeGate("h", [], [target]);
     }
 
-    void applySteps(AndStep[] steps, Span span, bool undo) {
+    // On |0>, RCCX produces i^(ab)|ab>. For X-basis outcome m,
+    // projecting a true AND contributes (-1)^(mab), cancelled by CZ.
+    // Inverted steps use only conditionally clean data and must stay unitary.
+    void cleanAnd(AndStep step, Span span, bool undo) {
+        auto t = step.target;
+        if (undo && useMBU) {
+            if (!mbuBit.length) mbuBit = prefix ~ "mbu";
+            countExpansion(span, 5);
+            writeGate("h", [], [t]);
+            line(mbuBit ~ " = measure " ~ t ~ ";");
+            line("reset " ~ t ~ ";");
+            line("if (" ~ mbuBit ~ ") {");
+            writeGate("cz", [], [step.a, step.b]);
+            line("}");
+            return;
+        }
+        bool correct = cliffordT || useMBU && !lowerMCX;
+        if (correct) countExpansion(span, 1);
+        if (correct && undo) writeGate("s", [], [t]);
+        relativeX(step.a, step.b, t, span);
+        if (correct && !undo) writeGate("sdg", [], [t]);
+    }
+
+    bool measuredX(string[] controls, string target, Span span) {
+        if (!useMBU || !ancillaInsert) return false;
+        // Prefer a complete tree over an extra level of conditional
+        // computation if there is space for all but the final AND.
+        if (controls.length >= 4 && !reserveAncillas(controls.length - 1) &&
+            reserveAncillas(controls.length - 2)) return false;
+        return withControls(controls, span, true, (flag) => writeGate("cx", [], flag ~ target));
+    }
+
+    void applySteps(AndStep[] steps, Span span, bool undo, bool clean = false) {
         foreach (i; 0 .. steps.length) {
             auto step = steps[undo ? $ - 1 - i : i];
+            if (clean && useMBU && !step.inverted) {
+                cleanAnd(step, span, undo);
+                continue;
+            }
             if (step.inverted) countExpansion(span, 1);
             if (undo && step.inverted) writeGate("x", [], [step.target]);
             relativeX(step.a, step.b, step.target, span);
@@ -2067,9 +2109,9 @@ private class Expander {
         if (controls.length == 2) pair = ControlPair(null, controls[0], controls[1]);
         else pair = reduceControls(controls, scratch[0 .. $ - extra]);
         if (single) pair.steps ~= AndStep(pair.left, pair.right, scratch[$-1]);
-        applySteps(pair.steps, span, false);
+        applySteps(pair.steps, span, false, true);
         action(single ? [scratch[$-1]] : [pair.left, pair.right]);
-        applySteps(pair.steps, span, true);
+        applySteps(pair.steps, span, true, true);
         return true;
     }
 
@@ -2249,7 +2291,8 @@ private class Expander {
         switch (name) {
             case "id": return;
             case "x", "y", "z":
-                if ((optimizeControls || lowerMCX && name == "x") && controls.length > 2 &&
+                if (name == "x" && measuredX(controls, operands[0], span)) return;
+                if ((optimizeControls || (lowerMCX || useMBU) && name == "x") && controls.length > 2 &&
                     withControls(controls, span, false, (pair) {
                         if (name == "y") writeGate("sdg", [], operands);
                         if (name == "z") writeGate("h", [], operands);
@@ -2260,7 +2303,7 @@ private class Expander {
                 // Even an arbitrary (possibly entangled) spectator can
                 // serve as a dirty flag. Two exact closing Toffolis remove
                 // the dependence on its initial value and preserve phase.
-                if ((optimizeControls || lowerMCX && name == "x") && controls.length > 2 && pool !is null && ancillaInsert) {
+                if ((optimizeControls || (lowerMCX || useMBU) && name == "x") && controls.length > 2 && pool !is null && ancillaInsert) {
                     auto dirty = pool.available(position, 1, true);
                     if (dirty.length) {
                         if (name == "y") writeGate("sdg", [], operands);

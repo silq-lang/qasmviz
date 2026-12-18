@@ -396,7 +396,8 @@ private class Shot {
 
 struct Options {
     bool cliffordT, sqrtT, useCycloSynth, simulate, dump2, show, defaultShow, noCancelSwaps, legacyU;
-    bool skipCosts, skipQasm3, compact, lowerMCX;
+    bool skipCosts, skipQasm3, compact, lowerMCX, useMBU;
+    string mbuBit;
     long folding = -1;
     CliffordBasis basis;
     NativeTarget hardware;
@@ -414,10 +415,10 @@ struct Options {
 
 Result analyze(Program program, Options options) {
     auto policy = ControlPolicy(options.cliffordT, options.cliffordT && options.optimization != 0,
-                                options.sqrtT, options.lowerMCX);
+                                options.sqrtT, options.lowerMCX, options.useMBU);
     auto expanded = expandDefinitions(program, options.maxInlineStatements, options.maxWidth,
                                       options.legacyU, options.cliffordT || options.hardware.flag.length != 0,
-                                      policy, options.boundaries);
+                                      policy, options.boundaries, options.mbuBit);
     auto analysis = new Frontend(expanded, options);
     return analysis.run();
 }
@@ -737,7 +738,7 @@ private class Frontend {
         }
         // A nontrivial entry permutation is safe only inside a promised
         // zero suffix. Full Clifford circuits have arbitrary inputs by default.
-        if (options.cliffordT || options.lowerMCX)
+        if (options.cliffordT || options.lowerMCX || options.useMBU)
             foreach (id, wire; permutation)
                 if (id != wire.id && id < options.boundaries.input) return "";
         return changes.length ? applyEdits(program.source, changes) : "";
@@ -8614,7 +8615,9 @@ private class Frontend {
 
     string shotBits(Shot shot) {
         auto bits = appender!string();
-        foreach_reverse (binding; bitRegisters) bits.put(bitText(binding, shot));
+        // Compiler readout is a resource, not part of the user's result.
+        foreach_reverse (binding; bitRegisters)
+            if (binding.name != options.mbuBit) bits.put(bitText(binding, shot));
         return bits.data;
     }
 
