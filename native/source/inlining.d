@@ -46,22 +46,27 @@ private bool needsExpansion(Statement[] statements, bool legacyU, bool[string] e
     return false;
 }
 
+struct ControlPolicy {
+    bool cliffordT, optimizeControls, sqrtT, lowerMCX;
+    bool plan() const { return optimizeControls || lowerMCX; }
+}
+
 Program expandDefinitions(Program program, size_t limit, size_t maxWidth, bool legacyU, bool specialize,
-                          bool cliffordT, bool optimizeControls, bool sqrtT, ref Boundaries bounds) {
+                          ControlPolicy policy, ref Boundaries bounds) {
     bool[string] externResults;
     if (specialize)
         foreach (stmt; program.statements)
             if (stmt.op == Op.extern_ && stmt.returnsValue) externResults[stmt.name] = true;
     bool repeatedCCX;
-    if (optimizeControls) foreach (idx, s; program.statements)
+    if (policy.optimizeControls) foreach (idx, s; program.statements)
         if (idx && s.op == Op.gate && s.name == "ccx" && program.statements[idx-1].name == "ccx") {
             repeatedCCX = true;
             break;
         }
-    if (bounds.specified || repeatedCCX || program.qasm2 ||
-        needsExpansion(program.statements, legacyU, externResults, optimizeControls && maxWidth != 0))
+    if (policy.lowerMCX || bounds.specified || repeatedCCX || program.qasm2 ||
+        needsExpansion(program.statements, legacyU, externResults, policy.optimizeControls && maxWidth != 0))
         return parse(new Expander(program, limit, maxWidth, legacyU, externResults.length != 0,
-                                  cliffordT, optimizeControls, sqrtT, bounds).run());
+                                  policy, bounds).run());
     return program;
 }
 
@@ -144,7 +149,9 @@ private struct ReturnFrame {
 
 private class Expander {
     Program program;
-    bool legacyU, specializeExternAngles, captureExternValues, cliffordT, optimizeControls, sqrtT;
+    bool legacyU, specializeExternAngles, captureExternValues;
+    ControlPolicy policy;
+    alias policy this;
     string prefix = "__qasmviz_";
     size_t nextName, limit, generated;
     size_t spareWidth, usedAncillas, ancillaInsert, remainingRegisters;
@@ -159,10 +166,8 @@ private class Expander {
     typeof(appender!string()) source;
 
     this(Program program, size_t limit, size_t maxWidth, bool legacyU, bool specializeExternAngles,
-         bool cliffordT, bool optimizeControls, bool sqrtT, ref Boundaries bounds) {
-        this.cliffordT = cliffordT;
-        this.optimizeControls = optimizeControls;
-        this.sqrtT = sqrtT;
+         ControlPolicy policy, ref Boundaries bounds) {
+        this.policy = policy;
         this.program = program;
         this.limit = limit;
         this.legacyU = legacyU || program.qasm2;
@@ -171,11 +176,11 @@ private class Expander {
         source = appender!string();
         if (program.source.canFind('$')) {
             if (bounds.specified) throw new Exception("logical widths require declared qubits");
-        } else if (maxWidth || bounds.specified || optimizeControls) setSpareWidth(maxWidth, bounds);
+        } else if (maxWidth || bounds.specified || policy.plan) setSpareWidth(maxWidth, bounds);
     }
 
     void setSpareWidth(size_t maxWidth, ref Boundaries bounds) {
-        if (optimizeControls) pool = new ScratchPool;
+        if (policy.plan) pool = new ScratchPool;
         Name[string] names;
         size_t width;
         foreach (stmt; program.statements) {
@@ -206,6 +211,7 @@ private class Expander {
             throw new Exception(format!"--output-width exceeds the declared width of %s"(width));
         if (pool !is null) pool.analyze(program, bounds);
         if (maxWidth > width) spareWidth = maxWidth - width;
+        else if (!maxWidth && lowerMCX) spareWidth = 1;
     }
 
     string run() {
@@ -472,6 +478,7 @@ private class Expander {
         auto span = statements[0].span;
         bool compute = pool.boundaryZero(target, position, true);
         bool erase = !compute && pool.boundaryZero(target, position, false);
+        if (lowerMCX && first.length > 3) compute = erase = false;
         if (!others.length && !compute && !erase) return 0;
         countExpansion(span, (compute || erase ? 1 : 2) * others.length);
         // The outer CNOTs can dirty a previously clean suffix wire.
@@ -1549,6 +1556,19 @@ private class Expander {
             inverse = !inverse;
             repetitions = -repetitions;
         }
+        // Accept the common variadic spelling only on explicit request.
+        // A user-defined gate named mcx always takes precedence.
+        bool variadic = lowerMCX && definition is null && stmt.name == "mcx";
+        if (variadic) {
+            if (stmt.arguments.length || stmt.wires.length - first < 2)
+                throw new Diagnostic(stmt.span, "mcx needs controls followed by a target");
+            foreach (operand; stmt.wires[first .. $-1]) {
+                auto vector = vectorOperand(operand, names);
+                controls ~= Control(refText(operand, names), false, vector,
+                                    vector ? selectedExtent(operand, names) : 1);
+            }
+            first = stmt.wires.length - 1;
+        }
         auto operands = stmt.wires[first .. $];
         bool runtime = !callStack.length || definitions[callStack[$-1]].node.op != Op.gateDef;
         string[] parameters;
@@ -1561,7 +1581,7 @@ private class Expander {
         auto arguments = parameters[exponents.length .. $];
         if (definition !is null && definition.node.op == Op.extern_)
             throw new Diagnostic(stmt.span, "an extern cannot be used as a quantum gate");
-        auto gateName = program.qasm2 && stmt.name == "cu1" ? "cp" : stmt.name;
+        auto gateName = variadic ? "x" : program.qasm2 && stmt.name == "cu1" ? "cp" : stmt.name;
         if (gateName == "U" && legacyU) gateName = "u3";
         if (optimizeControls && definition is null && arguments.length == 1 &&
             (controls.length || gateName == "cp" || gateName == "cu1" || gateName == "cphase") &&
@@ -2002,6 +2022,11 @@ private class Expander {
     // Self-adjoint relative-phase Toffoli. The diagonal discrepancy cancels
     // only in matched compute/uncompute pairs around a control or phase.
     void relativeX(string a, string b, string target, Span span) {
+        if (!cliffordT) {
+            countExpansion(span, 1);
+            writeGate("ccx", [], [a, b, target]);
+            return;
+        }
         countExpansion(span, 9);
         writeGate("h", [], [target]);
         writeGate("t", [], [target]);
@@ -2224,7 +2249,7 @@ private class Expander {
         switch (name) {
             case "id": return;
             case "x", "y", "z":
-                if (optimizeControls && controls.length > 2 &&
+                if ((optimizeControls || lowerMCX && name == "x") && controls.length > 2 &&
                     withControls(controls, span, false, (pair) {
                         if (name == "y") writeGate("sdg", [], operands);
                         if (name == "z") writeGate("h", [], operands);
@@ -2235,7 +2260,7 @@ private class Expander {
                 // Even an arbitrary (possibly entangled) spectator can
                 // serve as a dirty flag. Two exact closing Toffolis remove
                 // the dependence on its initial value and preserve phase.
-                if (optimizeControls && controls.length > 2 && pool !is null && ancillaInsert) {
+                if ((optimizeControls || lowerMCX && name == "x") && controls.length > 2 && pool !is null && ancillaInsert) {
                     auto dirty = pool.available(position, 1, true);
                     if (dirty.length) {
                         if (name == "y") writeGate("sdg", [], operands);
@@ -2246,6 +2271,8 @@ private class Expander {
                         return;
                     }
                 }
+                if (lowerMCX && name == "x" && controls.length > 2)
+                    throw new Diagnostic(span, "--lower-mcx needs a spare wire for this gate (increase --width)");
                 auto toffoli = controls.length == 2 || reserveAncillas(controls.length - 2);
                 if (name == "y") writeGate("sdg", [], operands);
                 auto conjugate = toffoli ? name == "z" : name != "z";

@@ -9,7 +9,7 @@ import basis : CliffordBasis, cliffordDefinitions, cliffordNames, nonstandardCli
 import classical : bitPattern, decimalLiteral, digits, doubleRational, integerLiteral, integerPower, popcount, signedPattern;
 import drawing : Drawing, DrawingUnavailable;
 import exact : ArithmeticLimit, Rational, fixedPi;
-import inlining : expandDefinitions, sizedTypeName, typeName;
+import inlining : ControlPolicy, expandDefinitions, sizedTypeName, typeName;
 import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, canonicalName, rotationPeriod, signature;
 import host : HostLibrary;
 import matrix_lowering : lowerConditionalPhase, lowerMatrix;
@@ -396,7 +396,7 @@ private class Shot {
 
 struct Options {
     bool cliffordT, sqrtT, useCycloSynth, simulate, dump2, show, defaultShow, noCancelSwaps, legacyU;
-    bool skipCosts, skipQasm3, compact;
+    bool skipCosts, skipQasm3, compact, lowerMCX;
     long folding = -1;
     CliffordBasis basis;
     NativeTarget hardware;
@@ -413,11 +413,12 @@ struct Options {
 }
 
 Result analyze(Program program, Options options) {
-    auto analysis = new Frontend(expandDefinitions(program, options.maxInlineStatements, options.maxWidth,
-                                                   options.legacyU, options.cliffordT || options.hardware.flag.length != 0,
-                                                   options.cliffordT, options.cliffordT && options.optimization != 0, options.sqrtT,
-                                                   options.boundaries),
-                                 options);
+    auto policy = ControlPolicy(options.cliffordT, options.cliffordT && options.optimization != 0,
+                                options.sqrtT, options.lowerMCX);
+    auto expanded = expandDefinitions(program, options.maxInlineStatements, options.maxWidth,
+                                      options.legacyU, options.cliffordT || options.hardware.flag.length != 0,
+                                      policy, options.boundaries);
+    auto analysis = new Frontend(expanded, options);
     return analysis.run();
 }
 
@@ -736,7 +737,7 @@ private class Frontend {
         }
         // A nontrivial entry permutation is safe only inside a promised
         // zero suffix. Full Clifford circuits have arbitrary inputs by default.
-        if (options.cliffordT)
+        if (options.cliffordT || options.lowerMCX)
             foreach (id, wire; permutation)
                 if (id != wire.id && id < options.boundaries.input) return "";
         return changes.length ? applyEdits(program.source, changes) : "";

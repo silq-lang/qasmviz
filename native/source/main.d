@@ -116,6 +116,10 @@ int main(string[] args) {
                         hostLibrary = value();
                         if (!hostLibrary.length) throw new Exception("--host-library requires a file path");
                         break;
+                    case "--lower-mcx":
+                        if (split >= 0) throw new Exception("--lower-mcx takes no value");
+                        options.lowerMCX = true;
+                        break;
                     case "--use-cyclosynth":
                         if (split >= 0) throw new Exception("--use-cyclosynth takes no value");
                         options.useCycloSynth = true;
@@ -162,8 +166,8 @@ int main(string[] args) {
                 }
             } else paths ~= arg;
         }
-        if (options.boundaries.specified && !options.cliffordT)
-            throw new Exception("--input-width and --output-width require --clifford-t or --clifford-st");
+        if (options.boundaries.specified && !options.cliffordT && !options.lowerMCX)
+            throw new Exception("--input-width and --output-width require --clifford-t, --clifford-st or --lower-mcx");
         if (options.useCycloSynth && !options.cliffordT)
             throw new Exception("--use-cyclosynth requires --clifford-t or --clifford-st");
         if (options.useCycloSynth && !hasCycloSynth)
@@ -255,6 +259,7 @@ private void printHelp() {
     writeln("  --input NAME=VALUE           Bind an OpenQASM input.");
     writeln("  --host-library FILE          Load extern implementations and ideal calibration models.");
     writeln("  --legacy-u                   Use the OpenQASM 2 phase convention for U.");
+    writeln("  --lower-mcx                  Reduce larger controlled X gates to Toffolis, with or without a target.");
     writeln("  --use-cyclosynth             Opt into cyclosynth for Clifford+T (automatic for sqrt(T)).");
     writeln("  --eps E                      Per-rotation approximation budget (default 1e-10).");
     writeln("  --opt N                      Optimization level from 0 through 3 (default 3).");
