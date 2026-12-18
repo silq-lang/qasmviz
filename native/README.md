@@ -111,6 +111,70 @@ These metrics also participate in dynamic bounds and expectations.
 The exact statevector proof uses the Clifford+T number field, so feedback
 probabilities requiring more general algebraic values may remain unknown.
 
+### Logical input, output and workspace
+
+The four Clifford targets accept three independent width options. Wire
+numbers follow global declaration order, with array elements in increasing
+index order. Widths count qubits across all registers.
+
+| Option | Meaning |
+| --- | --- |
+| `--input-width N` | The first N wires can carry arbitrary input. The rest start in the zero state. |
+| `--output-width M` | The first M wires can carry arbitrary output. The source circuit returns the rest to the zero state. |
+| `--width W` | Cap total width, including any new clean workspace. |
+
+The first two options are **promises about the original circuit**. Each
+defaults independently to the full declared width. Zero is allowed. A
+smaller output width requires the suffix to be clean on every reachable
+exit. The compiler does not check this promise or reset, drop or renumber
+the suffix. A false promise can change the result. These options affect
+synthesis only. Ideal simulation and expected costs still use zero inputs.
+The usual swap pre-pass on Clifford targets now preserves arbitrary inputs
+unless a permutation affects only a promised zero input suffix.
+
+For example, given
+
+```qasm
+include "stdgates.inc";
+qubit[5] data;
+qubit work;
+ctrl(4) @ x data[0],data[1],data[2],data[3],data[4];
+```
+
+`--clifford-t` can borrow `work` in an arbitrary state and restore it,
+using 38 T gates. With `--input-width=5`, the clean construction uses
+23 T gates. Both circuits have width six. If the source has no `work`
+declaration, `--width=6` permits adding one clean wire. Omitting
+`--width` never allocates additional wires for control synthesis.
+
+The compiler borrows a promised clean wire before its first use or after
+its last use. It also uses a clean target directly for supported top-level
+controlled X gates. For example, computing a Toffoli into a zero wire or
+erasing it at a promised clean exit costs four T gates. Top-level
+statements define conservative use intervals, so a loop or branch counts
+as a single region. Dynamic indexing can extend the interval to the whole
+register. Aliased registers are excluded from borrowing. Logical width
+options require statically sized, declared qubits.
+
+### Controlled gates
+
+At optimization levels 1 through 3, a full Toffoli uses seven T gates
+in three T layers and seven CX gates. Consecutive literal X operations
+with identical positive controls and distinct targets can share one
+controlled X. For k ≥ 3 controls the compiler prefers a balanced tree
+with k−2 clean wires, then a one-clean-wire construction using
+[conditionally clean controls](https://arxiv.org/abs/2407.17966).
+Both use 8k−9 T gates for an arbitrary X target before any further
+simplification. With only a spectator of unknown state, a pair of
+conditional toggles cancels its initial value. These optimizations
+introduce no measurements, resets or feedback.
+
+Without workspace, general controlled phases split into a rotation
+and a phase on the controls. Pairs of relative-phase flips preserve
+the conditional phase. A multiply controlled X on an arbitrary target
+can still require approximation, subject to the local `--eps` budget.
+`--opt=0` retains the original control decompositions for comparisons.
+
 ## Test
 
 ```sh

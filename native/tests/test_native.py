@@ -891,6 +891,102 @@ broadcast = durationof({ delay[8ns] q[0]; h q; delay[7ns] q[1]; });
         self.assertGreater(result['routed']['value']['numerator'], 132)
         self.assertEqual(result['broadcast'], {'unit': 'ns', 'value': {'numerator': 32, 'denominator': 1}})
 
+    def test_toffoli_depth_and_parallel_conjunctions(self):
+        def cost(k, *args):
+            wires = ','.join(f'q[{i}]' for i in range(k+1))
+            source = HEADER + f'qubit[{k+1}] q; ctrl({k}) @ x {wires};'
+            return json.loads(cli(source, '--clifford-t', '--json', *args).stdout)
+        ccx = cost(2)
+        self.assertEqual((ccx['t-count']['upper'], ccx['t-depth']), (7, 3))
+        for k in range(3, 11):
+            with self.subTest(controls=k):
+                one = cost(k, '--width=' + str(k+2))
+                many = cost(k, '--width=' + str(2*k-1))
+                self.assertEqual(one['width'], k+2)
+                self.assertEqual(many['width'], 2*k-1)
+                self.assertEqual(one['t-count']['upper'], 8*k-9)
+                self.assertEqual(many['t-count'], one['t-count'])
+                if k >= 4:
+                    self.assertLess(many['t-depth'], one['t-depth'])
+
+    def test_exact_controlled_rotations_and_phases(self):
+        for target in ('--clifford-t', '--clifford-t-ext'):
+            for gate, n, width, count in (
+                    ('ctrl @ t', 2, 3, 9), ('negctrl @ tdg', 2, 3, 9),
+                    ('cp(pi/4)', 2, 3, 9), ('ctrl(2) @ t', 3, 5, 17),
+                    ('ctrl(2) @ p(pi)', 3, 4, 7), ('ctrl(2) @ rz(pi/2)', 3, 3, 10),
+                    ('ctrl(3) @ ry(pi/2)', 4, 4, 18), ('ctrl(4) @ rx(pi/2)', 5, 5, 42)):
+                with self.subTest(gate=gate, target=target):
+                    wires = ','.join(f'q[{i}]' for i in range(n))
+                    source = HEADER + f'qubit[{n}] q; {gate} {wires};'
+                    report = json.loads(cli(source, target, f'--width={width}', '--json').stdout)
+                    self.assertEqual(report['t-count']['upper'], count)
+        source = HEADER + 'qubit[2] q; ctrl @ t q[0],q[1];'
+        report = json.loads(cli(source, '--clifford-st', '--width=3', '--json').stdout)
+        self.assertEqual((report['width'], report['st-count']['upper']), (2, 3))
+
+    def test_conservative_logical_widths(self):
+        def cost(body, *opts):
+            src = HEADER + 'qubit[5] q; ' + body
+            report = json.loads(cli(src, '--clifford-t', '--json', *opts).stdout)
+            self.assertEqual(report['width'], 5)
+            return report['t-count']['upper']
+        gate = 'ctrl(3) @ x q[0],q[1],q[2],q[3];'
+        entry, exit_ = '--input-width=4', '--output-width=4'
+        self.assertEqual(cost(gate), 22)  # arbitrary spectator
+        self.assertEqual(cost(gate, entry), 15)
+        self.assertEqual(cost(gate, '--input-width', '3'), 11)
+        self.assertEqual(cost(gate, '--input-width=2'), 0)
+        self.assertEqual(cost('x q[2]; ' + gate, '--input-width=2'), 11)
+        self.assertEqual(cost('ccx q[4],q[1],q[2];', exit_), 0)
+        self.assertEqual(cost(gate + 'x q[4];', entry), 15)
+        self.assertEqual(cost('x q[4];' + gate, entry), 22)
+        self.assertEqual(cost('reset q[4];' + gate, exit_), 15)
+        self.assertEqual(cost(gate + 'reset q[4];', exit_), 22)
+        self.assertEqual(cost('if (true) { ' + gate + ' }', entry), 15)
+        pair = 'ccx q[0],q[1],q[4]; cx q[4],q[2]; ccx q[0],q[1],q[4];'
+        self.assertEqual(cost(pair, entry, exit_), 8)
+        self.assertEqual(cost(pair), 14)
+        self.assertEqual(cost('ccx q[0],q[1],q[2]; ccx q[0],q[1],q[3];'), 7)
+        self.assertEqual(cost('ccx q[0],q[1],q[2]; ccx q[0],q[1],q[3];', '--input-width=2'), 4)
+        self.assertEqual(cost('ccx q[0],q[1],q[2]; barrier q; ccx q[0],q[1],q[3];'), 14)
+
+    def test_boundary_contracts_with_constants_and_multiple_registers(self):
+        source = HEADER + """const int n = 4; qubit[n] data; qubit target;
+ctrl(4) @ x data[0], data[1], data[2], data[3], target;"""
+        for flag in ('--input-width', '--output-width'):
+            result = json.loads(cli(source, '--clifford-t', flag, '4', '--json').stdout)
+            self.assertEqual((result['width'], result['t-count']['upper']), (5, 20))
+        source = HEADER + 'qubit[2] q; if (true) { ctrl @ t q[0], q[1]; }'
+        report = json.loads(cli(source, '--clifford-t', '--width=3', '--json').stdout)
+        self.assertEqual(report['t-count']['upper'], 9)
+        source = HEADER + 'qubit[2] q; cp(pi/8) q[0], q[1];'
+        report = json.loads(cli(source, '--clifford-st', '--width=3', '--json').stdout)
+        self.assertEqual(report['weighted-t-count']['upper'], 11)
+
+    def test_logical_width_diagnostics_and_swap_inputs(self):
+        source = HEADER + 'qubit[2] data; qubit spare; swap data[0],spare;'
+        for option in ('--input-width', '--output-width'):
+            for value in ('4', '-1', '0.5'):
+                err = cli(source, '--clifford-t', option, value, '--width=8', check=False)
+                self.assertEqual(err.returncode, 2)
+                self.assertIn(option, err.stderr)
+            self.assertIn(option, cli(source, option, '1', check=False).stderr)
+        for flags, expected in (([], 3), (['--input-width=1'], 3), (['--input-width=0'], 0)):
+            result = json.loads(cli(source, '--clifford-t', '--json', *flags).stdout)
+            self.assertEqual(result['cx-count']['upper'], expected)
+
+    def test_scratch_lifetimes_exclude_live_wires_and_aliases(self):
+        if 'Approximate synthesis: available' not in cli('', '--help').stdout:
+            self.skipTest('GridSynth is disabled')
+        gate = 'ctrl(3) @ x q[0],q[1],q[2],q[3];'
+        for body in ('x q[4]; ' + gate + ' x q[4];', 'let aliasQ = q[4]; x aliasQ; ' + gate,
+                     'if (true) { x q[4]; ' + gate + ' }',
+                     'input int i; x q[i]; ' + gate + ' x q[i];'):
+            source = HEADER + 'qubit[5] q; ' + body
+            result = json.loads(cli(source, '--clifford-t', '--input-width=4', '--json').stdout)
+            self.assertGreater(result['t-count']['upper'], 22)
+
     def test_width_budget_enables_exact_multi_control_with_clean_ancillas(self):
         source = HEADER + """qubit[5] q; bit b;
 x q[0]; x q[1]; x q[2]; b = measure q[0];

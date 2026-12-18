@@ -504,6 +504,70 @@ h q[3]; sx q[2]; gphase(pi/11);
                                         text=True, capture_output=True, check=True).stdout
                 np.testing.assert_allclose(Operator(parse(output)).data, Operator(reference).data, atol=1e-12, rtol=0)
 
+    def test_clean_and_dirty_control_ladders_preserve_phase(self):
+        # Compare every column for a dirty spectator, and every column
+        # of the clean input subspace (including all scratch output rows).
+        for k in range(3, 7):
+            wires = ','.join(f'q[{i}]' for i in range(k+1))
+            op = f'negctrl @ ctrl({k-1}) @ y {wires};'
+            src = f'OPENQASM 3.0; include "stdgates.inc"; qubit[{k+2}] q; ' + op
+            reference = Operator(parse(src)).data
+            for flags in (['--clifford-t'], ['--clifford-t-ext', f'--input-width={k+1}']):
+                with self.subTest(k=k, flags=flags):
+                    out = subprocess.check_output([BINARY, *flags, '--dump'], text=True, input=src)
+                    matrix = Operator(parse(out)).data
+                    cols = len(reference) if len(flags) == 1 else len(reference) // 2
+                    np.testing.assert_allclose(matrix[:, :cols], reference[:, :cols], atol=1e-12, rtol=0)
+
+    def test_clean_target_isometries_in_both_directions(self):
+        for k in range(2, 7):
+            wires = ','.join(f'q[{i}]' for i in range(k+1))
+            src = f'OPENQASM 3.0; include "stdgates.inc"; qubit[{k+1}] q; ctrl({k}) @ x {wires};'
+            expected = Operator(parse(src)).data
+            for boundary in ('input', 'output'):
+                with self.subTest(k=k, boundary=boundary):
+                    out = subprocess.check_output(
+                        [BINARY, '--clifford-t', f'--{boundary}-width={k}', '--dump'], input=src, text=True)
+                    error = Operator(parse(out)).data - expected
+                    # Clean output promises constrain rows, clean input promises constrain columns.
+                    relevant = error[:2**k, :] if boundary == 'output' else error[:, :2**k]
+                    np.testing.assert_allclose(relevant, 0, atol=1e-12, rtol=0)
+
+    def test_boundary_ands_fanout_and_controlled_phase(self):
+        header = 'OPENQASM 3.0; include "stdgates.inc"; '
+        for n, width, body in (
+                (3, 2, 'ccx q[0],q[1],q[2];'),
+                (4, 3, 'ccx q[0],q[1],q[3]; cx q[3],q[2]; ccx q[0],q[1],q[3];'),
+                (5, 3, 'ctrl(3) @ x q[0],q[1],q[2],q[3];'),
+                (5, 5, 'ccx q[0],q[1],q[2]; ccx q[0],q[1],q[3]; ccx q[0],q[1],q[4];'),
+                (6, 4, 'ctrl(3) @ x q[0],q[1],q[2],q[3]; ctrl(3) @ x q[0],q[1],q[2],q[4];'),
+                (4, 3, 'negctrl @ t q[0],q[1]; ctrl @ tdg q[1],q[2];'),
+                (5, 3, 'ctrl(2) @ t q[0],q[1],q[2];'),
+                (4, 4, 'ctrl(2) @ rz(pi/2) q[0],q[1],q[2];'),
+                (6, 6, 'ctrl(5) @ ry(pi/2) q[0],q[1],q[2],q[3],q[4],q[5];')):
+            src = header + f'qubit[{n}] q; ' + body
+            reference = Operator(parse(src)).data
+            flags = [f'--input-width={width}']
+            if 'cx q[3],q[2]' in body:
+                flags.append('--output-width=3')
+            with self.subTest(body=body):
+                out = subprocess.check_output([BINARY, '--clifford-t', '--dump', *flags], text=True, input=src)
+                actual = Operator(parse(out)).data
+                np.testing.assert_allclose(actual[:, :2**width], reference[:, :2**width], atol=1e-12, rtol=0)
+
+    def test_recursive_controlled_phases_without_workspace(self):
+        if 'Approximate synthesis: available' not in subprocess.check_output([BINARY, '--help'], text=True):
+            self.skipTest('GridSynth is disabled')
+        for k in range(3, 6):
+            wires = ','.join(f'q[{i}]' for i in range(k+1))
+            src = f'OPENQASM 3.0; include "stdgates.inc"; qubit[{k+1}] q; ctrl({k}) @ x {wires};'
+            result = json.loads(subprocess.check_output(
+                [BINARY, '--clifford-t', '--cost', '--dump', '--json'], text=True, input=src))
+            self.assertLess(result['t-count']['upper'], 400 * (k-2))
+            self.assertEqual(result['width'], k+1)
+            error = np.linalg.norm(Operator(parse(result['qasm3'])).data - Operator(parse(src)).data, 2)
+            self.assertLess(error, (4*k) * 1e-10)
+
     def test_multi_controlled_rotations_and_clean_ancillas_preserve_unitaries(self):
         source = ('OPENQASM 3.0; include "stdgates.inc"; qubit[4] q; '
                   'ctrl(3) @ x q[0],q[1],q[2],q[3]; '
