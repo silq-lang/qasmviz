@@ -608,6 +608,124 @@ private class Expander {
         return 1 + others.length;
     }
 
+    static string wireOf(string c) { return c[0] == '!' ? c[1 .. $] : c; }
+
+    // Compute one common product and preserve the order of its consumers.
+    // The scratch reservation covers the entire window, including wires
+    // first touched by a later consumer. A gap may read the common inputs,
+    // so only use a full (unconditionally clean) tree for the shared part.
+    size_t share(Statement[] statements, Name[string] names, Site first) {
+        if (first.controls.length < 2 || !first.pauli) return 0;
+        bool xOnly = !optimizeControls && !useMBU;
+        if (xOnly && first.gate != "x") return 0;
+        Site[] sites = [first];
+        auto candidates = first.controls;
+        string[] common;
+        size_t end;
+        bool larger = first.controls.length > 2;
+        foreach (i; 1 .. min(statements.length, 65)) {
+            auto next = site(statements[i]);
+            if (!next.gate.length) break;
+            bool consumer = next.controls.length >= 2;
+            if (consumer && (!next.pauli || xOnly && next.gate != "x")) break;
+            string[] kept;
+            foreach (c; candidates) {
+                if (!next.diagonal && wireOf(c) == next.target) continue;
+                if (!consumer || next.controls.canFind(c)) kept ~= c;
+            }
+            if (kept.length < 2) break;
+            candidates = kept;
+            sites ~= next;
+            if (consumer) {
+                common = kept;
+                end = i + 1;
+                larger |= next.controls.length > 2;
+            }
+        }
+        if (!end || xOnly && !larger) return 0;
+        sites = sites[0 .. end];
+        size_t residual;
+        foreach (item; sites) {
+            if (item.controls.length >= 2)
+                residual = max(residual, item.controls.length - common.length);
+            reservedTargets[item.target] = true;
+            foreach (c; item.controls) reservedTargets[wireOf(c)] = true;
+        }
+        scope(exit) { reservedTargets = null; borrowed = null; }
+        // A residual of r controls plus the shared flag needs at most r-1
+        // more wires for a unitary action. Another wire enables MBU.
+        auto treeSize = common.length - 1;
+        auto extra = residual ? residual - 1 + (useMBU ? 1 : 0) : 0;
+        if (!reserveAncillas(treeSize + extra)) {
+            if (useMBU && extra && reserveAncillas(treeSize + extra - 1)) --extra;
+            else {
+                extra = residual > 1 ? 1 : 0;
+                if (!reserveAncillas(treeSize + extra)) return 0;
+            }
+        }
+        auto span = statements[0].span;
+        string[] positive;
+        foreach (c; common) positive ~= wireOf(c);
+        void flip(string[] controls) {
+            foreach (c; controls) if (c[0] == '!') {
+                countExpansion(span, 1);
+                writeGate("x", [], [wireOf(c)]);
+            }
+        }
+        flip(common);
+        auto ok = withControls(positive, span, true, (flag) {
+            flip(common);
+            foreach (i, item; sites) {
+                if (item.controls.length < 2) {
+                    // Only simple scalar Clifford/T operations here.
+                    // Disable nested allocation while the flag is live.
+                    auto insert = ancillaInsert;
+                    ancillaInsert = 0;
+                    scope(exit) ancillaInsert = insert;
+                    emitGate(statements[i], names);
+                    continue;
+                }
+                string[] rest;
+                foreach (c; item.controls) if (!common.canFind(c)) rest ~= c;
+                flip(rest);
+                auto controls = flag.dup;
+                foreach (c; rest) controls ~= wireOf(c);
+                sharedAction(item, controls, treeSize, extra, statements[i].span);
+                flip(rest);
+            }
+            flip(common);
+        });
+        assert(ok);
+        flip(common);
+        return end;
+    }
+
+    void sharedAction(Site item, string[] controls, size_t offset, size_t extra, Span span) {
+        countExpansion(span, 1);
+        if (controls.length == 1) {
+            writeGate("c" ~ item.gate, [], controls ~ item.target);
+            return;
+        }
+        string[] work;
+        foreach (i; 0 .. min(extra, controls.length - 1)) work ~= ancilla(offset + i);
+        bool measure = useMBU && work.length == controls.length - 1;
+        auto pair = controls.length == 2 ? ControlPair(null, controls[0], controls[1]) :
+            reduceControls(controls, work[0 .. $ - (measure ? 1 : 0)]);
+        if (measure) pair.steps ~= AndStep(pair.left, pair.right, work[$-1]);
+        applySteps(pair.steps, span, false, true);
+        auto t = item.target;
+        if (measure) writeGate("c" ~ item.gate, [], [work[$-1], t]);
+        else {
+            if (item.gate != "x") countExpansion(span, 2);
+            if (item.gate == "z") writeGate("h", [], [t]);
+            if (item.gate == "y") writeGate("sdg", [], [t]);
+            writeGate("ccx", [], [pair.left, pair.right, t]);
+            if (item.gate == "y") writeGate("s", [], [t]);
+            if (item.gate == "z") writeGate("h", [], [t]);
+        }
+        applySteps(pair.steps, span, true, true);
+    }
+
     void block(Statement[] statements, Name[string] active, ReturnFrame frame, bool top = false, size_t offset = 0) {
         Name[string] names = active.dup;
         bool[string] locals;
@@ -623,6 +741,7 @@ private class Expander {
                     auto window = statements[idx .. $];
                     auto groupSize = sandwich(window, names, first, idx ? statements[idx-1] : null);
                     if (!groupSize) groupSize = fanout(window, names, first);
+                    if (!groupSize) groupSize = share(window, names, first);
                     if (groupSize) {
                         skip = idx + groupSize;
                         continue;
