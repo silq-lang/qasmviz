@@ -584,7 +584,7 @@ private class Expander {
         auto controls = first[0 .. $-1];
         if (!compute && !erase) emitGate(statements[0], names);
         else if (controls.length == 2) logicalAnd(controls);
-        else if (controls.length == 3) {
+        else if (controls.length == 3 && !(useMBU && reserveAncillas(1))) {
             // On target zero the relative C3X adds i^(ab + abc).
             // One controlled S-dagger and one S-dagger remove it.
             countExpansion(span, 2);
@@ -610,6 +610,52 @@ private class Expander {
 
     static string wireOf(string c) { return c[0] == '!' ? c[1 .. $] : c; }
 
+    // P is an involution. Two actions on the same target with predicates
+    // A*u and A*v need just one action with predicate A*(u XOR v). A
+    // missing literal denotes true. Accumulate the parity reversibly.
+    size_t mergeParity(Statement[] statements, Site first) {
+        if (statements.length < 2 || first.controls.length < 2 || !first.pauli) return 0;
+        auto second = site(statements[1]);
+        if (second.gate != first.gate || second.target != first.target) return 0;
+        if (!(optimizeControls || useMBU) &&
+            (first.gate != "x" || max(first.controls.length, second.controls.length) <= 2)) return 0;
+        string[] common;
+        string a, b;
+        foreach (c; first.controls) {
+            if (second.controls.canFind(c)) common ~= c;
+            else if (a.length) return 0;
+            else a = c;
+        }
+        foreach (c; second.controls) if (!first.controls.canFind(c)) {
+            if (b.length) return 0;
+            b = c;
+        }
+        if (!a.length && !b.length) return 2;
+        string[] parity;
+        if (!a.length || !b.length || wireOf(a) != wireOf(b)) {
+            if (a.length && b.length) parity = [wireOf(a), wireOf(b)];
+            auto dest = wireOf(b.length ? b : a);
+            bool negative = (!a.length || a[0] == '!') != (!b.length || b[0] == '!');
+            common ~= negative ? "!" ~ dest : dest;
+        }
+        auto span = statements[0].span;
+        if (parity.length) {
+            countExpansion(span, 2);
+            writeGate("cx", [], parity);
+        }
+        // A control brought forward from the second statement might
+        // otherwise look like an idle input at the first position.
+        Control[] selected;
+        foreach (c; common) {
+            reservedTargets[wireOf(c)] = true;
+            selected ~= Control(wireOf(c), c[0] == '!');
+        }
+        scope(exit) reservedTargets = null;
+        builtinGate(first.gate, [], [first.target], selected, false, span);
+        if (parity.length) writeGate("cx", [], parity);
+        return 2;
+    }
+
     // Compute one common product and preserve the order of its consumers.
     // The scratch reservation covers the entire window, including wires
     // first touched by a later consumer. A gap may read the common inputs,
@@ -626,6 +672,7 @@ private class Expander {
         foreach (i; 1 .. min(statements.length, 65)) {
             auto next = site(statements[i]);
             if (!next.gate.length) break;
+            if (next.controls.length == 1 && (next.gate == "t" || next.gate == "tdg")) break;
             bool consumer = next.controls.length >= 2;
             if (consumer && (!next.pauli || xOnly && next.gate != "x")) break;
             string[] kept;
@@ -739,7 +786,8 @@ private class Expander {
                     stmt.op == Op.gate && stmt.wires.length >= 3) {
                     auto first = site(stmt);
                     auto window = statements[idx .. $];
-                    auto groupSize = sandwich(window, names, first, idx ? statements[idx-1] : null);
+                    auto groupSize = mergeParity(window, first);
+                    if (!groupSize) groupSize = sandwich(window, names, first, idx ? statements[idx-1] : null);
                     if (!groupSize) groupSize = fanout(window, names, first);
                     if (!groupSize) groupSize = share(window, names, first);
                     if (groupSize) {
@@ -2206,7 +2254,7 @@ private class Expander {
         } else if (!controls.length) {
             if (useMBU && name == "ccx" && !symbolicBroadcast && operands.length == 3 &&
                 !args.length && operands[0] != operands[1] && !operands[0 .. 2].canFind(operands[2]) &&
-                measuredX(operands[0 .. 2], operands[2], span)) return;
+                measuredPauli("x", operands[0 .. 2], operands[2], span)) return;
             writeGate(name, args, operands);
         } else if (controls.length == 1 && (operands.length <= 1 || symbolicBroadcast)) {
             auto control = controls[0];
@@ -2275,13 +2323,13 @@ private class Expander {
         if (correct && !undo) writeGate("sdg", [], [t]);
     }
 
-    bool measuredX(string[] controls, string target, Span span) {
+    bool measuredPauli(string name, string[] controls, string target, Span span) {
         if (!useMBU || !ancillaInsert) return false;
         // Prefer a complete tree over an extra level of conditional
         // computation if there is space for all but the final AND.
         if (controls.length >= 4 && !reserveAncillas(controls.length - 1) &&
             reserveAncillas(controls.length - 2)) return false;
-        return withControls(controls, span, true, (flag) => writeGate("cx", [], flag ~ target));
+        return withControls(controls, span, true, (flag) => writeGate("c" ~ name, [], flag ~ target));
     }
 
     void applySteps(AndStep[] steps, Span span, bool undo, bool clean = false) {
@@ -2498,8 +2546,8 @@ private class Expander {
         switch (name) {
             case "id": return;
             case "x", "y", "z":
-                if (name == "x" && measuredX(controls, operands[0], span)) return;
-                if ((optimizeControls || (lowerMCX || useMBU) && name == "x") && controls.length > 2 &&
+                if (measuredPauli(name, controls, operands[0], span)) return;
+                if ((optimizeControls || useMBU || lowerMCX && name == "x") && controls.length > 2 &&
                     withControls(controls, span, false, (pair) {
                         if (name == "y") writeGate("sdg", [], operands);
                         if (name == "z") writeGate("h", [], operands);
@@ -2510,8 +2558,13 @@ private class Expander {
                 // Even an arbitrary (possibly entangled) spectator can
                 // serve as a dirty flag. Two exact closing Toffolis remove
                 // the dependence on its initial value and preserve phase.
-                if ((optimizeControls || (lowerMCX || useMBU) && name == "x") && controls.length > 2 && pool !is null && ancillaInsert) {
-                    auto dirty = pool.available(position, 1, true);
+                if ((optimizeControls || useMBU || lowerMCX && name == "x") && controls.length > 2 && pool !is null && ancillaInsert) {
+                    // Other fanout targets may safely be dirty spectators.
+                    // A merged parity can also introduce a new live control.
+                    bool[string] active;
+                    foreach (wire; controls) active[wire] = true;
+                    active[operands[0]] = true;
+                    auto dirty = pool.available(position, 1, true, active);
                     if (dirty.length) {
                         if (name == "y") writeGate("sdg", [], operands);
                         if (name == "z") writeGate("h", [], operands);
