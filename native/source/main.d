@@ -1,6 +1,6 @@
 module main;
 
-import approximation : hasGridSynth;
+import approximation : hasGridSynth, hasCycloSynth;
 import basis : parseBasis;
 import frontend : Bound, Options, Result, analyze;
 import host : HostLibrary;
@@ -241,7 +241,8 @@ private void printHelp() {
     writeln("  --max-inline-statements N    Set the inlining work limit (default 10000).");
     writeln("  --no-cancel-swaps            Keep swaps in the all-zero initialization pre-pass.");
     writeln();
-    writeln("Approximate synthesis: ", hasGridSynth ? "available" : "build with GRIDSYNTH=1");
+    writeln("Approximate synthesis: ", hasCycloSynth ? "available (cyclosynth)" :
+            hasGridSynth ? "available (GridSynth)" : "build with CYCLOSYNTH=1");
     writeln("FakeFez routing: ", hasFakeFez ? "available" : "build with FEZ=1");
 }
 

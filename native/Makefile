@@ -6,12 +6,29 @@ INSTALL = install
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 INCLUDEDIR ?= $(PREFIX)/include
-GRIDSYNTH ?= $(if $(wildcard vendor/rsgridsynth/Cargo.toml),1,0)
+# An explicit GRIDSYNTH setting preserves the legacy build interface.
+CYCLOSYNTH ?= $(if $(filter undefined,$(origin GRIDSYNTH)),$(if $(wildcard vendor/cyclosynth/Cargo.toml),1,0),0)
+CYCLOSYNTH := $(CYCLOSYNTH)
+GRIDSYNTH ?= $(if $(filter 1,$(CYCLOSYNTH)),0,$(if $(wildcard vendor/rsgridsynth/Cargo.toml),1,0))
+SYSTEM_LIBS ?= 0
 FEZ_DATA_DIR = vendor/qiskit-ibm-runtime/qiskit_ibm_runtime/fake_provider/backends/fez
 FEZ ?= $(if $(wildcard $(FEZ_DATA_DIR)/conf_fez.json),1,0)
 SOURCES = $(sort $(wildcard source/*.d))
 PROGRAM = build/qasmviz
 BINARY = build/qasmviz-grid$(GRIDSYNTH)-fez$(FEZ)
+ifeq ($(CYCLOSYNTH),1)
+ifeq ($(GRIDSYNTH),1)
+$(error Select only one of CYCLOSYNTH=1 and GRIDSYNTH=1)
+endif
+BINARY = build/qasmviz-cyclo$(SYSTEM_LIBS)-fez$(FEZ)
+CYCLO_DIR = build/cyclo$(SYSTEM_LIBS)
+CYCLO_LIBRARY = $(CYCLO_DIR)/release/libqasmviz_cyclosynth.a
+CYCLO_FLAGS = -d-version=CycloSynth $(CYCLO_LIBRARY) -L-ldl -L-lpthread -L-lm
+ifeq ($(SYSTEM_LIBS),1)
+CYCLO_FEATURES = --features system-libs
+CYCLO_FLAGS += -L-lmpc -L-lmpfr -L-lgmp
+endif
+endif
 REFERENCE = vendor/openqasm
 REFERENCE_PARSER = build/reference-parser
 
@@ -30,9 +47,15 @@ all: $(PROGRAM)
 $(PROGRAM): $(BINARY)
 	ln -sf $(notdir $(BINARY)) $@
 
-$(BINARY): $(SOURCES) Makefile $(GRID_LIBRARY) $(FEZ_DATA)
+$(BINARY): $(SOURCES) Makefile $(CYCLO_LIBRARY) $(GRID_LIBRARY) $(FEZ_DATA)
 	mkdir -p build
-	$(DC) $(DFLAGS) -Isource -of=$@ $(SOURCES) $(GRID_FLAGS) $(FEZ_FLAGS)
+	$(DC) $(DFLAGS) -Isource -of=$@ $(SOURCES) $(CYCLO_FLAGS) $(GRID_FLAGS) $(FEZ_FLAGS)
+
+ifeq ($(CYCLOSYNTH),1)
+$(CYCLO_LIBRARY): cyclosynth/Cargo.toml cyclosynth/Cargo.lock cyclosynth/src/lib.rs $(wildcard vendor/cyclosynth/Cargo.toml) $(shell find vendor/cyclosynth/src -name '*.rs' 2>/dev/null)
+	@test -f vendor/cyclosynth/Cargo.toml || { echo 'Run git submodule update --init native/vendor/cyclosynth'; exit 1; }
+	$(CARGO) build --locked --release --manifest-path cyclosynth/Cargo.toml --target-dir $(CYCLO_DIR) $(CYCLO_FEATURES)
+endif
 
 $(GRID_LIBRARY): gridsynth/Cargo.toml gridsynth/Cargo.lock gridsynth/src/lib.rs $(wildcard vendor/rsgridsynth/Cargo.toml vendor/rsgridsynth/src/*.rs)
 	@test -f vendor/rsgridsynth/Cargo.toml || { echo 'Run git submodule update --init before building with GRIDSYNTH=1' >&2; exit 1; }

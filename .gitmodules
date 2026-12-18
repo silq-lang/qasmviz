@@ -7,3 +7,6 @@
 [submodule "native/vendor/openqasm"]
 	path = native/vendor/openqasm
 	url = https://github.com/openqasm/openqasm.git
+[submodule "native/vendor/cyclosynth"]
+	path = native/vendor/cyclosynth
+	url = https://github.com/mtweiden/cyclosynth.git

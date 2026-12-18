@@ -1,6 +1,6 @@
 module gates;
 
-import approximation : Approximation;
+import approximation : Approximation, Input, hasCycloSynth;
 import exact : Rational;
 import syntax : Diagnostic, Span;
 import std.format : format;
@@ -134,27 +134,58 @@ struct Synthesis {
         return (scaled.numerator % 8 + 8) % 8;
     }
 
-    void approximateRz(Angle angle, Wire wire) {
-        if (approximation is null) throw new SynthesisError(span, "rotation requires approximate synthesis");
-        // GridSynth returns a matrix-product word. Emit rightmost gates first.
-        // An SU(2) Rz rotation has period 4π.
-        auto radians = angle.reduced(4).numeric();
-        string word;
-        try { word = approximation.rz(radians); }
-        catch (Exception exc) { throw new SynthesisError(span, exc.msg); }
+    // Both backends write matrix products, so the last letter executes first.
+    void emitWord(string word, Wire wire) {
         int omega;
         foreach_reverse (letter; word) {
             switch (letter) {
                 case 'I': break;
                 case 'H': emit("h", wire); break;
                 case 'S': emit("s", wire); break;
+                case 's': emit("sdg", wire); break;
                 case 'T': emit("t", wire); break;
+                case 't': emit("tdg", wire); break;
                 case 'X': x(wire); break;
+                case 'Y': lower("y", "", [], [wire]); break;
+                case 'Z': lower("z", "", [], [wire]); break;
                 case 'W': ++omega; break;
-                default: throw new SynthesisError(span, "unexpected gate from GridSynth");
+                default: throw new SynthesisError(span, "unexpected gate in synthesis word");
             }
         }
-        phase(Angle(Rational(omega) / Rational(4)));
+        if (omega) phase(Angle(Rational(omega) / Rational(4)));
+    }
+
+    // Cyclosynth ignores global phase. Align the word to the SU(2) target
+    // using the phase of Tr(word† target). The gate determinants constrain
+    // the correction to a multiple of pi/16, including the sign ambiguity.
+    void alignedWord(string word, Wire wire, Input[] inputs) {
+        import std.complex : arg;
+        import std.math : round;
+        import unitary : Matrix, unitary;
+        auto start = operations.length;
+        emitWord(word, wire);
+        static if (hasCycloSynth) {
+            auto actual = Matrix.identity(2);
+            foreach (gate; operations[start .. $])
+                actual = unitary(gate.name) * actual;
+            auto target = unitary("rz", [inputs[$-1].radians]);
+            if (inputs.length == 3)
+                target = unitary("rz", [inputs[1].radians]) * unitary("ry", [inputs[0].radians]) * target;
+            auto delta = actual.conjugateTranspose() * target;
+            auto steps = cast(long)round(arg(delta.at(0, 0) + delta.at(1, 1)) * 16 / PI);
+            phase(Angle(Rational(steps) / Rational(16)));
+        }
+    }
+
+    void approximateRz(Angle angle, Wire wire) {
+        if (approximation is null) throw new SynthesisError(span, "rotation requires approximate synthesis");
+        auto inputs = [Input.fromAngle(angle)];
+        string word;
+        try {
+            if (!approximation.synthesize(inputs, word))
+                throw new Exception("could not synthesize a rotation to the requested --eps");
+        } catch (Exception exc) { throw new SynthesisError(span, exc.msg); }
+        alignedWord(word, wire, inputs);
     }
 
     void p(Angle angle, Wire wire) {

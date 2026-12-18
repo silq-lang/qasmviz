@@ -3,28 +3,62 @@ module approximation;
 version (GridSynth) {
     enum hasGridSynth = true;
     private extern(C) ptrdiff_t qasmviz_gridsynth(double angle, double epsilon, char* output, size_t capacity);
-} else {
-    enum hasGridSynth = false;
+} else enum hasGridSynth = false;
+
+version (CycloSynth) {
+    enum hasCycloSynth = true;
+    private extern(C) ptrdiff_t qasmviz_cyclosynth(const(Input)* inputs, size_t count, double epsilon,
+                                                   bool sqrtT, char* output, size_t capacity);
+} else enum hasCycloSynth = false;
+
+// Keep rational multiples of pi intact across the Rust boundary. A zero
+// denominator identifies an ordinary floating-point angle in radians.
+struct Input {
+    double radians;
+    long numerator, denominator;
+
+    static Input fromAngle(A)(A angle) {
+        auto reduced = angle.reduced(4);
+        Input input = Input(reduced.numeric());
+        if (reduced.exact) {
+            auto r = reduced.turnsOfPi;
+            if (r.numerator >= long.min && r.numerator <= long.max && r.denominator <= long.max) {
+                input.numerator = r.numerator.toLong();
+                input.denominator = r.denominator.toLong();
+            }
+        }
+        return input;
+    }
 }
 
 final class Approximation {
     double epsilon;
-    private string[double] cache;
+    bool sqrtT;
+    private string[const(Input)[]] cache;
 
-    this(double epsilon) { this.epsilon = epsilon; }
+    this(double epsilon, bool sqrtT = false) {
+        this.epsilon = epsilon;
+        this.sqrtT = sqrtT;
+    }
 
-    string rz(double radians) {
-        version (GridSynth) {
-            if (auto prior = radians in cache) return *prior;
-            char[4096] buffer;
-            auto size = qasmviz_gridsynth(radians, epsilon, buffer.ptr, buffer.length);
-            if (size < 0 || size > buffer.length)
-                throw new Exception("could not synthesize a rotation to the requested --eps");
-            auto word = buffer[0 .. cast(size_t) size].idup;
-            if (cache.length < 4096) cache[radians] = word;
-            return word;
-        } else {
-            throw new Exception("rotation requires approximate synthesis (build with GRIDSYNTH=1)");
+    bool synthesize(const(Input)[] inputs, out string word) {
+        if (auto prior = inputs in cache) {
+            word = *prior;
+            return true;
         }
+        char[4096] buffer;
+        ptrdiff_t size;
+        version (CycloSynth) {
+            size = qasmviz_cyclosynth(inputs.ptr, inputs.length, epsilon, sqrtT, buffer.ptr, buffer.length);
+        } else version (GridSynth) {
+            if (sqrtT) throw new Exception("approximate Clifford+sqrt(T) synthesis requires CYCLOSYNTH=1");
+            size = qasmviz_gridsynth(inputs[0].radians, epsilon, buffer.ptr, buffer.length);
+        } else {
+            throw new Exception("rotation requires approximate synthesis (build with CYCLOSYNTH=1)");
+        }
+        if (size < 0 || size > buffer.length) return false;
+        word = buffer[0 .. cast(size_t) size].idup;
+        if (cache.length < 4096) cache[inputs.idup] = word;
+        return true;
     }
 }
