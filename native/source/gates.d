@@ -414,6 +414,22 @@ struct Synthesis {
                 auto theta = name == "u2" ? Angle(Rational(1) / Rational(2)) : args[0];
                 auto phi = args[$-2];
                 auto lambda = args[$-1];
+                // Joint lattice synthesis is useful when several independent
+                // rotations would require approximation. Keep the exact fast
+                // path and the axial construction outside the joint range.
+                static if (hasCycloSynth) {
+                    if (approximation !is null && approximation.epsilon >= (approximation.sqrtT ? 1e-8 : 1e-10) &&
+                        !exactPhase(theta) + !exactPhase(phi) + !exactPhase(lambda) >= 2) {
+                        auto inputs = [Input.fromAngle(theta), Input.fromAngle(phi), Input.fromAngle(lambda)];
+                        string word;
+                        if (approximation.synthesize(inputs, word)) {
+                            alignedWord(word, qs[0], inputs);
+                            phase(phi.add(lambda).half());
+                            if (name == "U") phase(theta.half());
+                            break;
+                        }
+                    }
+                }
                 p(lambda, qs[0]);
                 rotate("ry", theta, qs[0]);
                 p(phi, qs[0]);

@@ -1662,6 +1662,23 @@ qubit q; int v = select(1); if (v == 7) { x q; }"""
             self.assertEqual(reply.returncode, 2)
             self.assertIn('--eps', reply.stderr)
 
+    def test_cyclosynth_phase_sensitive_unitaries(self):
+        if 'available (cyclosynth)' not in cli('', '--help').stdout:
+            self.skipTest('cyclosynth is disabled')
+        for flag in ('--clifford-t', '--clifford-st'):
+            for op in ('rz(-pi/7)', 'U(0.39,-0.75,1.12)'):
+                with self.subTest(flag=flag, op=op):
+                    source = HEADER + f'qubit q; h q; {op} q;'
+                    raw = json.loads(cli(source, '--run', '--json').stdout)['statevector']
+                    result = json.loads(cli(source, flag, '--eps=1e-4', '--dump', '--run', '--json').stdout)
+                    replay = json.loads(cli(result['qasm3'], '--run', '--json').stdout)
+                    for state in (result['run']['statevector'], replay['statevector']):
+                        error = sum(abs(complex(a['re'], a['im']) - complex(b['re'], b['im']))**2
+                                    for a, b in zip(raw, state, strict=True))
+                        self.assertLessEqual(error, 1e-8)
+                    self.assertNotIn('U(', result['qasm3'])
+                    self.assertNotIn('rz(', result['qasm3'])
+
     def test_exact_sqrt_t_targets_and_exports(self):
         for flag in ('--clifford-st', '--clifford-st-ext', '--clifford-st-ext=[s,sx,ecr]'):
             for k in (1, -1, 3, 7, 9, -11):
