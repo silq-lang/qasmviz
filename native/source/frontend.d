@@ -9,7 +9,7 @@ import basis : CliffordBasis, cliffordDefinitions, cliffordNames, nonstandardCli
 import classical : bitPattern, decimalLiteral, digits, doubleRational, integerLiteral, integerPower, popcount, signedPattern;
 import drawing : Drawing, DrawingUnavailable;
 import exact : ArithmeticLimit, Rational, fixedPi;
-import inlining : ControlPolicy, expandDefinitions, sizedTypeName, typeName;
+import inlining : ControlPolicy, PhaseScale, expandDefinitions, sizedTypeName, typeName;
 import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, canonicalName, rotationPeriod, signature;
 import host : HostLibrary;
 import matrix_lowering : lowerConditionalPhase, lowerMatrix;
@@ -415,7 +415,7 @@ struct Options {
 
 Result analyze(Program program, Options options) {
     auto policy = ControlPolicy(options.cliffordT, options.cliffordT && options.optimization != 0,
-                                options.sqrtT, options.lowerMCX, options.useMBU);
+                                options.sqrtT, options.lowerMCX, options.useMBU, &Frontend.literalPhase);
     auto expanded = expandDefinitions(program, options.maxInlineStatements, options.maxWidth,
                                       options.legacyU, options.cliffordT || options.hardware.flag.length != 0,
                                       policy, options.boundaries, options.mbuBit);
@@ -911,6 +911,53 @@ private class Frontend {
         }
     }
 
+    static Number* decimalNumber(Expr e) {
+        // Recognize the same serialized pi/4 values as the Python baseline.
+        // Other decimal angles reach the approximate-synthesis diagnostic.
+        double value;
+        try { value = to!double(e.text.replace("_", "")); }
+        catch (Exception) { throw new Diagnostic(e.span, "invalid numeric literal"); }
+        double step = cast(double) PI / 4;
+        double scaled = value / step;
+        if (!isFinite(scaled) || abs(scaled) > 1_000_000) return floatingNumber(value);
+        auto k = cast(long) round(scaled);
+        if (value == 0) return new Number(Rational(0), false, true);
+        if (value != k * step) return floatingNumber(value);
+        return new Number(Rational(k) / Rational(4), true, true);
+    }
+
+    // A planning hint only. Reuse the normal numeric semantics (including
+    // integer division and strict equality for serialized quarter turns).
+    // Never replace a source value or evaluate a call during planning.
+    static PhaseScale literalPhase(Expr expression) {
+        Number* constant(Expr e) {
+            switch (e.kind) {
+                case ExprKind.integer: return new Number(Rational(integerLiteral(e.text, e.span), BigInt(1)));
+                case ExprKind.decimal: return decimalNumber(e);
+                case ExprKind.name:
+                    if (e.text == "pi" || e.text == "π") return new Number(Rational(1), true, true);
+                    if (e.text == "tau" || e.text == "τ") return new Number(Rational(2), true, true);
+                    return null;
+                case ExprKind.unary:
+                    auto a = constant(e.left);
+                    return e.text == "-" && a !is null ? unaryNumber("-", a) : null;
+                case ExprKind.binary:
+                    if (!["+", "-", "*", "/"].canFind(e.text)) return null;
+                    auto a = constant(e.left), b = constant(e.right);
+                    if (a is null || b is null || e.text == "/" && b.zero) return null;
+                    return binary(e.span, e.text, a, b);
+                default: return null;
+            }
+        }
+        auto value = constant(expression);
+        if (value is null || !value.finite) return PhaseScale.unknown;
+        auto angle = value.inPi ? Angle(value.value) : angleFromRadians(asDouble(value));
+        if (!angle.exact) return PhaseScale.finer;
+        if ((angle.turnsOfPi * Rational(2)).isInteger()) return PhaseScale.half;
+        if ((angle.turnsOfPi * Rational(4)).isInteger()) return PhaseScale.quarter;
+        return PhaseScale.finer;
+    }
+
     Number* known(Expr e, Shot shot = null) {
         if (e is null) return null;
         final switch (e.kind) {
@@ -931,18 +978,7 @@ private class Frontend {
             case ExprKind.boolean:
                 return new Number(Rational(e.text == "true" ? 1 : 0));
             case ExprKind.decimal:
-                // Recognize the same serialized pi/4 values as the Python baseline.
-                // Other decimal angles reach the approximate-synthesis diagnostic.
-                double value;
-                try { value = to!double(e.text.replace("_", "")); }
-                catch (Exception) { throw new Diagnostic(e.span, "invalid numeric literal"); }
-                double step = cast(double) PI / 4;
-                double scaled = value / step;
-                if (!isFinite(scaled) || abs(scaled) > 1_000_000) return floatingNumber(value);
-                auto k = cast(long) round(scaled);
-                if (value == 0) return new Number(Rational(0), false, true);
-                if (value != k * step) return floatingNumber(value);
-                return new Number(Rational(k) / Rational(4), true, true);
+                return decimalNumber(e);
             case ExprKind.name:
                 auto binding = shot is null ? lookup(e.text) : reads.get(e, null);
                 if (binding !is null) {

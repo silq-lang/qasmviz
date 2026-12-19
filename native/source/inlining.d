@@ -46,8 +46,13 @@ private bool needsExpansion(Statement[] statements, bool legacyU, bool[string] e
     return false;
 }
 
+// The scale predicts the cost of halving a phase, independently of
+// its sign and of the spelling of the source expression.
+enum PhaseScale { unknown, half, quarter, finer }
+
 struct ControlPolicy {
     bool cliffordT, optimizeControls, sqrtT, lowerMCX, useMBU;
+    PhaseScale function(Expr) literalPhase;
     bool plan() const { return optimizeControls || lowerMCX || useMBU; }
 }
 
@@ -115,6 +120,7 @@ private struct Name {
     string[] capturedRegisterIndices;
     size_t capturedRegisterWidth;
     CapturedRange capturedRange;
+    PhaseScale phaseScale;
 }
 
 private struct CapturedRange {
@@ -873,6 +879,8 @@ private class Expander {
                     auto declared = Name(binding, stmt.type, stmt.size !is null, false,
                                          stmt.constant || stmt.direction == Direction.input);
                     declared.constantDeclaration = stmt.constant;
+                    if (stmt.constant && (stmt.type == Type.float_ || stmt.type == Type.angle))
+                        declared.phaseScale = phaseScale(stmt.value, names);
                     if (stmt.constant && (stmt.type == Type.int_ || stmt.type == Type.uint_))
                         declared.constantInteger = integerConstant(stmt.value, names);
                     if ((stmt.type == Type.qubit || stmt.type == Type.bit) && stmt.size !is null)
@@ -1417,6 +1425,20 @@ private class Expander {
         callStack ~= name;
     }
 
+    PhaseScale phaseScale(Expr e, Name[string] names) {
+        if (!optimizeControls || e is null) return PhaseScale.unknown;
+        while (e.kind == ExprKind.unary && e.text == "-") e = e.left;
+        if (e.kind == ExprKind.name && e.text in names) return names[e.text].phaseScale;
+        if ("pi" in names || "π" in names || "tau" in names || "τ" in names) return PhaseScale.unknown;
+        return literalPhase(e);
+    }
+
+    bool preferPhaseFlag(PhaseScale scale) const {
+        // Halving odd quarters is exact on a sqrt(T) target. Three
+        // sqrt(T)s tie a unitary flag on weighted cost, but MBU wins.
+        return scale == PhaseScale.finer || scale == PhaseScale.quarter && (!sqrtT || useMBU);
+    }
+
     BigInt* integerConstant(Expr value, Name[string] names) {
         if (value is null) return null;
         switch (value.kind) {
@@ -1880,6 +1902,9 @@ private class Expander {
             gateName = "cu";
             arguments ~= "0";
         }
+        auto scale = definition is null && arguments.length == 1 &&
+            ["cp", "cu1", "cphase", "p", "phase", "u1", "gphase"].canFind(gateName) ?
+            phaseScale(stmt.arguments[0], names) : PhaseScale.unknown;
         auto duration = expr(stmt.size, names);
         if (duration.length && definition is null && !modifiers.length && !controls.length && !inverse) {
             writeGate(gateName, arguments, wires(operands, names), "", duration);
@@ -1928,14 +1953,14 @@ private class Expander {
                 repeatGate(parameters[0 .. exponents.length], inverse, stmt.span, (adjoint) {
                     if (definition !is null)
                         inlineGate(stmt, *definition, scope_, actual, arguments, selected, adjoint, 1);
-                    else builtinGate(gateName, arguments, wires(actual, scope_), selected, adjoint, stmt.span);
+                    else builtinGate(gateName, arguments, wires(actual, scope_), selected, adjoint, stmt.span, false, scale);
                 });
             } else if (definition !is null) {
                 inlineGate(stmt, *definition, scope_, actual, arguments, selected, inverse, repetitions);
             } else foreach (_; 0 .. repetitions) {
                 if (stmt.modifiers.length) countExpansion(stmt.span, 1);
                 builtinGate(gateName, arguments, wires(actual, scope_), selected, inverse, stmt.span, symbolicBroadcast || (vectorControl || vectorTarget) && !controlledMulti &&
-                            controls.length <= 1 && !variablePower && repetitions == 1);
+                            controls.length <= 1 && !variablePower && repetitions == 1, scale);
             }
         }
         if ((vectorControl || vectorTarget) && (variablePower || controls.length > 1 || repetitions != 1 ||
@@ -2230,7 +2255,7 @@ private class Expander {
     }
 
     void builtinGate(string name, string[] args, string[] operands, Control[] controls,
-                     bool inverse, Span span, bool symbolicBroadcast = false) {
+                     bool inverse, Span span, bool symbolicBroadcast = false, PhaseScale scale = PhaseScale.unknown) {
         name = canonicalName(name);
         if (inverse) {
             string negate(string value) { return "-(" ~ value ~ ")"; }
@@ -2265,14 +2290,14 @@ private class Expander {
             !controls.length && (name == "cp" || name == "cu1") && operands.length == 2 && args.length == 1 ||
             controls.length == 1 && operands.length == 1 &&
             (name == "t" || name == "tdg" || name == "p" || name == "u1"));
-        if (phasePair && (!sqrtT && (name == "t" || name == "tdg" || args[0] == piLiteral ~ "/4") ||
-                args.length && args[0] == piLiteral ~ "/8") && reserveAncillas(1)) {
+        if (name == "t" || name == "tdg") scale = PhaseScale.quarter;
+        if (phasePair && preferPhaseFlag(scale) && reserveAncillas(1)) {
             auto flip = controls.length && controls[0].negative;
             auto pair = controls.length ? [controls[0].wire] ~ operands : operands;
             if (pair[0] == pair[1]) throw new Diagnostic(span, "overlapping control and target operands");
             if (flip) writeGate("x", [], [pair[0]]);
             auto theta = name == "t" ? piLiteral ~ "/4" : name == "tdg" ? "-" ~ piLiteral ~ "/4" : args[0];
-            conditionalPhase(theta, pair, span);
+            conditionalPhase(theta, pair, span, scale);
             if (flip) writeGate("x", [], [pair[0]]);
         } else if (!controls.length) {
             if (useMBU && name == "ccx" && !symbolicBroadcast && operands.length == 3 &&
@@ -2293,7 +2318,7 @@ private class Expander {
                     writeGate("x", [], [control.wire]);
                 }
             }
-            positiveControls(name, args, operands, positive, span);
+            positiveControls(name, args, operands, positive, span, scale);
             foreach_reverse (control; controls) if (control.negative) writeGate("x", [], [control.wire]);
         }
     }
@@ -2514,14 +2539,15 @@ private class Expander {
 
     // P(theta) = exp(i theta/2) Rz(theta). The scalar becomes a phase
     // on the controls, so peel one wire at a time down to a single CP.
-    void conditionalPhase(string theta, string[] wires, Span span) {
+    void conditionalPhase(string theta, string[] wires, Span span, PhaseScale scale = PhaseScale.unknown) {
         assert(wires.length >= 2);
         if (theta == piLiteral && (wires.length == 3 || wires.length > 3 && reserveAncillas(1))) {
             positiveControls("z", [], wires[$-1 .. $], wires[0 .. $-1], span);
             return;
         }
-        bool cheapPair = theta == piLiteral || theta == piLiteral ~ "/2" || theta == "-" ~ piLiteral ~ "/2" ||
-                         sqrtT && (theta == piLiteral ~ "/4" || theta == "-" ~ piLiteral ~ "/4");
+        bool cheapPair = scale != PhaseScale.unknown ? !preferPhaseFlag(scale) :
+            theta == piLiteral || theta == piLiteral ~ "/2" || theta == "-" ~ piLiteral ~ "/2" ||
+            sqrtT && !useMBU && (theta == piLiteral ~ "/4" || theta == "-" ~ piLiteral ~ "/4");
         if (!cheapPair && withControls(wires, span, true, (flag) => writeGate("p", [theta], flag))) return;
         if (wires.length > 2 && withControls(wires, span, false, (pair) => writeGate("cp", [theta], pair))) return;
         while (wires.length > 2) {
@@ -2532,9 +2558,9 @@ private class Expander {
         writeGate("cp", [theta], wires);
     }
 
-    void phaseWhenAll(string angle, string[] wires, Span span) {
+    void phaseWhenAll(string angle, string[] wires, Span span, PhaseScale scale = PhaseScale.unknown) {
         if (wires.length == 1) { writeGate("p", [angle], wires); return; }
-        if (optimizeControls) { conditionalPhase(angle, wires, span); return; }
+        if (optimizeControls) { conditionalPhase(angle, wires, span, scale); return; }
         if (wires.length == 2) { writeGate("cp", [angle], wires); return; }
         if (reserveAncillas(wires.length - 2)) {
             conjunction(wires[0 .. $-1], span, (control) => writeGate("cp", [angle], [control, wires[$-1]]));
@@ -2559,7 +2585,8 @@ private class Expander {
         }
     }
 
-    void positiveControls(string name, string[] args, string[] operands, string[] controls, Span span) {
+    void positiveControls(string name, string[] args, string[] operands, string[] controls, Span span,
+                          PhaseScale phaseScale = PhaseScale.unknown) {
         // The backends have primitives for a single control on a single
         // target. Reduce larger controlled gates through those primitives.
         if (controls.length == 1 && operands.length <= 1 && name != "id") {
@@ -2619,9 +2646,9 @@ private class Expander {
                 if (conjugate) writeGate("h", [], operands);
                 if (name == "y") writeGate("s", [], operands);
                 return;
-            case "gphase": phaseWhenAll(args[0], controls, span); return;
-            case "p", "u1": phaseWhenAll(args[0], controls ~ operands, span); return;
-            case "cp", "cu1": phaseWhenAll(args[0], controls ~ operands, span); return;
+            case "gphase": phaseWhenAll(args[0], controls, span, phaseScale); return;
+            case "p", "u1": phaseWhenAll(args[0], controls ~ operands, span, phaseScale); return;
+            case "cp", "cu1": phaseWhenAll(args[0], controls ~ operands, span, phaseScale); return;
             case "s", "sdg", "t", "tdg":
                 auto scale = name == "s" || name == "sdg" ? "/2" : "/4";
                 auto sign = name == "sdg" || name == "tdg" ? "-" : "";
@@ -2768,6 +2795,7 @@ private class Expander {
             if (formal.type == Type.qubit) throw new Diagnostic(stmt.span, "incorrect gate parameter count");
             child[formal.name] = Name("(" ~ arguments[i] ~ ")", formal.type);
             child[formal.name].constantInteger = integerConstant(stmt.arguments[i], names);
+            child[formal.name].phaseScale = phaseScale(stmt.arguments[i], names);
         }
         enter(stmt.span, stmt.name);
         scope(exit) callStack.length -= 1;
