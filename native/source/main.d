@@ -6,6 +6,7 @@ import frontend : Bound, Options, Result, analyze;
 import host : HostLibrary;
 import includes : resolveIncludes;
 import routing : hasFakeFez;
+import simulation : Simulator, hasQBlaze;
 import syntax : Diagnostic, parse;
 import target : parseTarget;
 import std.algorithm : canFind, max, sort;
@@ -151,6 +152,19 @@ int main(string[] args) {
                         break;
                     case "--dump": dump = true; break;
                     case "--dump2": options.dump2 = true; break;
+                    case "--use-qblaze", "--no-qblaze":
+                        if (split >= 0) throw new Exception(flag ~ " takes no value");
+                        auto choice = flag == "--use-qblaze" ? Simulator.qblaze : Simulator.native;
+                        if (options.simulator != Simulator.automatic && choice != options.simulator)
+                            throw new Exception("conflicting qblaze options");
+                        options.simulator = choice;
+                        break;
+                    case "--qblaze-threads":
+                        options.qblazeThreads = positive();
+                        import std.parallelism : totalCPUs;
+                        if (options.qblazeThreads > totalCPUs)
+                            throw new Exception("--qblaze-threads exceeds the CPU count");
+                        break;
                     case "--run": options.simulate = true; break;
                     case "--shots":
                         options.shots = positive();
@@ -178,6 +192,15 @@ int main(string[] args) {
             throw new Exception("--use-cyclosynth requires a build with CYCLOSYNTH=1");
         if (epsilonSet && !options.cliffordT) throw new Exception("--eps requires --clifford-t or --clifford-st");
         if (loopLimit && !options.cliffordT) throw new Exception("--max-loop-variants requires --clifford-t or --clifford-st");
+        if (options.qblazeThreads) {
+            if (options.simulator == Simulator.native)
+                throw new Exception("--qblaze-threads conflicts with --no-qblaze");
+            options.simulator = Simulator.qblaze;
+        }
+        if (options.simulator != Simulator.automatic && !options.simulate)
+            throw new Exception("simulator selection requires --run or --shots");
+        if (options.simulator == Simulator.qblaze && !hasQBlaze)
+            throw new Exception("--use-qblaze requires a build with QBLAZE=1");
         if (!options.seed.isNull && !options.simulate) throw new Exception("--seed requires --run or --shots");
         if (hostLibrary.length) options.host = new HostLibrary(hostLibrary);
         scope(exit) if (options.host !is null) options.host.close();
@@ -255,6 +278,9 @@ private void printHelp() {
     writeln("  --cost / --no-cost    Include or suppress resource estimates.");
     writeln("  --run                 Simulate one trajectory and print its final state.");
     writeln("  --shots N             Count classical outcomes over N trajectories.");
+    writeln("  --use-qblaze          Require qblaze for --run or --shots.");
+    writeln("  --no-qblaze           Use the built-in simulator.");
+    writeln("  --qblaze-threads N    Set the qblaze worker count.");
     writeln("  --seed N              Use an unsigned 32-bit simulation seed.");
     writeln("  --json                Emit the selected results as JSON.");
     writeln();
@@ -277,6 +303,7 @@ private void printHelp() {
     writeln();
     writeln("Approximate synthesis: ", hasGridSynth ? "available (GridSynth, default for Clifford+T)" :
             "build with GRIDSYNTH=1 for default Clifford+T synthesis");
+    writeln("qblaze: ", hasQBlaze ? "available (default)" : "build with QBLAZE=1");
     writeln("Cyclosynth: ", hasCycloSynth ? "available" : "build with CYCLOSYNTH=1");
     writeln("FakeFez routing: ", hasFakeFez ? "available" : "build with FEZ=1");
 }

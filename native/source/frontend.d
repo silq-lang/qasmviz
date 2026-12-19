@@ -16,7 +16,7 @@ import matrix_lowering : lowerConditionalPhase, lowerMatrix;
 import syntax;
 import scratch : Boundaries;
 import target : NativeTarget, ParametricGate, namedTargetGates, targetDefinitions;
-import simulation : Statevector, newStatevector;
+import simulation : Simulator, Statevector, newStatevector;
 import schedule : Clock, Layer, LayerKind, Metric, ScheduleNode, guardWidthLimit;
 import qasm2 : Qasm2Writer, Qasm2ExportError;
 import mean_depth : expectedDepth;
@@ -406,7 +406,8 @@ struct Options {
     size_t maxWidth;
     Boundaries boundaries;
     uint optimization = 3;
-    size_t shots;
+    size_t shots, qblazeThreads;
+    Simulator simulator;
     Nullable!uint seed;
     double epsilon = 1e-10;
     string[string] inputs;
@@ -8660,7 +8661,9 @@ private class Frontend {
     }
 
     JSONValue simulate() {
-        auto state = newStatevector(logicalWidth, options.seed.isNull ? unpredictableSeed : options.seed.get);
+        auto state = newStatevector(logicalWidth, options.seed.isNull ? unpredictableSeed : options.seed.get,
+            options.simulator, !options.shots, options.maxInlineStatements, options.qblazeThreads);
+        scope(exit) state.close();
         if (options.shots) return sample(state);
         auto shot = executeShot(state);
         auto bits = shotBits(shot);

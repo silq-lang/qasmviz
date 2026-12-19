@@ -8,7 +8,12 @@ import std.json : JSONValue;
 import std.math : sqrt;
 import std.random : Random, uniform;
 
+version (QBlaze) enum hasQBlaze = true;
+else enum hasQBlaze = false;
+enum Simulator { automatic, native, qblaze }
+
 interface Statevector {
+    void close();
     void gate(string name, size_t[] wires, double[] args = null, string modifier = "");
     void gate(Matrix matrix, size_t[] wires, string modifier);
     bool measure(size_t wire);
@@ -17,7 +22,15 @@ interface Statevector {
     JSONValue json(size_t outputWidth);
 }
 
-Statevector newStatevector(size_t width, uint seed) {
+Statevector newStatevector(size_t width, uint seed, Simulator backend, bool amplitudes, size_t limit, size_t threads) {
+    version (QBlaze) {
+        import qblaze : BlazeState, qblaze_max_qubit_count;
+        if (backend != Simulator.native && width <= qblaze_max_qubit_count())
+            return new BlazeState(width, seed, amplitudes, limit, threads);
+        if (backend == Simulator.qblaze)
+            throw new Exception("circuit exceeds the qblaze qubit limit, use --no-qblaze");
+    } else if (backend == Simulator.qblaze)
+        throw new Exception("--use-qblaze requires a build with QBLAZE=1");
     if (width <= ulong.sizeof * 8) return new State!ulong(width, seed);
     return new State!BigInt(width, seed);
 }
@@ -37,6 +50,8 @@ private final class State(Word) : Statevector {
         random.seed(seed);
         restart();
     }
+
+    void close() {}
 
     void restart() {
         work = 0;
