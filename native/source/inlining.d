@@ -2019,6 +2019,14 @@ private class Expander {
         const vectorControl = controls.canFind!(control => control.vector);
         const vectorTarget = operands.canFind!(operand => vectorOperand(operand, names));
         const controlledMulti = definition is null && controls.length == 1 && operands.length > 1;
+        // A scalar scratch flag cannot be broadcast along with a register.
+        // Expand statically sized lanes only when they will use that flag.
+        const phaseLanes = optimizeControls && (vectorControl || vectorTarget) && definition is null &&
+            !variablePower && repetitions == 1 && isPhasePair(canonicalName(gateName), controls.length,
+                operands.length, arguments.length, scale) &&
+            !controls.canFind!(c => c.vector && !c.width) &&
+            !operands.canFind!(op => vectorOperand(op, names) && !selectedExtent(op, names)) &&
+            reserveAncillas(1);
         const symbolicBroadcast = controlledMulti &&
             (controls[0].vector && !controls[0].width ||
              operands.canFind!(operand => vectorOperand(operand, names) && !selectedExtent(operand, names)));
@@ -2055,11 +2063,11 @@ private class Expander {
                 inlineGate(stmt, *definition, scope_, actual, arguments, selected, inverse, repetitions);
             } else foreach (_; 0 .. repetitions) {
                 if (stmt.modifiers.length) countExpansion(stmt.span, 1);
-                builtinGate(gateName, arguments, wires(actual, scope_), selected, inverse, stmt.span, symbolicBroadcast || (vectorControl || vectorTarget) && !controlledMulti &&
+                builtinGate(gateName, arguments, wires(actual, scope_), selected, inverse, stmt.span, symbolicBroadcast || (vectorControl || vectorTarget) && !phaseLanes && !controlledMulti &&
                             controls.length <= 1 && !variablePower && repetitions == 1, scale);
             }
         }
-        if ((vectorControl || vectorTarget) && (variablePower || controls.length > 1 || repetitions != 1 ||
+        if ((vectorControl || vectorTarget) && (phaseLanes || variablePower || controls.length > 1 || repetitions != 1 ||
             definition !is null && vectorControl || controlledMulti && !symbolicBroadcast))
             broadcast(stmt.span, operands, controls, names, &invoke);
         else invoke(operands, controls, names);
@@ -2350,6 +2358,14 @@ private class Expander {
         line(prefix ~ name ~ params ~ timing ~ suffix ~ ";");
     }
 
+    bool isPhasePair(string name, size_t controls, size_t operands, size_t arguments, PhaseScale scale) const {
+        if (controls == 1 && operands == 1 && !arguments && (name == "t" || name == "tdg"))
+            return preferPhaseFlag(PhaseScale.quarter);
+        return arguments == 1 && preferPhaseFlag(scale) && (
+            !controls && operands == 2 && (name == "cp" || name == "cu1") ||
+            controls == 1 && operands == 1 && (name == "p" || name == "u1"));
+    }
+
     void builtinGate(string name, string[] args, string[] operands, Control[] controls,
                      bool inverse, Span span, bool symbolicBroadcast = false, PhaseScale scale = PhaseScale.unknown) {
         name = canonicalName(name);
@@ -2382,12 +2398,9 @@ private class Expander {
                 default: break; // The remaining supported built-ins are involutions.
             }
         }
-        bool phasePair = optimizeControls && !symbolicBroadcast && (
-            !controls.length && (name == "cp" || name == "cu1") && operands.length == 2 && args.length == 1 ||
-            controls.length == 1 && operands.length == 1 &&
-            (name == "t" || name == "tdg" || name == "p" || name == "u1"));
-        if (name == "t" || name == "tdg") scale = PhaseScale.quarter;
-        if (phasePair && preferPhaseFlag(scale) && reserveAncillas(1)) {
+        if (optimizeControls && !symbolicBroadcast &&
+            isPhasePair(name, controls.length, operands.length, args.length, scale) && reserveAncillas(1)) {
+            if (name == "t" || name == "tdg") scale = PhaseScale.quarter;
             auto flip = controls.length && controls[0].negative;
             auto pair = controls.length ? [controls[0].wire] ~ operands : operands;
             if (pair[0] == pair[1]) throw new Diagnostic(span, "overlapping control and target operands");
@@ -2647,12 +2660,12 @@ private class Expander {
         writeGate("h", [], [t]);
         writeGate("cx", [], [b, extra]);
         writeGate("cx", [], [t, a]);
-        writeGate("cx", [], [a, extra]);
-        writeGate("cx", [], [t, b]);
-        foreach (w; [a, b]) writeGate(undo ? "tdg" : "t", [], [w]);
-        foreach (w; [t, extra]) writeGate(undo ? "t" : "tdg", [], [w]);
-        writeGate("cx", [], [t, b]);
-        writeGate("cx", [], [a, extra]);
+        writeGate("cx", [], [a, b]);
+        writeGate("cx", [], [t, extra]);
+        foreach (w; [a, extra]) writeGate(undo ? "tdg" : "t", [], [w]);
+        foreach (w; [t, b]) writeGate(undo ? "t" : "tdg", [], [w]);
+        writeGate("cx", [], [t, extra]);
+        writeGate("cx", [], [a, b]);
         writeGate("cx", [], [t, a]);
         writeGate("cx", [], [b, extra]);
         writeGate("h", [], [t]);
