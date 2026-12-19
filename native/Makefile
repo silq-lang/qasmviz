@@ -15,6 +15,7 @@ CYCLOSYNTH ?= 0
 endif
 GRIDSYNTH ?= $(if $(wildcard vendor/rsgridsynth/Cargo.toml),1,0)
 SYSTEM_LIBS ?= 0
+QBLAZE ?= $(if $(wildcard vendor/qblaze/Cargo.toml),1,0)
 FEZ_DATA_DIR = vendor/qiskit-ibm-runtime/qiskit_ibm_runtime/fake_provider/backends/fez
 FEZ ?= $(if $(wildcard $(FEZ_DATA_DIR)/conf_fez.json),1,0)
 SOURCES = $(sort $(wildcard source/*.d))
@@ -44,6 +45,18 @@ ifdef SYNTH
 SYNTH_LIBRARY = $(SYNTH_DIR)/release/libqasmviz_$(SYNTH).a
 SYNTH_FLAGS += $(SYNTH_LIBRARY) $(SYNTH_LIBS) -L-ldl -L-lpthread -L-lm
 endif
+ifeq ($(QBLAZE),1)
+BINARY := $(BINARY)-qblaze
+QBLAZE_DIR = build/qblaze
+QBLAZE_ARCHIVE = $(QBLAZE_DIR)/release/libqblaze.a
+QBLAZE_LIB = $(QBLAZE_ARCHIVE)
+ifdef SYNTH
+# Two independent Rust staticlibs export conflicting runtime symbols.
+# Give qblaze a private runtime and expose just its C ABI to the linker.
+QBLAZE_LIB = $(QBLAZE_DIR)/qblaze.o
+endif
+QBLAZE_FLAGS = -d-version=QBlaze $(QBLAZE_LIB) -L-ldl -L-lpthread -L-lm
+endif
 ifeq ($(FEZ),1)
 FEZ_DATA = $(FEZ_DATA_DIR)/conf_fez.json $(FEZ_DATA_DIR)/props_fez.json
 FEZ_FLAGS = -d-version=FakeFez -J$(FEZ_DATA_DIR)
@@ -55,9 +68,23 @@ all: $(PROGRAM)
 $(PROGRAM): $(BINARY)
 	ln -sf $(notdir $(BINARY)) $@
 
-$(BINARY): $(SOURCES) Makefile $(SYNTH_LIBRARY) $(FEZ_DATA)
+$(BINARY): $(SOURCES) Makefile $(SYNTH_LIBRARY) $(FEZ_DATA) $(QBLAZE_LIB)
 	mkdir -p build
-	$(DC) $(DFLAGS) -Isource -of=$@ $(SOURCES) $(SYNTH_FLAGS) $(FEZ_FLAGS)
+	$(DC) $(DFLAGS) -Isource -of=$@ $(SOURCES) $(SYNTH_FLAGS) $(FEZ_FLAGS) $(QBLAZE_FLAGS)
+
+ifeq ($(QBLAZE),1)
+$(QBLAZE_ARCHIVE): $(wildcard vendor/qblaze/Cargo.*) $(shell find vendor/qblaze/src -name '*.rs' 2>/dev/null)
+	@test -f vendor/qblaze/Cargo.toml || { echo 'Run git submodule update --init native/vendor/qblaze'; exit 1; }
+	$(CARGO) rustc --locked --manifest-path vendor/qblaze/Cargo.toml --target-dir $(QBLAZE_DIR) --release --lib --crate-type staticlib
+
+ifdef SYNTH
+OBJCOPY ?= objcopy
+$(QBLAZE_LIB): $(QBLAZE_ARCHIVE)
+	$(LD) -r --whole-archive $< --no-whole-archive -o $@.tmp
+	$(OBJCOPY) --wildcard --keep-global-symbol='qblaze_*' $@.tmp $@
+	rm -f $@.tmp
+endif
+endif
 
 ifdef SYNTH
 $(SYNTH_LIBRARY): $(SYNTH)/Cargo.toml $(SYNTH)/Cargo.lock $(SYNTH)/src/lib.rs $(SYNTH_INPUTS)
@@ -74,6 +101,10 @@ install: $(BINARY)
 	$(INSTALL) -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(INCLUDEDIR)"
 	$(INSTALL) -m 0755 $(BINARY) "$(DESTDIR)$(BINDIR)/qasmviz"
 	$(INSTALL) -m 0644 include/qasmviz_host.h "$(DESTDIR)$(INCLUDEDIR)/qasmviz_host.h"
+ifeq ($(QBLAZE),1)
+	$(INSTALL) -d "$(DESTDIR)$(DOCDIR)/qblaze"
+	$(INSTALL) -m 0644 vendor/qblaze/LICENSE "$(DESTDIR)$(DOCDIR)/qblaze/"
+endif
 ifeq ($(GRIDSYNTH),1)
 	$(INSTALL) -d "$(DESTDIR)$(DOCDIR)/rsgridsynth"
 	$(INSTALL) -m 0644 vendor/rsgridsynth/LICENSE "$(DESTDIR)$(DOCDIR)/rsgridsynth/"

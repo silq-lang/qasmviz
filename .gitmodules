@@ -10,3 +10,6 @@
 [submodule "native/vendor/cyclosynth"]
 	path = native/vendor/cyclosynth
 	url = https://github.com/mtweiden/cyclosynth.git
+[submodule "native/vendor/qblaze"]
+	path = native/vendor/qblaze
+	url = https://github.com/insait-institute/qblaze.git
