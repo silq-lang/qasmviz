@@ -39,6 +39,27 @@ class OracleTests(unittest.TestCase):
                                         input=source, text=True, capture_output=True, check=True)
                 self.assertEqual(json.loads(result.stdout)['diagram'], expected)
 
+    def test_simulation_format_matches_python(self):
+        from importlib.util import find_spec
+        if find_spec('qblaze') is None:
+            self.skipTest('Python qblaze is not installed')
+        python = [sys.executable, str(Path(__file__).resolve().parents[2] / 'qasmviz.py')]
+        header = 'OPENQASM 3.0; include "stdgates.inc"; '
+        cases = (
+            ('qubit[2] q; h q; t q[0]; z q[1];', []),
+            ('qubit[2] q; h q; s q[0]; tdg q[1];', []),
+            ('qubit[4] q; h q;', []),
+            ('qubit[3] q; bit[3] c; x q[0]; c=measure q;', []),
+            ('qubit[3] q; bit[3] c; x q[0]; c=measure q;', ['--json']),
+        )
+        for body, flags in cases:
+            def run(cmd):
+                return subprocess.check_output([*cmd, '--run', *flags], input=header + body, text=True)
+            expected = run(python)
+            for backend in ([], ['--no-qblaze']):
+                with self.subTest(body=body, flags=flags, backend=backend):
+                    self.assertEqual(run([BINARY, *backend]), expected)
+
     def test_dense_simulation_preserves_controls_wire_order_and_phase(self):
         from qiskit import QuantumCircuit
         from qiskit.quantum_info import Statevector

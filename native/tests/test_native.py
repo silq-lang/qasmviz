@@ -25,6 +25,65 @@ def host_option(directory, plugin):
 
 
 class NativeTests(unittest.TestCase):
+    def test_python_state_format_and_bit_order(self):
+        modes = [[], ['--no-qblaze']]
+        if 'qblaze: available' in cli('', '--help').stdout:
+            modes.append(['--use-qblaze', '--qblaze-threads=1'])
+        src = HEADER + 'qubit[2] q; h q; s q[0]; tdg q[1];'
+        read = HEADER + 'qubit[3] q; bit[2] a; bit b; x q[0]; a = measure q[0:1]; b = measure q[2];'
+        text = """ √0.2500000 ∠0.0000000  · |00⟩
++√0.2500000 ∠-0.7853982 · |01⟩
++√0.2500000 ∠1.5707963  · |10⟩
++√0.2500000 ∠0.7853982  · |11⟩
+"""
+        for args in modes:
+            with self.subTest(args=args):
+                self.assertEqual(cli(src, '--run', *args).stdout, text)
+                self.assertEqual(cli(read, '--run', *args).stdout, 'classical bits: 100\n √1.0000000  · |100⟩\n')
+                state = dict(clbits='100', statevector=[dict(basis='100', re=1.0, im=0.0)])
+                self.assertEqual(cli(read, '--run', '--json', *args).stdout, json.dumps(state, indent=2) + '\n')
+                self.assertEqual(json.loads(cli(read, '--shots=3', '--json', *args).stdout)['counts'], {'100': 3})
+                ordered = json.loads(cli(src, '--run', '--json', *args).stdout)
+                self.assertEqual([v['basis'] for v in ordered['statevector']], ['00', '01', '10', '11'])
+                scaled = cli(HEADER + 'qubit[4] q; h q;', '--run', *args).stdout
+                self.assertEqual(scaled.splitlines()[0], ' √0.6250000e-1  · |0000⟩')
+                self.assertEqual(scaled.splitlines()[-1], '+√0.6250000e-1  · |1111⟩')
+
+    def test_qblaze_selection_and_width_fallback(self):
+        flags = (('--no-qblaze', '--use-qblaze', '--run'), ('--use-qblaze',),
+                 ('--no-qblaze', '--qblaze-threads=1', '--run'), ('--qblaze-threads=0', '--run'))
+        for args in flags:
+            self.assertEqual(cli(HEADER + 'qubit q;', *args, check=False).returncode, 2)
+        wide = HEADER + 'qubit[4096] q; x q[4095];'
+        out = cli(wide, '--run', '--json').stdout
+        self.assertEqual(json.loads(out)['statevector'][0]['basis'], '0' * 4095 + '1')
+        self.assertEqual(out, cli(wide, '--run', '--no-qblaze', '--json').stdout)
+        failure = cli(wide, '--run', '--use-qblaze', check=False)
+        self.assertEqual(failure.returncode, 2)
+        if 'qblaze: available' in cli('', '--help').stdout:
+            self.assertIn('qubit limit', failure.stderr)
+        else:
+            self.assertIn('QBLAZE=1', failure.stderr)
+
+    def test_qblaze_sparse_gate_and_measurement_parity(self):
+        if 'qblaze: available' not in cli('', '--help').stdout:
+            self.skipTest('qblaze is disabled')
+        src = HEADER + """qubit[131] q; h q[0]; cx q[0],q[130]; h q[65]; x q[64];
+negctrl @ x q[65],q[127]; ccx q[64],q[65],q[128]; cswap q[0],q[65],q[129];
+cp(-0.37) q[130],q[64]; gphase(0.219); negctrl @ gphase(0.61) q[0];
+ctrl @ ry(0.31) q[0],q[129]; U(0.78,0.19,-0.49) q[64]; ry(pi) q[1];"""
+        measured = src + 'bit b = measure q[130]; if (b) { x q[2]; } reset q[65];'
+        for program in (src, measured):
+            args = ('--run', '--seed=13', '--json')
+            default = cli(program, *args).stdout
+            self.assertEqual(default, cli(program, *args, '--use-qblaze').stdout)
+            actual = json.loads(default)
+            expected = json.loads(cli(program, *args, '--no-qblaze').stdout)
+            self.assertEqual(actual['clbits'], expected['clbits'])
+            for a, b in zip(actual['statevector'], expected['statevector'], strict=True):
+                self.assertEqual(a['basis'], b['basis'])
+                self.assertAlmostEqual(complex(a['re'], a['im']), complex(b['re'], b['im']), places=11)
+
     def test_seeded_shots_report_correlated_bits_and_typed_results(self):
         source = HEADER + """qubit[2] q; output bit[2] bits; output int[8] score;
 h q[0]; bits[0] = measure q[0];
