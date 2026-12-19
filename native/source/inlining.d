@@ -684,21 +684,27 @@ private class Expander {
     }
 
     size_t mergePhases(Statement[] statements, Name[string] names) {
-        if (statements.length < 2) return 0;
         PairPhase[] terms;
         size_t[string] pairs;
-        bool merged;
-        foreach (s; statements[0 .. min(64, $)]) {
+        foreach (i, s; statements[0 .. min(64, $)]) {
             auto term = pairPhase(s, names);
             if (term.a.length) {
+                // A positive controlled phase preserves both wire values.
+                // Either zero boundary suffices, including a clean exit.
+                foreach (ref w; s.wires) {
+                    if (pool.boundaryZero(w, position + i, true) || pool.boundaryZero(w, position + i, false)) {
+                        term.angle = Angle(Rational(0));
+                        term.fused = true;
+                        break;
+                    }
+                }
                 auto key = term.a ~ "," ~ term.b;
-                if (auto i = key in pairs) {
-                    auto sum = terms[*i].angle.add(term.angle).reduced(2);
+                if (auto first = key in pairs) {
+                    auto sum = terms[*first].angle.add(term.angle).reduced(2);
                     if (sum.turnsOfPi.denominator > long.max) break;
-                    terms[*i].angle = sum;
-                    terms[*i].fused = term.fused = true;
+                    terms[*first].angle = sum;
+                    terms[*first].fused = term.fused = true;
                     term.angle = Angle(Rational(0));
-                    merged = true;
                 } else pairs[key] = terms.length;
             } else {
                 // Only diagonal primitive gaps. No state-changing calls,
@@ -707,7 +713,7 @@ private class Expander {
             }
             terms ~= term;
         }
-        if (!merged) return 0;
+        // Consume each window once, even when every pair is distinct.
         auto start = position;
         foreach (i, term; terms) {
             position = start + i;
