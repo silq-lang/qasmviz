@@ -9,7 +9,7 @@ import basis : CliffordBasis, cliffordDefinitions, cliffordNames, nonstandardCli
 import classical : bitPattern, decimalLiteral, digits, doubleRational, integerLiteral, integerPower, popcount, signedPattern;
 import drawing : Drawing, DrawingUnavailable;
 import exact : ArithmeticLimit, Rational, fixedPi;
-import inlining : ControlPolicy, PhaseScale, expandDefinitions, sizedTypeName, typeName;
+import inlining : ControlPolicy, expandDefinitions, sizedTypeName, typeName;
 import gates : Angle, Primitive, Signature, Synthesis, SynthesisError, Wire, canonicalName, rotationPeriod, signature;
 import host : HostLibrary;
 import matrix_lowering : lowerConditionalPhase, lowerMatrix;
@@ -926,10 +926,10 @@ private class Frontend {
         return new Number(Rational(k) / Rational(4), true, true);
     }
 
-    // A planning hint only. Reuse the normal numeric semantics (including
+    // Reuse the normal numeric semantics for pure expressions (including
     // integer division and strict equality for serialized quarter turns).
-    // Never replace a source value or evaluate a call during planning.
-    static PhaseScale literalPhase(Expr expression) {
+    // Calls and names needing a binding must wait for normal evaluation.
+    static Angle literalPhase(Expr expression) {
         Number* constant(Expr e) {
             switch (e.kind) {
                 case ExprKind.integer: return new Number(Rational(integerLiteral(e.text, e.span), BigInt(1)));
@@ -950,12 +950,8 @@ private class Frontend {
             }
         }
         auto value = constant(expression);
-        if (value is null || !value.finite) return PhaseScale.unknown;
-        auto angle = value.inPi ? Angle(value.value) : angleFromRadians(asDouble(value));
-        if (!angle.exact) return PhaseScale.finer;
-        if ((angle.turnsOfPi * Rational(2)).isInteger()) return PhaseScale.half;
-        if ((angle.turnsOfPi * Rational(4)).isInteger()) return PhaseScale.quarter;
-        return PhaseScale.finer;
+        if (value is null || !value.finite) return Angle.init;
+        return value.inPi ? Angle(value.value) : angleFromRadians(asDouble(value));
     }
 
     Number* known(Expr e, Shot shot = null) {

@@ -5,7 +5,8 @@ import scratch : Boundaries, ScratchPool;
 import conjunction : AndStep, ControlPair, reduceControls;
 import array_views : ArrayAxis, ArraySection, IndexSpan;
 import classical : integerLiteral, integerPower;
-import gates : Signature, canonicalName, signature;
+import exact : Rational;
+import gates : Angle, Signature, canonicalName, signature;
 import unitary : eulerGate, fitsUnitary, piLiteral, poweredMatrixGate;
 import std.algorithm : canFind, max, min, reverse, sort;
 import std.array : appender, join;
@@ -52,7 +53,7 @@ enum PhaseScale { unknown, half, quarter, finer }
 
 struct ControlPolicy {
     bool cliffordT, optimizeControls, sqrtT, lowerMCX, useMBU;
-    PhaseScale function(Expr) literalPhase;
+    Angle function(Expr) literalPhase;
     bool plan() const { return optimizeControls || lowerMCX || useMBU; }
 }
 
@@ -62,15 +63,17 @@ Program expandDefinitions(Program program, size_t limit, size_t maxWidth, bool l
     if (specialize)
         foreach (stmt; program.statements)
             if (stmt.op == Op.extern_ && stmt.returnsValue) externResults[stmt.name] = true;
-    bool repeatedCCX;
+    bool repeated;
     if (policy.optimizeControls) {
-        bool seen;
-        foreach (s; program.statements) if (s.op == Op.gate && s.name == "ccx") {
-            if (seen) { repeatedCCX = true; break; }
-            seen = true;
+        size_t toffolis, phases;
+        foreach (s; program.statements) if (s.op == Op.gate) {
+            if (s.name == "ccx") ++toffolis;
+            if (s.wires.length == 2 && (s.modifier.length ||
+                ["cp", "cu1", "cphase", "cz"].canFind(s.name))) ++phases;
+            if (toffolis >= 2 || phases >= 2) { repeated = true; break; }
         }
     }
-    if (policy.useMBU || policy.lowerMCX || bounds.specified || repeatedCCX || program.qasm2 ||
+    if (policy.useMBU || policy.lowerMCX || bounds.specified || repeated || program.qasm2 ||
         needsExpansion(program.statements, legacyU, externResults, policy.optimizeControls && maxWidth != 0)) {
         auto expander = new Expander(program, limit, maxWidth, legacyU, externResults.length != 0, policy, bounds);
         auto source = expander.run();
@@ -641,6 +644,84 @@ private class Expander {
 
     static string wireOf(string c) { return c[0] == '!' ? c[1 .. $] : c; }
 
+    // Fuse exact symmetric controlled phases before allocating a flag or
+    // splitting the angle. Keep the first occurrence of each pair, so that
+    // earlier scratch decisions cannot invalidate a future wire's lifetime.
+    struct PairPhase {
+        string a, b;
+        Angle angle;
+        bool fused;
+    }
+
+    PairPhase pairPhase(Statement s, Name[string] names) {
+        if (s.op != Op.gate || s.wires.length != 2 || s.annotations.length || s.size !is null ||
+            s.name in definitions || s.name in names) return PairPhase.init;
+        bool inverse, controlled;
+        auto mods = s.modifiers;
+        if (s.modifier.length) mods = [GateModifier(s.span, s.modifier)];
+        foreach (m; mods) {
+            if (m.name == "inv") inverse = !inverse;
+            else if (m.name == "ctrl" && !controlled && (m.parameter is null ||
+                     m.parameter.kind == ExprKind.integer && integerLiteral(m.parameter.text, m.span) == 1))
+                controlled = true;
+            else return PairPhase.init;
+        }
+        auto name = canonicalName(s.name);
+        Angle angle;
+        if (s.arguments.length == 1 && (controlled ? name == "p" || name == "u1" : name == "cp" || name == "cu1")) {
+            if ("pi" in names || "π" in names || "tau" in names || "τ" in names) return PairPhase.init;
+            angle = literalPhase(s.arguments[0]);
+            if (!angle.exact) return PairPhase.init;
+        } else if (!s.arguments.length && (controlled ? name == "z" : name == "cz"))
+            angle = Angle(Rational(1));
+        else if (controlled && !s.arguments.length && ["s", "sdg", "t", "tdg"].canFind(name))
+            angle = Angle(Rational(name.length == 1 ? 1 : -1) / Rational(name[0] == 't' ? 4 : 2));
+        else return PairPhase.init;
+        auto a = pool.literal(s.wires[0]), b = pool.literal(s.wires[1]);
+        if (!a.length || !b.length || a == b) return PairPhase.init;
+        if (inverse) angle = angle.negated();
+        return a < b ? PairPhase(a, b, angle) : PairPhase(b, a, angle);
+    }
+
+    size_t mergePhases(Statement[] statements, Name[string] names) {
+        if (statements.length < 2) return 0;
+        PairPhase[] terms;
+        size_t[string] pairs;
+        bool merged;
+        foreach (s; statements[0 .. min(64, $)]) {
+            auto term = pairPhase(s, names);
+            if (term.a.length) {
+                auto key = term.a ~ "," ~ term.b;
+                if (auto i = key in pairs) {
+                    auto sum = terms[*i].angle.add(term.angle).reduced(2);
+                    if (sum.turnsOfPi.denominator > long.max) break;
+                    terms[*i].angle = sum;
+                    terms[*i].fused = term.fused = true;
+                    term.angle = Angle(Rational(0));
+                    merged = true;
+                } else pairs[key] = terms.length;
+            } else {
+                // Only diagonal primitive gaps. No state-changing calls,
+                // dynamic indices, annotations or barrier crossings.
+                if (!terms.length || s.wires.length != 1 || !site(s).diagonal) break;
+            }
+            terms ~= term;
+        }
+        if (!merged) return 0;
+        auto start = position;
+        foreach (i, term; terms) {
+            position = start + i;
+            borrowed = null;
+            auto s = statements[i];
+            if (!term.fused) { emitGate(s, names); continue; }
+            auto r = term.angle.reduced(2).turnsOfPi;
+            if (r.isZero()) continue;
+            auto theta = format!"(%s * %s / %s)"(piLiteral, r.numerator, r.denominator);
+            builtinGate("cp", [theta], [term.a, term.b], [], false, s.span, false, scaleOf(term.angle));
+        }
+        return terms.length;
+    }
+
     // P is an involution. Two actions on the same target with predicates
     // A*u and A*v need just one action with predicate A*(u XOR v). A
     // missing literal denotes true. Accumulate the parity reversibly.
@@ -814,13 +895,18 @@ private class Expander {
                 position = offset + idx + 1;
                 borrowed = null;
                 if (pool !is null && ancillaInsert && !remainingRegisters &&
-                    stmt.op == Op.gate && stmt.wires.length >= 3) {
-                    auto first = site(stmt);
+                    stmt.op == Op.gate && stmt.wires.length >= 2) {
                     auto window = statements[idx .. $];
-                    auto groupSize = mergeParity(window, first);
-                    if (!groupSize) groupSize = sandwich(window, names, first, idx ? statements[idx-1] : null);
-                    if (!groupSize) groupSize = fanout(window, names, first);
-                    if (!groupSize) groupSize = share(window, names, first);
+                    size_t groupSize;
+                    if (stmt.wires.length == 2) {
+                        if (optimizeControls) groupSize = mergePhases(window, names);
+                    } else {
+                        auto first = site(stmt);
+                        groupSize = mergeParity(window, first);
+                        if (!groupSize) groupSize = sandwich(window, names, first, idx ? statements[idx-1] : null);
+                        if (!groupSize) groupSize = fanout(window, names, first);
+                        if (!groupSize) groupSize = share(window, names, first);
+                    }
                     if (groupSize) {
                         skip = idx + groupSize;
                         continue;
@@ -1432,7 +1518,15 @@ private class Expander {
         while (e.kind == ExprKind.unary && e.text == "-") e = e.left;
         if (e.kind == ExprKind.name && e.text in names) return names[e.text].phaseScale;
         if ("pi" in names || "π" in names || "tau" in names || "τ" in names) return PhaseScale.unknown;
-        return literalPhase(e);
+        return scaleOf(literalPhase(e));
+    }
+
+    static PhaseScale scaleOf(Angle angle) {
+        import std.math : isFinite;
+        if (!angle.exact) return isFinite(angle.radians) ? PhaseScale.finer : PhaseScale.unknown;
+        if ((angle.turnsOfPi * Rational(2)).isInteger()) return PhaseScale.half;
+        if ((angle.turnsOfPi * Rational(4)).isInteger()) return PhaseScale.quarter;
+        return PhaseScale.finer;
     }
 
     bool preferPhaseFlag(PhaseScale scale) const {
