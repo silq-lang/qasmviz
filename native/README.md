@@ -10,19 +10,20 @@ The minimal build uses LDC and GNU Make. It includes exact Clifford+T and
 Clifford+√T synthesis and the portable and hardware-family gate sets.
 
 ```sh
-make -C native GRIDSYNTH=0 FEZ=0
+make -C native GRIDSYNTH=0 FEZ=0 QBLAZE=0
 native/build/qasmviz --help
 ```
 
 The full build includes [GridSynth](https://github.com/qiskit-community/rsgridsynth)
 and [cyclosynth](https://github.com/mtweiden/cyclosynth) in one executable,
-plus the pinned FakeFez data for device routing and timing. It requires Rust,
+plus qblaze for sparse simulation and the pinned FakeFez data for device
+routing and timing. It requires Rust,
 Cargo, a C toolchain and m4. Cargo builds the multiprecision libraries for
 cyclosynth from source by default. To link compatible installed GMP, MPFR
 and MPC development libraries, pass `SYSTEM_LIBS=1`.
 
 ```sh
-git submodule update --init native/vendor/rsgridsynth native/vendor/cyclosynth native/vendor/qiskit-ibm-runtime
+git submodule update --init native/vendor/rsgridsynth native/vendor/cyclosynth native/vendor/qiskit-ibm-runtime native/vendor/qblaze
 make -C native
 make -C native install PREFIX="$HOME/.local"
 ```
@@ -32,7 +33,9 @@ pass `GRIDSYNTH=1 CYCLOSYNTH=1`. For GridSynth alone, pass `GRIDSYNTH=1`.
 For cyclosynth alone, pass `GRIDSYNTH=0 CYCLOSYNTH=1`. An explicit
 `GRIDSYNTH=0` or `GRIDSYNTH=1` disables automatic detection of cyclosynth
 for compatibility with existing builds. Check availability with
-`qasmviz --help`. You can set `FEZ=0` independently.
+`qasmviz --help`. Set `FEZ=0` and `QBLAZE=0` independently to omit those
+backends. Combining qblaze with a Rust synthesis backend also uses GNU
+`ld` and `objcopy` to isolate each static library's runtime symbols.
 
 The install target copies the executable, C host header and notices for
 the included backends into `PREFIX`. Use `DESTDIR` for staging.
@@ -68,6 +71,45 @@ qasmviz --shots=1000 --seed=7 --json circuit.qasm
 - `--host-library FILE` loads a POSIX shared library for typed extern calls
   and ideal calibration models. The request and reply formats are documented
   in [qasmviz_host.h](include/qasmviz_host.h).
+
+### Simulation engines and output
+
+When built in, [qblaze](https://github.com/insait-institute/qblaze) runs
+`--run` and `--shots` by default. The native interpreter handles classical
+control flow, externs, measurements and resets through qblaze's C API.
+It reads sparse amplitudes directly from the iterator. No Python installation
+is needed for either engine.
+
+```sh
+git submodule update --init native/vendor/qblaze
+make -C native QBLAZE=1
+native/build/qasmviz --run circuit.qasm
+native/build/qasmviz --shots=1000 --qblaze-threads=4 --seed=7 circuit.qasm
+native/build/qasmviz --no-qblaze --run circuit.qasm
+```
+
+- `--use-qblaze` requires qblaze. `--qblaze-threads N` also requires it and
+  sets the worker count, between one and the host CPU count. Omit the
+  option to use qblaze's own configuration.
+- `--no-qblaze` selects the built-in sparse/dense simulator. Automatic
+  selection falls back to it when qblaze was omitted at build time or
+  the circuit exceeds the linked library's qubit limit (3,968 in this
+  revision). An explicit request for qblaze reports an error instead.
+- `--run` preserves the global phase, including the scalar from matrix
+  decomposition. It flushes individual single-qubit gates to avoid
+  dropping that phase during composition. `--shots` lets qblaze combine
+  pending gates since only measurement probabilities matter. Numerical
+  rounding and global phase conventions can affect raw amplitudes across
+  simulators. Use the same backend and seed to reproduce a sample.
+- Both engines follow the Python CLI's sparse state display. Rows are
+  sorted by the displayed basis, with wire zero on the left. Signed
+  square roots give the probabilities, with phase angles in radians
+  when needed. `--run --json` supplies the real and imaginary components.
+- **Readout order has changed.** The `clbits` string and `--shots` count
+  keys follow declaration order, index zero first within each register.
+  Typed `output bit[n]` values keep their numeric high-bit-first display.
+  The two engines share this formatting. Resource estimation and exact
+  expectation proofs are independent of the chosen simulation engine.
 
 ## Clifford synthesis and costs
 
@@ -219,6 +261,38 @@ fresh classical bit is reused for corrections. It appears in the
 resource count and exported QASM. In the same invocation, `--run`
 and `--shots` omit it from user bit strings. Reading the dump as a
 new input treats that declaration as an ordinary classical bit.
+
+#### Controlled phases
+
+For a phase that would require expensive half-angle synthesis, a clean
+wire can hold the conjunction of the two inputs. Applying one phase
+there and erasing the conjunction preserves all four input amplitudes.
+Literal arithmetic, gate arguments and serialized quarter turns like
+`0.7853981633974483` use the same cost decision as `pi/4`. Nearby values
+are never rounded to a quarter turn by a tolerance. A register broadcast
+reuses the same workspace across lanes.
+
+For `qubit[2] q; cp(0.7853981633974483) q[0], q[1];` with `--clifford-t`,
+the optimized paths have these costs.
+
+| Options | T count | T depth | CX upper bound | Measurements |
+| --- | ---: | ---: | ---: | ---: |
+| `--width=3` | 9 | 5 | 8 | 0 |
+| `--width=4` | 9 | 3 | 14 | 0 |
+| `--use-mbu` | 5 | 3 | 5 | 1 |
+| `--use-mbu --width=4` | 5 | 2 | 9 | 1 |
+
+The wider construction trades extra CX gates for fewer T layers.
+Without clean workspace the two-wire decomposition can still require
+approximation. On Clifford+√T targets the unitary two-wire construction
+already uses just three √T gates. With MBU and clean space, five T gates
+have a lower weighted cost.
+
+The optimizer also combines exact phases on the same unordered pair
+within a run of up to 64 supported diagonal operations. Two controlled
+π/4 phases then require just three T gates without extra space, while
+opposite phases cancel. A proven zero operand at either boundary can
+also remove a positive controlled phase.
 
 #### Sharing controls
 
