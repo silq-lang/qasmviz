@@ -507,6 +507,10 @@ h q[3]; sx q[2]; gphase(pi/11);
     def test_shared_predicates_and_toffoli_basis(self):
         header = 'OPENQASM 3.0; include "stdgates.inc"; '
         cases = (
+            (2, 'cp(0.7853981633974483) q[0],q[1];', ['--width=3']),
+            (2, 'negctrl @ p(-3*pi/4) q[0],q[1];', ['--width=4']),
+            (3, 'cp(pi/4) q[0],q[1]; cp(pi/4) q[1],q[2]; tdg q[0]; '
+                'cp(-pi/4) q[1],q[0]; ctrl @ t q[2],q[1];', []),
             (4, 'ccx q[0],q[1],q[3]; t q[0]; cx q[3],q[2]; ccx q[1],q[0],q[3];', []),
             (5, 'ccx q[0],q[1],q[2]; h q[2]; cx q[0],q[4]; ccx q[1],q[0],q[3];', []),
             (5, 'h q[4]; ctrl(3) @ x q[0],q[1],q[2],q[3]; h q[4];', ['--lower-mcx', '--width=5']),
@@ -557,6 +561,8 @@ h q[3]; sx q[2]; gphase(pi/11);
             return np.exp(1j * float(circuit.global_phase)) * result.data
 
         cases = (
+            (2, 2, 'cp(0.7853981633974483) q[0],q[1];', ['--width=3'], 1),
+            (2, 2, 'cp(-pi/4) q[0],q[1];', ['--width=4'], 1),
             (3, 3, 'ccx q[0],q[1],q[2];', [], 1),
             (4, 3, 'ccx q[0],q[1],q[3]; t q[3]; cx q[3],q[2]; ccx q[1],q[0],q[3];',
              ['--input-width=3'], 1),

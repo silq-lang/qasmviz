@@ -997,6 +997,57 @@ x q[1]; ccx q[0],q[1],q[2]; __qasmviz_mbu = measure q[1];"""
                 if k >= 4:
                     self.assertLess(many['t-depth'], one['t-depth'])
 
+    def test_phase_flag_scale_and_depth(self):
+        def cost(body, *flags):
+            return json.loads(cli(HEADER + body, '--json', *flags).stdout)
+        src = 'qubit[2] q; cp(0.7853981633974483) q[0],q[1];'
+        for target in ('--clifford-t', '--clifford-t-ext'):
+            for width, mbu, count, depth in ((3, False, 9, 5), (3, True, 5, 3),
+                                              (4, False, 9, 3), (4, True, 5, 2)):
+                flags = [target, f'--width={width}'] + (['--use-mbu'] if mbu else [])
+                with self.subTest(flags=flags):
+                    r = cost(src, *flags)
+                    self.assertEqual((r['width'], r['t-count']['upper'], r['t-depth']), (width, count, depth))
+                    self.assertEqual(r['measurements']['upper'], int(mbu))
+        for target in ('--clifford-st', '--clifford-st-ext'):
+            r = cost(src, target, '--width=4')
+            self.assertEqual((r['width'], r['st-count']['upper']), (2, 3))
+            r = cost(src, target, '--use-mbu')
+            self.assertEqual((r['width'], r['weighted-t-count']['upper']), (3, 5))
+        for opt in ('--input-width=1', '--output-width=1'):
+            self.assertEqual(cost(src, '--clifford-t', opt)['t-count']['upper'], 0)
+        for phase in ('cp(-pi/4)', 'cp(3*pi/4)', 'cp(-tau/8)', 'cphase(-0.7853981633974483)',
+                      'cu1(pi/4)', 'ctrl @ phase(π/4)', 'negctrl @ u1(3*π/4)', 'inv @ cp(pi/4)',
+                      'ctrl(2) @ gphase(pi/4)'):
+            body = f'qubit[2] q; {phase} q[0],q[1];'
+            self.assertEqual(cost(body, '--clifford-t', '--width=3')['t-count']['upper'], 9)
+        for body in ('const float theta=pi/4; qubit[2] q; cp(theta) q[0],q[1];',
+                     'gate f(theta) a,b { cp(theta) a,b; } qubit[2] q; f(pi/4) q[0],q[1];'):
+            self.assertEqual(cost(body, '--clifford-t', '--width=3')['t-count']['upper'], 9)
+        if 'Approximate synthesis: available' not in cli('', '--help').stdout:
+            for body, flags in ((src, ['--width=2']), (src, ['--width=3', '--opt=0']),
+                                (src.replace('4483', '4482'), ['--width=3'])):
+                r = cli(HEADER + body, '--clifford-t', *flags, check=False)
+                self.assertIn('approximate synthesis', r.stderr)
+
+    def test_phase_fusion_and_broadcast(self):
+        def cost(src, *flags):
+            return json.loads(cli(HEADER + src, '--clifford-t', '--json', *flags).stdout)
+        cp = 'qubit[2] q; cp(pi/4) q[0],q[1];'
+        for gate, count in (('ctrl @ tdg', 0), ('cp(-0.7853981633974483)', 0), ('cp(pi/4)', 3)):
+            r = cost(cp + ' z q[1]; ' + gate + ' q[1],q[0];', '--use-mbu')
+            self.assertEqual((r['width'], r['t-count']['upper'], r['measurements']['upper']), (2, count, 0))
+        r = cost(cp.replace('pi/4', 'pi/3') + 'cp(pi/6) q[1],q[0];')
+        self.assertEqual((r['width'], r['t-count']['upper']), (2, 3))
+        for boundary in ('barrier q;', 'x q[1];'):
+            self.assertEqual(cost(cp + boundary + 'cp(-pi/4) q[1],q[0];',
+                                  '--use-mbu')['measurements']['upper'], 2)
+        for gate in ('cp(pi/4)', 'negctrl @ p(-pi/4)', 'ctrl @ t'):
+            r = cost(f'qubit[2] a; qubit[2] b; {gate} a,b;', '--use-mbu')
+            self.assertEqual((r['width'], r['measurements']['upper'], r['clbits']), (5, 2, 1))
+        bad = HEADER + 'qubit[2] q; let a=q[0]; cp(pi/4) a,q[0];'
+        self.assertIn('overlapping', cli(bad, '--clifford-t', '--width=4', check=False).stderr)
+
     def test_exact_controlled_rotations_and_phases(self):
         for target in ('--clifford-t', '--clifford-t-ext'):
             for gate, n, width, count in (
