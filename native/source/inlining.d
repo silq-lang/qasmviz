@@ -166,6 +166,7 @@ private class Expander {
     string prefix = "__qasmviz_";
     size_t nextName, limit, generated;
     size_t spareWidth, usedAncillas, ancillaInsert, remainingRegisters;
+    bool explicitWidth;
     ScratchPool pool;
     size_t position;
     string[] borrowed;
@@ -222,6 +223,7 @@ private class Expander {
         if (bounds.output != size_t.max && bounds.output > width)
             throw new Exception(format!"--output-width exceeds the declared width of %s"(width));
         if (pool !is null) pool.analyze(program, bounds);
+        explicitWidth = maxWidth != 0;
         if (maxWidth > width) spareWidth = maxWidth - width;
         else if (!maxWidth && (lowerMCX || useMBU)) spareWidth = 1;
     }
@@ -254,11 +256,11 @@ private class Expander {
         return format!"%s[%s]"(ancillaName, index - borrowed.length);
     }
 
-    bool reserveAncillas(size_t count) {
+    bool reserveAncillas(size_t count, bool declaredOnly = false) {
         if (!ancillaInsert || remainingRegisters) return false;
         if (pool !is null && borrowed.length < count) borrowed = pool.available(position, count, false, reservedTargets);
         auto added = count > borrowed.length ? count - borrowed.length : 0;
-        if (added > spareWidth) return false;
+        if (added > spareWidth || declaredOnly && added) return false;
         if (added > usedAncillas) usedAncillas = added;
         return true;
     }
@@ -2543,6 +2545,37 @@ private class Expander {
         borrowedFlip(selected, controls[$-1], target, span, true);
     }
 
+    // With two clean wires expose all four parities in one layer.
+    // Their signed sum is (2-4t)ab, hence H D H computes i^ab |ab>
+    // on t=0. The extra parity wire returns to zero before the phase.
+    void parallelAnd(string a, string b, string t, string extra, Span span, bool undo) {
+        countExpansion(span, 14);
+        writeGate("h", [], [t]);
+        writeGate("cx", [], [b, extra]);
+        writeGate("cx", [], [t, a]);
+        writeGate("cx", [], [a, extra]);
+        writeGate("cx", [], [t, b]);
+        foreach (w; [a, b]) writeGate(undo ? "tdg" : "t", [], [w]);
+        foreach (w; [t, extra]) writeGate(undo ? "t" : "tdg", [], [w]);
+        writeGate("cx", [], [t, b]);
+        writeGate("cx", [], [a, extra]);
+        writeGate("cx", [], [t, a]);
+        writeGate("cx", [], [b, extra]);
+        writeGate("h", [], [t]);
+    }
+
+    void widePhase(string theta, string[] wires, Span span) {
+        auto t = ancilla(0), extra = ancilla(1);
+        parallelAnd(wires[0], wires[1], t, extra, span, false);
+        writeGate("p", [theta], [t]);
+        if (useMBU) {
+            // The unitary inverse would cancel the i^ab factor itself.
+            countExpansion(span, 1);
+            writeGate("sdg", [], [t]);
+            cleanAnd(AndStep(wires[0], wires[1], t), span, true);
+        } else parallelAnd(wires[0], wires[1], t, extra, span, true);
+    }
+
     // P(theta) = exp(i theta/2) Rz(theta). The scalar becomes a phase
     // on the controls, so peel one wire at a time down to a single CP.
     void conditionalPhase(string theta, string[] wires, Span span, PhaseScale scale = PhaseScale.unknown) {
@@ -2554,6 +2587,10 @@ private class Expander {
         bool cheapPair = scale != PhaseScale.unknown ? !preferPhaseFlag(scale) :
             theta == piLiteral || theta == piLiteral ~ "/2" || theta == "-" ~ piLiteral ~ "/2" ||
             sqrtT && !useMBU && (theta == piLiteral ~ "/4" || theta == "-" ~ piLiteral ~ "/4");
+        if (!cheapPair && wires.length == 2 && reserveAncillas(2, !explicitWidth)) {
+            widePhase(theta, wires, span);
+            return;
+        }
         if (!cheapPair && withControls(wires, span, true, (flag) => writeGate("p", [theta], flag))) return;
         if (wires.length > 2 && withControls(wires, span, false, (pair) => writeGate("cp", [theta], pair))) return;
         while (wires.length > 2) {
