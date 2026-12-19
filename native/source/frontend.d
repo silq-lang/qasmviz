@@ -8649,8 +8649,12 @@ private class Frontend {
     string shotBits(Shot shot) {
         auto bits = appender!string();
         // Compiler readout is a resource, not part of the user's result.
-        foreach_reverse (binding; bitRegisters)
-            if (binding.name != options.mbuBit) bits.put(bitText(binding, shot));
+        // Circuit readout follows declaration order, low bit first.
+        // Typed bit outputs retain their numeric, high-bit-first notation.
+        foreach (binding; bitRegisters) {
+            if (binding.name == options.mbuBit) continue;
+            foreach_reverse (c; bitText(binding, shot)) bits.put(c);
+        }
         return bits.data;
     }
 

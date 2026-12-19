@@ -7,6 +7,7 @@ import host : HostLibrary;
 import includes : resolveIncludes;
 import routing : hasFakeFez;
 import simulation : Simulator, hasQBlaze;
+import simulation_output : printState, simulationJson;
 import syntax : Diagnostic, parse;
 import target : parseTarget;
 import std.algorithm : canFind, max, sort;
@@ -249,9 +250,15 @@ int main(string[] args) {
             }
             if (options.dump2) write(result.qasm2);
             if (withCosts) printCosts(result);
-            if (options.simulate) printSimulation(result.run);
+            if (options.simulate) {
+                if (result.diagram.length || dump || options.dump2 || withCosts || paths.length > 1) writeln();
+                printSimulation(result.run);
+            }
         }
-        if (json) writeln((paths.length == 1 ? results[0] : JSONValue(results)).toPrettyString());
+        if (json) {
+            auto data = paths.length == 1 ? results[0] : JSONValue(results);
+            writeln(options.simulate && !options.shots ? simulationJson(data) : data.toPrettyString());
+        }
         return 0;
     } catch (Exception exc) {
         stderr.writeln(filename, ":", exc.msg);
@@ -320,8 +327,7 @@ private void printSimulation(JSONValue result) {
     }
     if (result["clbits"].type == JSONType.string)
         writeln("classical bits: ", result["clbits"].str);
-    foreach (entry; result["statevector"].array)
-        writeln(format!"%.12g %+.12gi |%s⟩"(entry["re"].floating, entry["im"].floating, entry["basis"].str));
+    printState(result["statevector"].array);
     if (auto outputs = "outputs" in result) writeln(outputs.toPrettyString());
 }
 

@@ -66,8 +66,8 @@ bits[1] = measure q[1]; score = int(bits) - 1;
 h q; before = measure q; reset q; after = measure q; gphase(pi/2);
 '''
         report = json.loads(cli(source, '--run', '--seed=29', '--json').stdout)
-        self.assertEqual(report['clbits'][:12], '0' * 12)
-        self.assertGreater(report['clbits'][12:].count('1'), 0)
+        self.assertEqual(report['clbits'][12:], '0' * 12)
+        self.assertGreater(report['clbits'][:12].count('1'), 0)
         [state] = report['statevector']
         self.assertEqual(state['basis'], '0' * 12)
         self.assertAlmostEqual(complex(state['re'], state['im']), 1j)
@@ -1264,7 +1264,7 @@ reset pair[1];
 if (c == 1) { cx q[{1, 5}], q[{2, 3}]; }"""
         result = json.loads(cli(source, '--clifford-t', '--dump', '--dump2', '--run', '--cost', '--json').stdout)
         self.assertIn('cx q[5], q[3];', result['qasm3'])
-        self.assertEqual(result['run']['clbits'], '01')
+        self.assertEqual(result['run']['clbits'], '10')
         self.assertEqual([entry['basis'] for entry in result['run']['statevector']], ['011101'])
         for name in ('qasm2', 'qasm3'):
             replay = json.loads(cli(result[name], '--run', '--json').stdout)
@@ -1291,7 +1291,7 @@ packed[4:7] = "1010";
 if (m[{1,3}] == "10" && packed == 175) { x q[2]; }
 m[0:2:2] = "11";"""
         result = json.loads(cli(source, '--clifford-t', '--run', '--cost', '--json').stdout)
-        self.assertEqual(result['run']['clbits'], '1101')
+        self.assertEqual(result['run']['clbits'], '1011')
         self.assertEqual([row['basis'] for row in result['run']['statevector']], ['101'])
         qasm2 = cli(prepare, '--dump2').stdout
         self.assertIn('measure q[0] -> c[3];', qasm2)
@@ -1351,7 +1351,7 @@ if (observed[2] && !observed[3]) { x q[1]; }
         for flags in ([], ['--clifford-t']):
             result = json.loads(cli(source, *flags, '--run', '--dump', '--json').stdout)
             self.assertEqual([entry['basis'] for entry in result['run']['statevector']], ['1110'])
-            self.assertEqual(result['run']['clbits'], '10100')
+            self.assertEqual(result['run']['clbits'], '00101')
             self.assertEqual(json.loads(cli(result['qasm3'], '--run', '--json').stdout), result['run'])
         standalone = HEADER + 'qubit[3] q; int i = 1; let wire = q[i]; i = 2; x wire;'
         report = json.loads(cli(standalone, '--clifford-t', '--run', '--json').stdout)
@@ -1402,7 +1402,7 @@ p(pi/4 * int(active)) q[1];
 """
         report = json.loads(cli(source, '--clifford-t', '--dump', '--run', '--cost', '--json').stdout)
         self.assertEqual(report['clbits'], 3)
-        self.assertEqual(report['run']['clbits'], '110')
+        self.assertEqual(report['run']['clbits'], '011')
         self.assertEqual([row['basis'] for row in report['run']['statevector']], ['101'])
         self.assertIn('if (active)', report['qasm3'])
         qasm2 = cli(preparation, '--dump2').stdout
@@ -1424,7 +1424,7 @@ if (m && int[4](word) == 3 && popcount(~word) == 2 && overflow == 0 && signed_bi
 }"""
         out = json.loads(cli(program, '--clifford-t', '--run', '--cost', '--json').stdout)
         self.assertEqual([state['basis'] for state in out['run']['statevector']], ['01'])
-        self.assertEqual(out['run']['clbits'], '0011' + '1')
+        self.assertEqual(out['run']['clbits'], '1' + '1100')
         self.assertEqual(out['expected-counts']['gate-count']['denominator'], 1)
 
     def test_numeric_literals_and_constant_functions_specialize_angles(self):

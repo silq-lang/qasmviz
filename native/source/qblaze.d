@@ -7,7 +7,7 @@ import matrix_lowering : lowerMatrix;
 import simulation : Statevector;
 import syntax : Span;
 import unitary : Complex64, Matrix, cis, euler, qubitEigenbasis, unitary;
-import std.algorithm : reverse, sort;
+import simulation_output : SparseOutput;
 import std.complex : abs, arg;
 import std.format : format;
 import std.json : JSONValue;
@@ -198,26 +198,16 @@ final class BlazeState : Statevector {
         auto iter = qblaze_iter_new(sim);
         if (!iter) throw new Exception("qblaze could not read the final state");
         scope(exit) qblaze_iter_del(iter);
-        struct Entry { char[] bits; Complex64 value; }
-        Entry[] entries;
+        SparseOutput states;
         while (qblaze_iter_next(iter)) {
             auto value = Complex64(iter.re, iter.im) * scalar;
-            if (abs(value) <= 1e-15) continue;
             auto bits = new char[outputWidth];
             bits[] = '0';
             auto bitmap = cast(ubyte*)(iter + 1);
             foreach (i; 0 .. width)
-                if (i < iter.bits && (bitmap[i / 8] & (1 << (i % 8)))) bits[$-1-i] = '1';
-            entries ~= Entry(bits, value);
+                if (i < iter.bits && (bitmap[i / 8] & (1 << (i % 8)))) bits[i] = '1';
+            states.append(bits.idup, value);
         }
-        // Numeric order, then wire zero on the left as in State.json.
-        entries.sort!((a, b) => a.bits < b.bits);
-        JSONValue[] result;
-        foreach (entry; entries) {
-            entry.bits.reverse();
-            result ~= JSONValue(["basis": JSONValue(entry.bits.idup), "re": JSONValue(entry.value.re),
-                                 "im": JSONValue(entry.value.im)]);
-        }
-        return JSONValue(result);
+        return states.json();
     }
 }

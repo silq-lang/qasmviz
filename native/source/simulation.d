@@ -2,7 +2,7 @@ module simulation;
 
 import unitary : Complex64, Matrix, cis, unitary;
 import gates : canonicalName;
-import std.algorithm : sort;
+import simulation_output : SparseOutput;
 import std.bigint : BigInt;
 import std.json : JSONValue;
 import std.math : sqrt;
@@ -272,26 +272,23 @@ private final class State(Word) : Statevector {
         assert(outputWidth >= width);
         if (outputWidth && population > 100_000_000 / outputWidth)
             throw new Exception("simulation basis labels exceed the output size limit");
-        JSONValue[] states;
+        SparseOutput states;
         void append(Word word, Complex64 amplitude) {
             auto basis = new char[outputWidth];
             basis[width .. $] = '0';
             foreach (index; 0 .. width)
                 basis[index] = bitAt(word, index) ? '1' : '0';
-            states ~= JSONValue(["basis": JSONValue(basis.idup), "re": JSONValue(amplitude.re),
-                                 "im": JSONValue(amplitude.im)]);
+            states.append(basis.idup, amplitude);
         }
         static if (is(Word == ulong)) {
             if (dense.length) {
                 foreach (word, amplitude; dense)
                     if (nonzero(amplitude)) append(word, amplitude);
-                return JSONValue(states);
+                return states.json();
             }
         }
-        auto words = amplitudes.keys;
-        words.sort();
-        foreach (word; words) append(word, amplitudes[word]);
-        return JSONValue(states);
+        foreach (word, value; amplitudes) append(word, value);
+        return states.json();
     }
 }
 
