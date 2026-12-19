@@ -2336,15 +2336,21 @@ private class Expander {
             writeGate("ccx", [], [a, b, target]);
             return;
         }
-        countExpansion(span, 9);
+        // Between H gates the phase polynomial, in units of pi/4, is
+        // t - (a XOR t) + (a XOR b XOR t) - (b XOR t) = (4t-2)ab.
+        // Use a as a second parity wire to run the T gates in two layers.
+        // The last CX restores a, leaving t XOR b. After the final H
+        // this contributes Z^b, giving i^ab on a clean target.
+        countExpansion(span, 10);
         writeGate("h", [], [target]);
+        writeGate("cx", [], [target, a]);
         writeGate("t", [], [target]);
+        writeGate("tdg", [], [a]);
+        writeGate("cx", [], [b, a]);
         writeGate("cx", [], [b, target]);
+        writeGate("t", [], [a]);
         writeGate("tdg", [], [target]);
-        writeGate("cx", [], [a, target]);
-        writeGate("t", [], [target]);
-        writeGate("cx", [], [b, target]);
-        writeGate("tdg", [], [target]);
+        writeGate("cx", [], [target, a]);
         writeGate("h", [], [target]);
     }
 
